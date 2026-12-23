@@ -83,7 +83,6 @@ final class PhrasebookViewController: UIViewController {
         listConfig.trailingSwipeActionsConfigurationProvider = { [weak self] indexPath in
             guard let self, let record = self.record(at: indexPath) else { return nil }
             let delete = UIContextualAction(style: .destructive, title: "删除") { [weak self] _, _, done in
-                TersoHaptics.warning()
                 self?.appState.deleteRecord(record)
                 done(true)
             }
@@ -93,7 +92,6 @@ final class PhrasebookViewController: UIViewController {
         listConfig.leadingSwipeActionsConfigurationProvider = { [weak self] indexPath in
             guard let self, let record = self.record(at: indexPath) else { return nil }
             let fav = UIContextualAction(style: .normal, title: record.isFavorite ? "取消收藏" : "收藏") { [weak self] _, _, done in
-                TersoHaptics.light()
                 self?.appState.toggleFavorite(record: record)
                 done(true)
             }
@@ -144,7 +142,6 @@ final class PhrasebookViewController: UIViewController {
                     isFavorite: record.isFavorite,
                     isSpeaking: isSpeaking,
                     onToggleFavorite: { [weak self] in
-                        TersoHaptics.light()
                         self?.appState.toggleFavorite(record: record)
                     },
                     onToggleSpeak: { [weak self] in
@@ -272,7 +269,6 @@ final class PhrasebookViewController: UIViewController {
     }
 
     @objc private func segmentChanged() {
-        TersoHaptics.selection()
         selectedSegment = Segment(rawValue: segmentedControl.selectedSegmentIndex) ?? .history
         applyFilters()
     }
@@ -319,7 +315,6 @@ extension PhrasebookViewController: UISearchResultsUpdating, UICollectionViewDel
                 title: record.isFavorite ? "取消收藏" : "收藏",
                 image: UIImage(systemName: record.isFavorite ? "star.slash" : "star")
             ) { [weak self] _ in
-                TersoHaptics.light()
                 self?.appState.toggleFavorite(record: record)
             }
             let delete = UIAction(
@@ -327,7 +322,6 @@ extension PhrasebookViewController: UISearchResultsUpdating, UICollectionViewDel
                 image: UIImage(systemName: "trash"),
                 attributes: .destructive
             ) { [weak self] _ in
-                TersoHaptics.warning()
                 self?.appState.deleteRecord(record)
             }
             return UIMenu(children: [open, speak, copy, fav, delete])

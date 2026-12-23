@@ -177,7 +177,7 @@ final class FullScreenTranslationViewController: UIViewController {
     }
 
     @objc private func copyTapped() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        TersoHaptics.light()
         onCopy()
         configureCopyButton(copied: true)
         resetCopyTask?.cancel()

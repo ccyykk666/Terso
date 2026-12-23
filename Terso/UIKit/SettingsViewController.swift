@@ -747,7 +747,6 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
     private func confirmClearHistory() {
         let alert = UIAlertController(title: "清空未收藏历史？", message: nil, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "清空", style: .destructive) { [weak self] _ in
-            TersoHaptics.warning()
             self?.appState.clearUnfavoritedHistory()
         })
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
@@ -1134,7 +1133,6 @@ final class ModelSelectionViewController: UITableViewController {
         switch indexPath.section {
         case 0:
             let entry = connectedEntries[indexPath.row]
-            UISelectionFeedbackGenerator().selectionChanged()
             switch entry {
             case .chatGPT:
                 appState.preferredAIChannel = .chatGPT
@@ -1494,11 +1492,6 @@ final class ModelConfigEditorViewController: UITableViewController {
             guard let self else { return }
             let result = await self.appState.customModelService.testConnection(profile: candidate, apiKey: self.apiKey)
             self.testResult = result
-            switch result {
-            case .success: TersoHaptics.success()
-            case .failure: TersoHaptics.error()
-            default: break
-            }
             self.tableView.reloadSections(IndexSet(integer: 1), with: .none)
         }
     }
@@ -1672,7 +1665,6 @@ final class ModelConfigEditorViewController: UITableViewController {
                 runConnectionTest()
             }
         } else if let editingProfile, indexPath.section == numberOfSections(in: tableView) - 1 {
-            TersoHaptics.warning()
             appState.deleteModelProfile(editingProfile)
             navigationController?.popViewController(animated: true)
         }
@@ -1751,7 +1743,6 @@ final class EngineOrderViewController: UITableViewController {
     }
 
     @objc private func resetTapped() {
-        TersoHaptics.selection()
         appState.resetEngineOrder()
         tableView.reloadSections(IndexSet(integer: 0), with: UIAccessibility.isReduceMotionEnabled ? .none : .automatic)
     }
@@ -1802,7 +1793,6 @@ final class EngineOrderViewController: UITableViewController {
     }
 
     override func tableView(_ tableView: UITableView, moveRowAt sourceIndexPath: IndexPath, to destinationIndexPath: IndexPath) {
-        TersoHaptics.selection()
         appState.moveEngine(from: sourceIndexPath.row, to: destinationIndexPath.row)
         DispatchQueue.main.async { [weak self] in
             self?.tableView.reloadData()
@@ -2008,13 +1998,11 @@ final class PromptEditorViewController: UITableViewController {
     }
 
     private func insertPlaceholder(_ token: String) {
-        UISelectionFeedbackGenerator().selectionChanged()
         textView.insertText(token)
     }
 
     @objc private func saveTapped() {
         appState.savePrompt(textView.text ?? "", for: target)
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
         navigationController?.popViewController(animated: true)
     }
 
@@ -2028,7 +2016,6 @@ final class PromptEditorViewController: UITableViewController {
         alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self] _ in
             guard let self, let name = alert.textFields?.first?.text, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             self.appState.savePromptPreset(name: name, target: self.target, body: body)
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
         })
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         present(alert, animated: true)
@@ -2040,7 +2027,6 @@ final class PromptEditorViewController: UITableViewController {
             guard let self else { return }
             self.appState.resetPrompt(for: self.target)
             self.textView.text = self.target.defaultTemplate
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
         })
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         present(alert, animated: true)
