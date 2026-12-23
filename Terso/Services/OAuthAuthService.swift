@@ -36,8 +36,86 @@ enum OAuthError: LocalizedError, Equatable, Sendable {
 struct ChatGPTModelOption: Identifiable, Codable, Hashable, Sendable {
     let slug: String
     let displayName: String
+    let supportedReasoningLevels: [ReasoningEffort]
+    let defaultReasoningLevel: ReasoningEffort?
 
     var id: String { slug }
+
+    init(
+        slug: String,
+        displayName: String,
+        supportedReasoningLevels: [ReasoningEffort] = [],
+        defaultReasoningLevel: ReasoningEffort? = nil
+    ) {
+        self.slug = slug
+        self.displayName = displayName
+        self.supportedReasoningLevels = supportedReasoningLevels
+        self.defaultReasoningLevel = defaultReasoningLevel
+    }
+}
+
+nonisolated enum ChatGPTModelParser {
+    static func parseModels(from json: [String: Any]) -> [ChatGPTModelOption] {
+        if let models = json["models"] as? [[String: Any]] {
+            let listed = models.compactMap { item -> ChatGPTModelOption? in
+                guard let slug = item["slug"] as? String, !slug.isEmpty else { return nil }
+                let visibility = (item["visibility"] as? String) ?? "list"
+                guard visibility == "list" else { return nil }
+                let display = (item["display_name"] as? String) ?? slug
+                let levels = parseReasoningLevels(from: item["supported_reasoning_levels"])
+                let defaultLevel = (item["default_reasoning_level"] as? String)
+                    .map { ReasoningEffort(rawValue: $0) }
+                    .flatMap { $0.rawValue.isEmpty ? nil : $0 }
+                return ChatGPTModelOption(
+                    slug: slug,
+                    displayName: display,
+                    supportedReasoningLevels: levels,
+                    defaultReasoningLevel: defaultLevel
+                )
+            }
+            if !listed.isEmpty { return listed }
+        }
+
+        if let dataList = json["data"] as? [[String: Any]] {
+            return dataList.compactMap { item in
+                guard let id = item["id"] as? String, !id.isEmpty else { return nil }
+                let levels = parseReasoningLevels(from: item["supported_reasoning_levels"])
+                let defaultLevel = (item["default_reasoning_level"] as? String)
+                    .map { ReasoningEffort(rawValue: $0) }
+                    .flatMap { $0.rawValue.isEmpty ? nil : $0 }
+                return ChatGPTModelOption(
+                    slug: id,
+                    displayName: id,
+                    supportedReasoningLevels: levels,
+                    defaultReasoningLevel: defaultLevel
+                )
+            }
+        }
+        return []
+    }
+
+    static func parseReasoningLevels(from raw: Any?) -> [ReasoningEffort] {
+        var result: [ReasoningEffort] = []
+        if let objects = raw as? [[String: Any]] {
+            for obj in objects {
+                if let effortStr = (obj["effort"] as? String) ?? (obj["level"] as? String),
+                   !effortStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let effort = ReasoningEffort(rawValue: effortStr)
+                    if !result.contains(effort) {
+                        result.append(effort)
+                    }
+                }
+            }
+        } else if let strings = raw as? [String] {
+            for effortStr in strings where !effortStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let effort = ReasoningEffort(rawValue: effortStr)
+                if !result.contains(effort) {
+                    result.append(effort)
+                }
+            }
+        }
+        return result
+    }
 }
 
 nonisolated struct OAuthPKCE: Sendable {
@@ -568,24 +646,7 @@ final class OAuthAuthService: NSObject, ASWebAuthenticationPresentationContextPr
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             else { return [] }
 
-            if let models = json["models"] as? [[String: Any]] {
-                let listed = models.compactMap { item -> ChatGPTModelOption? in
-                    guard let slug = item["slug"] as? String, !slug.isEmpty else { return nil }
-                    let visibility = (item["visibility"] as? String) ?? "list"
-                    guard visibility == "list" else { return nil }
-                    let display = (item["display_name"] as? String) ?? slug
-                    return ChatGPTModelOption(slug: slug, displayName: display)
-                }
-                if !listed.isEmpty { return listed }
-            }
-
-            if let dataList = json["data"] as? [[String: Any]] {
-                return dataList.compactMap { item in
-                    guard let id = item["id"] as? String, !id.isEmpty else { return nil }
-                    return ChatGPTModelOption(slug: id, displayName: id)
-                }
-            }
-            return []
+            return ChatGPTModelParser.parseModels(from: json)
         } catch {
             return []
         }

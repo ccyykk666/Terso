@@ -227,6 +227,7 @@ nonisolated struct CustomModelService: Sendable {
         source: TranslationLanguage,
         target: TranslationLanguage,
         includeUsageNote: Bool,
+        customSystemPrompt: String? = nil,
         credential: ResolvedAICredential
     ) -> AsyncThrowingStream<TranslationOutput, Error> {
         AsyncThrowingStream { continuation in
@@ -237,27 +238,26 @@ nonisolated struct CustomModelService: Sendable {
                         throw TranslationFailure.unauthorized
                     }
 
-                    let sourceClause = source.isAutoDetect
-                        ? "Detect the source language automatically"
-                        : "The source language is \(source.englishName)"
-
-                    var formatRules = "Output ONLY the translation first with no prefix or quotes."
-                    if target.supportsPronunciation {
-                        formatRules += " On a new line starting with [PRON] provide concise romanization or reading for the translation."
+                    let systemPrompt: String
+                    if let custom = customSystemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+                        systemPrompt = custom
+                    } else {
+                        systemPrompt = PromptTarget.render(
+                            template: PromptTarget.cloudAI.defaultTemplate,
+                            source: source,
+                            target: target,
+                            includeUsageNote: includeUsageNote
+                        )
                     }
-                    if includeUsageNote {
-                        formatRules += " On a new line starting with [NOTE] provide 1-2 brief sentences in Simplified Chinese explaining nuance or natural idiomatic usage."
-                    }
 
-                    let systemPrompt = """
-                    You are Terso, a concise and idiomatic translator. \(sourceClause) and translate into \(target.englishName) using natural, idiomatic phrasing. \(formatRules)
-                    """
-
-                    // Attempt with configured reasoning effort; if a model rejects `none`/`minimal` (HTTP 400),
-                    // smoothly retry with `.low` or omit reasoning so translation never breaks on parameter mismatch.
-                    var effortsToTry: [ReasoningEffort?] = [credential.reasoningEffort]
-                    if let fallback = credential.reasoningEffort.fallbackWhenRejected {
-                        effortsToTry.append(fallback)
+                    // Attempt with configured reasoning effort (if supported by model);
+                    // if a model rejects an effort value (HTTP 400), smoothly fall back so translation never breaks.
+                    var effortsToTry: [ReasoningEffort?] = []
+                    if let configured = credential.reasoningEffort {
+                        effortsToTry.append(configured)
+                        if let fallback = configured.fallbackWhenRejected, fallback != configured {
+                            effortsToTry.append(fallback)
+                        }
                     }
                     effortsToTry.append(nil)
 

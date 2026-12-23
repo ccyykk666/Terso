@@ -24,6 +24,22 @@ enum TranslationEngine: String, CaseIterable, Identifiable, Codable, Sendable {
         }
     }
 
+    var orderListName: String {
+        switch self {
+        case .customModel: "云端 AI"
+        case .appleIntelligence: "Apple 智能"
+        case .systemTranslation: "系统翻译"
+        }
+    }
+
+    var systemIconName: String {
+        switch self {
+        case .customModel: "sparkles"
+        case .appleIntelligence: UIImage(systemName: "apple.intelligence") != nil ? "apple.intelligence" : "brain"
+        case .systemTranslation: UIImage(systemName: "translate") != nil ? "translate" : "character.bubble"
+        }
+    }
+
     var dotColor: Color {
         switch self {
         case .appleIntelligence: TersoTheme.engineAppleAI
@@ -50,33 +66,74 @@ enum TranslationTone: String, CaseIterable, Identifiable, Codable, Sendable {
     var id: String { rawValue }
 }
 
-/// Controls model reasoning depth. Default `.low` keeps translation fast (~1-2s)
-/// while remaining universally accepted by GPT-6, Gemini, DeepSeek, and Claude models.
-enum ReasoningEffort: String, CaseIterable, Identifiable, Codable, Sendable {
-    case none
-    case minimal
-    case low
-    case medium
-    case high
+/// Dynamic model reasoning effort level driven by provider/model metadata.
+/// Preserves arbitrary provider-returned effort strings (e.g. `xhigh`, `max`, `ultra`)
+/// instead of hardcoding a fixed closed enum.
+struct ReasoningEffort: RawRepresentable, Codable, Hashable, Identifiable, Sendable {
+    let rawValue: String
 
     var id: String { rawValue }
 
+    init(rawValue: String) {
+        self.rawValue = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    static let none = ReasoningEffort(rawValue: "none")
+    static let minimal = ReasoningEffort(rawValue: "minimal")
+    static let low = ReasoningEffort(rawValue: "low")
+    static let medium = ReasoningEffort(rawValue: "medium")
+    static let high = ReasoningEffort(rawValue: "high")
+    static let xhigh = ReasoningEffort(rawValue: "xhigh")
+    static let max = ReasoningEffort(rawValue: "max")
+    static let ultra = ReasoningEffort(rawValue: "ultra")
+
     var displayName: String {
-        switch self {
-        case .none: "关闭"
-        case .minimal: "最低"
-        case .low: "低"
-        case .medium: "中"
-        case .high: "高"
+        switch rawValue {
+        case "none", "off", "disabled": "关闭"
+        case "minimal": "最低"
+        case "low": "低"
+        case "medium": "中"
+        case "high": "高"
+        case "xhigh", "extra_high", "extra-high": "超高"
+        case "max", "maximum": "最大"
+        case "ultra": "极致"
+        default: rawValue.capitalized
         }
     }
 
     /// Graceful fallback when a reasoning model rejects `none` or `minimal` with HTTP 400.
     var fallbackWhenRejected: ReasoningEffort? {
-        switch self {
-        case .none, .minimal: .low
+        switch rawValue {
+        case "none", "minimal": .low
+        case "max", "ultra", "xhigh": .high
         default: nil
         }
+    }
+
+    /// Fallback supported levels when a provider's `/models` API does not enumerate per-level strings.
+    static func inferredLevels(forModelID modelID: String) -> (supported: [ReasoningEffort], defaultLevel: ReasoningEffort?) {
+        let lower = modelID.lowercased()
+        // Legacy non-reasoning models
+        if lower.contains("gpt-4o") || lower.contains("gpt-4.1") || lower.contains("gpt-3.5")
+            || lower.contains("claude-3.5") || lower.contains("gemini-1.5") || lower.contains("gemini-2.0-flash") {
+            return ([], nil)
+        }
+        if lower.contains("gpt-6") || lower.contains("gpt-5") {
+            return ([.none, .minimal, .low, .medium, .high, .xhigh, .max], .low)
+        }
+        if lower.contains("/o3") || lower.contains("/o4") || lower.hasPrefix("o3") || lower.hasPrefix("o4") || lower.hasPrefix("o1") {
+            return ([.low, .medium, .high, .xhigh], .low)
+        }
+        if lower.contains("claude") {
+            return ([.none, .low, .medium, .high, .xhigh, .max], .low)
+        }
+        if lower.contains("gemini") {
+            return ([.none, .minimal, .low, .medium, .high, .xhigh], .low)
+        }
+        if lower.contains("deepseek") {
+            return ([.none, .low, .medium, .high], .none)
+        }
+        return ([.none, .low, .medium, .high], .low)
     }
 }
 
@@ -132,11 +189,24 @@ struct RemoteModelDescriptor: Identifiable, Codable, Hashable, Sendable {
     let id: String
     let displayName: String
     let supportsVision: Bool
+    let supportsReasoning: Bool
+    let supportedReasoningLevels: [ReasoningEffort]
+    let defaultReasoningLevel: ReasoningEffort?
 
-    init(id: String, displayName: String, supportsVision: Bool = true) {
+    init(
+        id: String,
+        displayName: String,
+        supportsVision: Bool = true,
+        supportsReasoning: Bool = true,
+        supportedReasoningLevels: [ReasoningEffort] = [],
+        defaultReasoningLevel: ReasoningEffort? = nil
+    ) {
         self.id = id
         self.displayName = displayName
         self.supportsVision = supportsVision
+        self.supportsReasoning = supportsReasoning
+        self.supportedReasoningLevels = supportedReasoningLevels
+        self.defaultReasoningLevel = defaultReasoningLevel
     }
 }
 
@@ -301,7 +371,7 @@ struct ResolvedAICredential: Sendable {
     let bearerToken: String
     let textModel: String
     let visionModel: String
-    let reasoningEffort: ReasoningEffort
+    let reasoningEffort: ReasoningEffort?
     let extraHeaders: [String: String]
 }
 

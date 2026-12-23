@@ -230,4 +230,88 @@ struct TersoTests {
         #expect(picker.contentUnavailableConfiguration == nil)
         #expect(picker.tableView(picker.tableView, numberOfRowsInSection: 0) == TranslationLanguage.sourceLanguages.count)
     }
+
+    @Test("Engine priority drag-reorder, prompt management, home session cards, and dynamic reasoning levels work end-to-end")
+    @MainActor
+    func polishFeaturesAndDynamicReasoning() {
+        let suiteName = "terso.tests.polish.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let state = AppState(defaults: defaults, keychain: KeychainStore(service: suiteName))
+
+        // 1. Engine priority reorder & persistence
+        #expect(state.engineOrder == [.customModel, .appleIntelligence, .systemTranslation])
+        state.moveEngine(from: 1, to: 0)
+        #expect(state.engineOrder == [.appleIntelligence, .customModel, .systemTranslation])
+        #expect(state.engineOrderSummary == "Apple 智能 › AI › 系统翻译")
+        let reloaded = AppState(defaults: defaults, keychain: KeychainStore(service: suiteName))
+        #expect(reloaded.engineOrder == [.appleIntelligence, .customModel, .systemTranslation])
+
+        // 2. Prompt management, placeholder rendering, presets & reset
+        let defaultApplePrompt = state.renderedPrompt(for: .appleIntelligence, source: .japanese, targetLanguage: .chineseSimplified)
+        #expect(defaultApplePrompt.contains("Japanese"))
+        #expect(defaultApplePrompt.contains("Simplified Chinese"))
+        state.savePrompt("Translate {source} into {target} concisely.", for: .appleIntelligence)
+        #expect(state.isPromptCustomized(for: .appleIntelligence) == true)
+        #expect(state.renderedPrompt(for: .appleIntelligence, source: .japanese, targetLanguage: .english) == "Translate Japanese into English concisely.")
+        state.savePromptPreset(name: "极简模式", target: .appleIntelligence, body: "Only output {target}.")
+        #expect(state.savedPromptPresets.count == 1)
+        state.resetPrompt(for: .appleIntelligence)
+        #expect(state.isPromptCustomized(for: .appleIntelligence) == false)
+
+        // 3. Home multi-card commit on Return
+        state.sourceText = "おはようございます"
+        state.translatedText = "早上好"
+        state.lastUsedEngineLabel = "Apple 智能"
+        #expect(state.commitActiveTranslationToFeed() == true)
+        #expect(state.homeSessionCards.count == 1)
+        #expect(state.homeSessionCards[0].sourceText == "おはようございます")
+        #expect(state.homeSessionCards[0].translatedText == "早上好")
+        #expect(state.sourceText.isEmpty)
+        #expect(state.translatedText.isEmpty)
+
+        // 4. Dynamic ChatGPT model reasoning levels (including xhigh & max) and auto-reconcile
+        let sampleJSON: [String: Any] = [
+            "models": [
+                [
+                    "slug": "gpt-6.3-astra",
+                    "display_name": "GPT-6.3 Astra",
+                    "visibility": "list",
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": [
+                        ["effort": "low", "description": "Fast"],
+                        ["effort": "medium", "description": "Balanced"],
+                        ["effort": "high", "description": "Deep"],
+                        ["effort": "xhigh", "description": "Extra deep"],
+                        ["effort": "max", "description": "Maximum"],
+                    ],
+                ],
+            ],
+        ]
+        let parsedModels = ChatGPTModelParser.parseModels(from: sampleJSON)
+        #expect(parsedModels.count == 1)
+        #expect(parsedModels[0].supportedReasoningLevels == [.low, .medium, .high, .xhigh, .max])
+        #expect(parsedModels[0].defaultReasoningLevel == .medium)
+        #expect(ReasoningEffort.xhigh.displayName == "超高")
+        #expect(ReasoningEffort.max.displayName == "最大")
+
+        state.chatGPTState = .connected(subtitle: "user@example.com")
+        state.preferredAIChannel = .chatGPT
+        state.chatGPTAvailableModels = parsedModels
+        state.reasoningEffort = .none
+        state.chatGPTModelSlug = "gpt-6.3-astra"
+        // Since gpt-6.3-astra doesn't list `.none`, effort automatically reconciles to its default `.medium`
+        #expect(state.activeSupportedReasoningLevels == [.low, .medium, .high, .xhigh, .max])
+        #expect(state.reasoningEffort == .medium)
+
+        // OpenRouter model with supportsReasoning == false hides reasoning effort
+        state.openRouterState = .connected(subtitle: "已登录")
+        state.openRouterCatalog = [
+            RemoteModelDescriptor(id: "openai/gpt-4o-mini", displayName: "GPT-4o Mini", supportsVision: true, supportsReasoning: false),
+        ]
+        state.preferredAIChannel = .openRouter
+        state.openRouterTextModel = "openai/gpt-4o-mini"
+        #expect(state.activeSupportedReasoningLevels.isEmpty)
+    }
 }

@@ -35,6 +35,7 @@ final class AppleIntelligenceService {
         text: String,
         source: TranslationLanguage,
         target: TranslationLanguage,
+        customInstructions: String? = nil,
         debugFixtureEnabled: Bool
     ) -> AsyncThrowingStream<TranslationOutput, Error> {
         #if DEBUG
@@ -50,12 +51,16 @@ final class AppleIntelligenceService {
             }
         }
 
-        let sourceClause = source.isAutoDetect
-            ? "Detect the source language"
-            : "Source language is \(source.englishName)"
-        let instructions = """
-        You are Terso. \(sourceClause). Translate the user's text faithfully and naturally into \(target.englishName). Output only the translation.
-        """
+        let instructions: String
+        if let custom = customInstructions?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            instructions = custom
+        } else {
+            instructions = PromptTarget.render(
+                template: PromptTarget.appleIntelligence.defaultTemplate,
+                source: source,
+                target: target
+            )
+        }
 
         return AsyncThrowingStream { continuation in
             let task = Task {
