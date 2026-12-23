@@ -35,7 +35,7 @@ enum PromptTarget: String, CaseIterable, Identifiable, Codable, Sendable {
             """
         case .menuVision:
             return """
-            Translate dish names naturally into {target}. Keep each dish summary within 18 characters focusing on main ingredients, cooking method, and allergens or spice level. Choose 0 to 3 tags from: {allowedTags}.
+            Translate every dish name faithfully and naturally into {target}. Copy the printed original dish name and exact numeric price verbatim from the menu. Never invent dishes that are not in the photo.
             """
         }
     }
@@ -47,7 +47,7 @@ enum PromptTarget: String, CaseIterable, Identifiable, Codable, Sendable {
         case .cloudAI:
             ["{sourceClause}", "{source}", "{target}", "{formatRules}"]
         case .menuVision:
-            ["{target}", "{allowedTags}"]
+            ["{target}"]
         }
     }
 

@@ -7,17 +7,19 @@ import FoundationModels
 @MainActor
 final class AppleIntelligenceService {
     func currentAvailability() -> AppleIntelligenceAvailability {
+        // Prefer iOS 27 Private Cloud Compute server model when entitled & available;
+        // otherwise gracefully fall back to on-device SystemLanguageModel.
+        if #available(iOS 27, *) {
+            let cloud = PrivateCloudComputeLanguageModel()
+            if case .available = cloud.availability, !cloud.quotaUsage.isLimitReached {
+                return .availablePrivateCloud
+            }
+        }
         let onDevice = SystemLanguageModel.default
         switch onDevice.availability {
         case .available:
             return .availableOnDevice
         case .unavailable(let reason):
-            if #available(iOS 27, *) {
-                let cloud = PrivateCloudComputeLanguageModel()
-                if case .available = cloud.availability, !cloud.quotaUsage.isLimitReached {
-                    return .availablePrivateCloud
-                }
-            }
             switch reason {
             case .deviceNotEligible:
                 return .deviceNotEligible
