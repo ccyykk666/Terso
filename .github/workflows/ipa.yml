@@ -1,0 +1,27 @@
+name: Terso IPA
+on:
+  push:
+    branches: [build/ipa]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build unsigned iOS release
+        run: |
+          xcodebuild -version
+          xcodebuild -quiet -project Terso.xcodeproj -scheme Terso -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/Terso.app Payload/
+          zip -qry Terso.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Terso-unsigned
+          path: Terso.ipa
+          compression-level: 0
+          if-no-files-found: error
