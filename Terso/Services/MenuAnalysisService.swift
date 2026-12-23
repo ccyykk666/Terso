@@ -452,12 +452,14 @@ nonisolated struct MenuAnalysisService: Sendable {
         let ocrSection: String
         if !ocrHints.isEmpty {
             let lines = ocrHints.prefix(40).map { block in
-                let x = String(format: "%.2f", block.normalizedRect.minX)
-                let y = String(format: "%.2f", block.normalizedRect.minY)
-                return "- [\(x),\(y)] \(block.sourceText)"
+                let x = String(format: "%.3f", block.normalizedRect.minX)
+                let y = String(format: "%.3f", block.normalizedRect.minY)
+                let w = String(format: "%.3f", block.normalizedRect.width)
+                let h = String(format: "%.3f", block.normalizedRect.height)
+                return "- [\(x),\(y),\(w),\(h)] \(block.sourceText)"
             }.joined(separator: "\n")
             ocrSection = """
-            On-device OCR text extracted from this exact photo (with approximate [x, y] normalized positions, use this to avoid typos or hallucinated dishes):
+            On-device OCR text lines extracted from this exact photo with normalized [x,y,w,h] bounding boxes (use these exact boxes for `textBox` and exact text to avoid typos or hallucinated dishes):
             \(lines)
             """
         } else {

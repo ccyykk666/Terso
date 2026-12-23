@@ -314,4 +314,43 @@ struct TersoTests {
         state.openRouterTextModel = "openai/gpt-4o-mini"
         #expect(state.activeSupportedReasoningLevels.isEmpty)
     }
+
+    @Test("MenuDishLocator matches dish originalName accurately against diacritic OCR lines and falls back cleanly")
+    func menuDishLocatorAccuracy() throws {
+        let ocrBlocks: [CameraTextBlock] = [
+            CameraTextBlock(
+                id: "1",
+                sourceText: "Cơm Tấm Sườn Nướng",
+                translatedText: "烤排骨碎米饭",
+                normalizedRect: CGRect(x: 0.04, y: 0.28, width: 0.30, height: 0.05),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "2",
+                sourceText: "Phở Bò Đặc Biệt",
+                translatedText: "招牌牛肉河粉",
+                normalizedRect: CGRect(x: 0.52, y: 0.62, width: 0.26, height: 0.05),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+        ]
+
+        // Even when AI omits or misplaces textBox, OCR matching locks directly onto the printed line.
+        let phoDish = MenuDishItem(
+            translatedName: "招牌牛肉河粉",
+            originalName: "Pho Bo Dac Biet",
+            textBox: NormalizedBox(x: 0.1, y: 0.1, w: 0.2, h: 0.05)
+        )
+        let located = try #require(MenuDishLocator.locateBox(for: phoDish, in: ocrBlocks))
+        #expect(abs(located.x - 0.52) < 0.001)
+        #expect(abs(located.y - 0.62) < 0.001)
+
+        // When no OCR line matches, cleanly fall back to AI's textBox.
+        let fallbackDish = MenuDishItem(
+            translatedName: "炸春卷",
+            originalName: "Cha Gio",
+            textBox: NormalizedBox(x: 0.52, y: 0.26, w: 0.28, h: 0.05)
+        )
+        let fallbackBox = try #require(MenuDishLocator.locateBox(for: fallbackDish, in: ocrBlocks))
+        #expect(abs(fallbackBox.y - 0.26) < 0.001)
+    }
 }

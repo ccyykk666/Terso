@@ -132,6 +132,162 @@ struct CameraTextBlock: Identifiable, Equatable, Sendable {
     let usesLightText: Bool
 }
 
+/// Locates the most accurate normalized bounding box for a parsed menu dish by matching
+/// its printed `originalName` against pixel-accurate on-device Vision OCR text lines first,
+/// falling back to the AI model's `textBox` / `dishImageBox`.
+nonisolated enum MenuDishLocator {
+    static func locateBox(for dish: MenuDishItem, in ocrBlocks: [CameraTextBlock]) -> NormalizedBox? {
+        let query = normalize(dish.originalName)
+        guard !query.isEmpty, !ocrBlocks.isEmpty else {
+            return dish.textBox ?? dish.dishImageBox
+        }
+
+        let queryTokens = tokens(from: query)
+        let queryBigrams = bigrams(from: query)
+        let aiCenter: CGPoint? = dish.textBox.map {
+            CGPoint(x: $0.x + $0.w / 2, y: $0.y + $0.h / 2)
+        }
+
+        var scored: [(index: Int, score: Double, rect: CGRect)] = []
+        for (idx, block) in ocrBlocks.enumerated() {
+            let candidate = normalize(block.sourceText)
+            guard !candidate.isEmpty else { continue }
+            var score = similarity(
+                query: query,
+                queryTokens: queryTokens,
+                queryBigrams: queryBigrams,
+                candidate: candidate
+            )
+            if let aiCenter, score >= 0.30 {
+                let dist = hypot(block.normalizedRect.midX - aiCenter.x, block.normalizedRect.midY - aiCenter.y)
+                if dist < 0.18 {
+                    score += (0.18 - dist) * 0.7
+                }
+            }
+            if score >= 0.45 {
+                scored.append((idx, score, block.normalizedRect))
+            }
+        }
+
+        guard let best = scored.max(by: { $0.score < $1.score }) else {
+            return dish.textBox ?? dish.dishImageBox
+        }
+
+        // Merge an immediately adjacent line in the same column if it also matches part of the dish name
+        // (common on two-line wrapped dish titles).
+        var mergedRect = best.rect
+        let bestBlock = ocrBlocks[best.index]
+        for (idx, block) in ocrBlocks.enumerated() where idx != best.index {
+            let verticalGap = min(
+                abs(block.normalizedRect.minY - bestBlock.normalizedRect.maxY),
+                abs(bestBlock.normalizedRect.minY - block.normalizedRect.maxY)
+            )
+            let horizontalOverlap = min(block.normalizedRect.maxX, bestBlock.normalizedRect.maxX)
+                - max(block.normalizedRect.minX, bestBlock.normalizedRect.minX)
+            let minWidth = max(0.01, min(block.normalizedRect.width, bestBlock.normalizedRect.width))
+            guard verticalGap <= 0.032, horizontalOverlap / minWidth >= 0.35 else { continue }
+
+            let cand = normalize(block.sourceText)
+            let pairScore = similarity(
+                query: query,
+                queryTokens: queryTokens,
+                queryBigrams: queryBigrams,
+                candidate: cand
+            )
+            if pairScore >= 0.42 {
+                let combinedText = normalize(bestBlock.sourceText + " " + block.sourceText)
+                let combinedScore = similarity(
+                    query: query,
+                    queryTokens: queryTokens,
+                    queryBigrams: queryBigrams,
+                    candidate: combinedText
+                )
+                if combinedScore > best.score + 0.03 {
+                    mergedRect = mergedRect.union(block.normalizedRect)
+                }
+            }
+        }
+
+        let box = NormalizedBox(
+            x: Double(mergedRect.origin.x),
+            y: Double(mergedRect.origin.y),
+            w: Double(mergedRect.size.width),
+            h: Double(mergedRect.size.height)
+        )
+        return box.isValid ? box : (dish.textBox ?? dish.dishImageBox)
+    }
+
+    private static func normalize(_ text: String) -> String {
+        let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+        let scalars = folded.unicodeScalars.map { scalar -> Character in
+            if CharacterSet.alphanumerics.contains(scalar) || CharacterSet.whitespaces.contains(scalar) {
+                return Character(scalar)
+            }
+            return " "
+        }
+        return String(scalars)
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+    }
+
+    private static func tokens(from normalized: String) -> Set<String> {
+        Set(normalized.split(separator: " ").map(String.init).filter { !$0.isEmpty })
+    }
+
+    private static func bigrams(from normalized: String) -> Set<String> {
+        let compact = normalized.replacingOccurrences(of: " ", with: "")
+        let chars = Array(compact)
+        guard chars.count >= 2 else { return compact.isEmpty ? [] : [compact] }
+        var set = Set<String>()
+        for i in 0..<(chars.count - 1) {
+            set.insert(String(chars[i...i + 1]))
+        }
+        return set
+    }
+
+    private static func similarity(
+        query: String,
+        queryTokens: Set<String>,
+        queryBigrams: Set<String>,
+        candidate: String
+    ) -> Double {
+        if query == candidate { return 1.0 }
+
+        let compactQ = query.replacingOccurrences(of: " ", with: "")
+        let compactC = candidate.replacingOccurrences(of: " ", with: "")
+        if !compactQ.isEmpty && !compactC.isEmpty {
+            if compactQ == compactC { return 0.98 }
+            if compactC.contains(compactQ) || compactQ.contains(compactC) {
+                let ratio = Double(min(compactQ.count, compactC.count)) / Double(max(compactQ.count, compactC.count))
+                return 0.72 + 0.24 * ratio
+            }
+        }
+
+        let candTokens = tokens(from: candidate)
+        let tokenScore: Double
+        if !queryTokens.isEmpty && !candTokens.isEmpty {
+            let intersection = queryTokens.intersection(candTokens).count
+            let precision = Double(intersection) / Double(candTokens.count)
+            let recall = Double(intersection) / Double(queryTokens.count)
+            tokenScore = (precision + recall) > 0 ? (2 * precision * recall / (precision + recall)) : 0
+        } else {
+            tokenScore = 0
+        }
+
+        let candBigrams = bigrams(from: candidate)
+        let bigramScore: Double
+        if !queryBigrams.isEmpty && !candBigrams.isEmpty {
+            let intersection = queryBigrams.intersection(candBigrams).count
+            let union = queryBigrams.union(candBigrams).count
+            bigramScore = union > 0 ? Double(intersection) / Double(union) : 0
+        } else {
+            bigramScore = 0
+        }
+
+        return max(tokenScore, bigramScore)
+    }
+}
+
 struct CurrencyInfo: Identifiable, Hashable, Sendable {
     let code: String
     let symbol: String
