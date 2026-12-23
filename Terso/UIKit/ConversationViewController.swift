@@ -13,6 +13,7 @@ final class ConversationViewController: UIViewController {
     private var clearBarButton: UIBarButtonItem!
     private var doneBarButton: UIBarButtonItem!
 
+    private let topContainer = UIView()
     private let topPane = SpeakerPane(side: .top)
     private let bottomPane = SpeakerPane(side: .bottom)
     private var hasAppliedInitialTransform = false
@@ -79,7 +80,18 @@ final class ConversationViewController: UIViewController {
         fallbackLabel.textColor = .secondaryLabel
         fallbackLabel.isHidden = true
 
-        let cardsStack = UIStackView(arrangedSubviews: [topPane, bottomPane])
+        topContainer.backgroundColor = .clear
+        topContainer.translatesAutoresizingMaskIntoConstraints = false
+        topPane.translatesAutoresizingMaskIntoConstraints = false
+        topContainer.addSubview(topPane)
+        NSLayoutConstraint.activate([
+            topPane.topAnchor.constraint(equalTo: topContainer.topAnchor),
+            topPane.bottomAnchor.constraint(equalTo: topContainer.bottomAnchor),
+            topPane.leadingAnchor.constraint(equalTo: topContainer.leadingAnchor),
+            topPane.trailingAnchor.constraint(equalTo: topContainer.trailingAnchor),
+        ])
+
+        let cardsStack = UIStackView(arrangedSubviews: [topContainer, bottomPane])
         cardsStack.axis = .vertical
         cardsStack.spacing = 12
         cardsStack.distribution = .fillEqually
@@ -90,11 +102,16 @@ final class ConversationViewController: UIViewController {
         outerStack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(outerStack)
 
+        let restingBottom = outerStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12)
+        restingBottom.priority = .defaultHigh
+
         NSLayoutConstraint.activate([
             outerStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
             outerStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             outerStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            outerStack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -10),
+            outerStack.bottomAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+            outerStack.bottomAnchor.constraint(lessThanOrEqualTo: view.keyboardLayoutGuide.topAnchor, constant: -10),
+            restingBottom,
         ])
     }
 
@@ -266,6 +283,7 @@ private final class SpeakerPane: UIView, UITextViewDelegate {
     private let side: ConversationTurn.SpeakerSide
     private let transcript = UITextView()
     private let inputTextView = LocalizedTextView()
+    private let emptySpacer = UIView()
     private let languageButton = UIButton(configuration: .plain())
     let speakButton = UIButton(configuration: .plain())
     let micButton = UIButton(configuration: .plain())
@@ -334,11 +352,18 @@ private final class SpeakerPane: UIView, UITextViewDelegate {
         inputTextView.returnKeyType = .send
         inputTextView.minHeight = 44
         inputTextView.maxHeight = 96
-        inputTextView.setContentHuggingPriority(.defaultHigh, for: .vertical)
+        inputTextView.setContentHuggingPriority(.required, for: .vertical)
+        inputTextView.setContentCompressionResistancePriority(.required, for: .vertical)
         inputTextView.accessibilityIdentifier = side == .top ? "terso.convTopInput" : "terso.convBottomInput"
         inputTextView.translatesAutoresizingMaskIntoConstraints = false
 
-        let bodyStack = UIStackView(arrangedSubviews: [transcript, inputTextView])
+        emptySpacer.backgroundColor = .clear
+        emptySpacer.isUserInteractionEnabled = false
+        emptySpacer.setContentHuggingPriority(.fittingSizeLevel, for: .vertical)
+        emptySpacer.setContentCompressionResistancePriority(.fittingSizeLevel, for: .vertical)
+        emptySpacer.translatesAutoresizingMaskIntoConstraints = false
+
+        let bodyStack = UIStackView(arrangedSubviews: [transcript, inputTextView, emptySpacer])
         bodyStack.axis = .vertical
         bodyStack.spacing = 6
         bodyStack.translatesAutoresizingMaskIntoConstraints = false
@@ -433,6 +458,7 @@ private final class SpeakerPane: UIView, UITextViewDelegate {
                 .font: UIFont.preferredFont(forTextStyle: .body), .foregroundColor: UIColor.systemRed,
             ]))
             transcript.isHidden = false
+            emptySpacer.isHidden = true
         } else if let turn {
             let translation = turn.isStreaming && turn.translatedText.isEmpty ? "翻译中…" : turn.translatedText
             let secondary = turn.side == side ? translation : turn.sourceText
@@ -446,8 +472,10 @@ private final class SpeakerPane: UIView, UITextViewDelegate {
                 .font: UIFont.preferredFont(forTextStyle: .title3), .foregroundColor: UIColor.label,
             ]))
             transcript.isHidden = false
+            emptySpacer.isHidden = true
         } else {
             transcript.isHidden = true
+            emptySpacer.isHidden = false
         }
         transcript.attributedText = content
     }
