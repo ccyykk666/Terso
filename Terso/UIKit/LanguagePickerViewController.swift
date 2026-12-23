@@ -43,6 +43,7 @@ final class LanguagePickerViewController: UITableViewController, UISearchResults
         searchController.searchBar.placeholder = "搜索语言"
         searchController.searchBar.searchTextField.accessibilityIdentifier = "terso.languageSearch"
         tableView.keyboardDismissMode = .onDrag
+        tableView.topEdgeEffect.style = .soft
         navigationItem.searchController = searchController
         navigationItem.hidesSearchBarWhenScrolling = false
         definesPresentationContext = true

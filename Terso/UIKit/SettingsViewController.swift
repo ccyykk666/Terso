@@ -26,12 +26,16 @@ private func makeUniformSettingsTile(
     assetName: String? = nil,
     systemName: String? = nil,
     glyphSize: CGFloat = 16,
+    accentColor: UIColor? = nil,
     traits: UITraitCollection
 ) -> UIImage {
     let canvas = CGSize(width: 28, height: 28)
-    let tileBg = UIColor.tertiarySystemFill.resolvedColor(with: traits)
-    let tileBorder = UIColor.separator.withAlphaComponent(0.28).resolvedColor(with: traits)
-    let glyphTint = UIColor.label.resolvedColor(with: traits)
+    let resolvedAccent = accentColor?.resolvedColor(with: traits)
+    let tileBg = resolvedAccent?.withAlphaComponent(0.16)
+        ?? UIColor.tertiarySystemFill.resolvedColor(with: traits)
+    let tileBorder = resolvedAccent?.withAlphaComponent(0.28)
+        ?? UIColor.separator.withAlphaComponent(0.28).resolvedColor(with: traits)
+    let glyphTint = resolvedAccent ?? UIColor.label.resolvedColor(with: traits)
 
     let renderer = UIGraphicsImageRenderer(size: canvas)
     let image = renderer.image { _ in
@@ -47,7 +51,7 @@ private func makeUniformSettingsTile(
         if let assetName, let loaded = UIImage(named: assetName) {
             glyph = loaded.withTintColor(glyphTint, renderingMode: .alwaysOriginal)
         } else if let systemName {
-            let symCfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+            let symCfg = UIImage.SymbolConfiguration(pointSize: glyphSize, weight: .semibold)
             glyph = UIImage(systemName: systemName, withConfiguration: symCfg)?
                 .withTintColor(glyphTint, renderingMode: .alwaysOriginal)
         }
@@ -66,28 +70,6 @@ private func makeUniformSettingsTile(
         }
     }
     return image.withRenderingMode(.alwaysOriginal)
-}
-
-@MainActor
-private func makeAlignedSymbolIcon(systemName: String, fitSize: CGFloat = 18) -> UIImage? {
-    let canvas = CGSize(width: 28, height: 28)
-    let config = UIImage.SymbolConfiguration(pointSize: 20, weight: .medium)
-    guard let symbol = UIImage(systemName: systemName, withConfiguration: config) else { return nil }
-    let maxDim = max(symbol.size.width, symbol.size.height)
-    guard maxDim > 0 else { return nil }
-    let scale = fitSize / maxDim
-    let drawSize = CGSize(width: symbol.size.width * scale, height: symbol.size.height * scale)
-    let renderer = UIGraphicsImageRenderer(size: canvas)
-    let drawn = renderer.image { _ in
-        let rect = CGRect(
-            x: (canvas.width - drawSize.width) / 2,
-            y: (canvas.height - drawSize.height) / 2,
-            width: drawSize.width,
-            height: drawSize.height
-        )
-        symbol.draw(in: rect)
-    }
-    return drawn.withRenderingMode(.alwaysTemplate)
 }
 
 @MainActor
@@ -119,10 +101,10 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         var title: String? {
             switch self {
             case .aiAccounts: "授权"
-            case .engineRouting: "翻译引擎"
-            case .cameraAndRates: "相机与汇率"
+            case .engineRouting: "引擎"
+            case .cameraAndRates: "汇率"
             case .system: "系统"
-            case .dataAndAbout: "数据与关于"
+            case .dataAndAbout: "关于"
             case .credit: nil
             }
         }
@@ -198,6 +180,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
 
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "DefaultCell")
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "CreditCell")
+        tableView.topEdgeEffect.style = .soft
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (vc: SettingsViewController, _) in
             vc.tableView.reloadData()
@@ -473,7 +456,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
 
         case .autoOrder:
             var config = UIListContentConfiguration.valueCell()
-            config.text = "自动顺序"
+            config.text = "翻译顺序"
             config.textProperties.numberOfLines = 1
             config.secondaryText = appState.engineOrderSummary
             config.secondaryTextProperties.numberOfLines = 1
@@ -484,7 +467,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
 
         case .promptManagement:
             var config = UIListContentConfiguration.valueCell()
-            config.text = "提示词管理"
+            config.text = "提示词"
             config.textProperties.numberOfLines = 1
             config.secondaryText = appState.hasAnyCustomPrompt ? "已自定义" : "默认"
             config.secondaryTextProperties.numberOfLines = 1
@@ -531,10 +514,10 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
     private func configureCameraRateCell(_ cell: UITableViewCell, row: Int) {
         if row == 0 {
             var config = cell.defaultContentConfiguration()
-            config.text = "换算币种"
+            config.text = "默认币种"
             cell.contentConfiguration = config
             var actions: [UIAction] = [
-                UIAction(title: "自动匹配目标语言", state: appState.preferredTargetCurrencyCode == nil ? .on : .off) { [weak self] _ in
+                UIAction(title: "自动", state: appState.preferredTargetCurrencyCode == nil ? .on : .off) { [weak self] _ in
                     self?.appState.preferredTargetCurrencyCode = nil
                 },
             ]
@@ -543,10 +526,10 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
                     self?.appState.preferredTargetCurrencyCode = info.code
                 }
             })
-            cell.accessoryView = makePopUpButton(label: "换算币种", actions: actions)
+            cell.accessoryView = makePopUpButton(label: "默认币种", actions: actions)
         } else {
             var config = UIListContentConfiguration.valueCell()
-            config.text = "汇率更新"
+            config.text = "更新汇率"
             if appState.isRefreshingRates {
                 config.secondaryText = "更新中…"
             } else if let rates = appState.exchangeRates {
@@ -572,7 +555,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
             cell.accessoryView = toggle
         case 1:
             var config = cell.defaultContentConfiguration()
-            config.text = "离线语言包"
+            config.text = "语言包"
             cell.contentConfiguration = config
             cell.accessoryType = .disclosureIndicator
             cell.selectionStyle = .default
@@ -743,7 +726,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
     }
 
     private func confirmClearHistory() {
-        let alert = UIAlertController(title: "清空翻译历史？", message: "已收藏内容将保留。", preferredStyle: .alert)
+        let alert = UIAlertController(title: "清空未收藏历史？", message: nil, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "清空", style: .destructive) { [weak self] _ in
             self?.appState.clearUnfavoritedHistory()
         })
@@ -849,6 +832,7 @@ final class ModelSelectionViewController: UITableViewController {
         title = "模型配置"
         navigationItem.largeTitleDisplayMode = .never
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "ModelSelCell")
+        tableView.topEdgeEffect.style = .soft
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (vc: ModelSelectionViewController, _) in
             vc.tableView.reloadData()
@@ -889,8 +873,7 @@ final class ModelSelectionViewController: UITableViewController {
         if connectedEntries.isEmpty {
             var config = UIContentUnavailableConfiguration.empty()
             config.image = UIImage(systemName: "cpu")
-            config.text = "暂无已接入模型"
-            config.secondaryText = "请先在「授权」中登录账号或添加 API 密钥"
+            config.text = "未接入模型"
             contentUnavailableConfiguration = config
         } else {
             contentUnavailableConfiguration = nil
@@ -903,8 +886,8 @@ final class ModelSelectionViewController: UITableViewController {
 
     override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
         switch section {
-        case 0: "已接入"
-        case 1: "模型与思考"
+        case 0: "渠道"
+        case 1: "参数"
         default: nil
         }
     }
@@ -926,15 +909,15 @@ final class ModelSelectionViewController: UITableViewController {
         }
     }
 
-    private var activeStatusFooterInfo: (color: UIColor, text: String)? {
+    private var activeStatusFooterInfo: (symbol: String, color: UIColor, text: String)? {
         switch activeConnectionTest {
         case .success(let ms):
-            return (TersoTheme.uiTagPositiveText, "连接成功 · \(ms) ms")
+            return ("checkmark.circle.fill", TersoTheme.uiTagPositiveText, "连接成功 · \(ms) ms")
         case .failure(let msg) where !msg.isEmpty:
-            return (.systemRed, msg)
+            return ("exclamationmark.circle.fill", .systemRed, msg)
         default:
             if let summary = appState.lastAIErrorSummary, !summary.isEmpty {
-                return (.systemRed, summary)
+                return ("exclamationmark.circle.fill", .systemRed, summary)
             }
             return nil
         }
@@ -942,34 +925,7 @@ final class ModelSelectionViewController: UITableViewController {
 
     override func tableView(_ tableView: UITableView, viewForFooterInSection section: Int) -> UIView? {
         guard section == 2, let info = activeStatusFooterInfo else { return nil }
-        let container = UIView()
-        let dot = UIView()
-        dot.backgroundColor = info.color
-        dot.layer.cornerRadius = 3.5
-        dot.translatesAutoresizingMaskIntoConstraints = false
-
-        let label = UILabel()
-        label.text = info.text
-        label.font = .preferredFont(forTextStyle: .footnote)
-        label.adjustsFontForContentSizeCategory = true
-        label.textColor = .secondaryLabel
-        label.numberOfLines = 0
-        label.translatesAutoresizingMaskIntoConstraints = false
-
-        container.addSubview(dot)
-        container.addSubview(label)
-        NSLayoutConstraint.activate([
-            dot.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 20),
-            dot.topAnchor.constraint(equalTo: container.topAnchor, constant: 13),
-            dot.widthAnchor.constraint(equalToConstant: 7),
-            dot.heightAnchor.constraint(equalToConstant: 7),
-
-            label.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 8),
-            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -20),
-            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
-            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8),
-        ])
-        return container
+        return makeStatusFooterView(symbol: info.symbol, color: info.color, text: info.text)
     }
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
@@ -1099,7 +1055,7 @@ final class ModelSelectionViewController: UITableViewController {
 
         case .manualEdit:
             var config = cell.defaultContentConfiguration()
-            config.text = "编辑模型配置"
+            config.text = "编辑模型"
             config.textProperties.color = view.tintColor
             cell.contentConfiguration = config
             cell.accessoryType = .disclosureIndicator
@@ -1216,6 +1172,7 @@ final class ManualModelsListViewController: UITableViewController {
         title = "API 密钥"
         navigationItem.largeTitleDisplayMode = .never
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "ModelCell")
+        tableView.topEdgeEffect.style = .soft
 
         observer.start { [weak self] in
             guard let self else { return }
@@ -1371,6 +1328,7 @@ final class ModelConfigEditorViewController: UITableViewController {
         title = editingProfile == nil ? "添加模型" : "编辑模型"
         navigationItem.largeTitleDisplayMode = .never
         tableView.keyboardDismissMode = .interactive
+        tableView.topEdgeEffect.style = .soft
 
         saveItem = UIBarButtonItem(title: "保存", style: .prominent, target: self, action: #selector(saveTapped))
         saveItem.accessibilityIdentifier = "terso.saveModelButton"
@@ -1619,7 +1577,7 @@ final class ModelConfigEditorViewController: UITableViewController {
                 let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
                 cell.selectionStyle = canFetchModels ? .default : .none
                 var config = UIListContentConfiguration.valueCell()
-                config.text = isFetchingModels ? "正在拉取模型…" : "在线拉取可用模型"
+                config.text = isFetchingModels ? "拉取中…" : "拉取模型"
                 config.textProperties.color = canFetchModels ? view.tintColor : .tertiaryLabel
                 if isFetchingModels {
                     let spinner = UIActivityIndicatorView(style: .medium)
@@ -1636,23 +1594,14 @@ final class ModelConfigEditorViewController: UITableViewController {
             cell.selectionStyle = (canSave && testResult != .testing) ? .default : .none
             cell.accessibilityIdentifier = "terso.testConnectionButton"
 
-            var config = UIListContentConfiguration.valueCell()
+            var config = cell.defaultContentConfiguration()
             config.text = testResult == .testing ? "测试中…" : "测试连接"
             config.textProperties.color = canSave && testResult != .testing ? view.tintColor : .tertiaryLabel
-            switch testResult {
-            case .idle:
-                break
-            case .testing:
+            config.textProperties.numberOfLines = 1
+            if testResult == .testing {
                 let spinner = UIActivityIndicatorView(style: .medium)
                 spinner.startAnimating()
                 cell.accessoryView = spinner
-            case .success(let ms):
-                config.secondaryText = "连接成功 · \(ms) ms"
-            case .failure(let message):
-                config.prefersSideBySideTextAndSecondaryText = false
-                config.secondaryText = message
-                config.secondaryTextProperties.numberOfLines = 0
-                config.secondaryTextProperties.color = .systemRed
             }
             cell.contentConfiguration = config
             return cell
@@ -1675,6 +1624,18 @@ final class ModelConfigEditorViewController: UITableViewController {
         config.textProperties.color = .systemRed
         cell.contentConfiguration = config
         return cell
+    }
+
+    override func tableView(_ tableView: UITableView, viewForFooterInSection section: Int) -> UIView? {
+        guard section == 1 else { return nil }
+        switch testResult {
+        case .success(let ms):
+            return makeStatusFooterView(symbol: "checkmark.circle.fill", color: TersoTheme.uiTagPositiveText, text: "连接成功 · \(ms) ms")
+        case .failure(let message) where !message.isEmpty:
+            return makeStatusFooterView(symbol: "exclamationmark.circle.fill", color: .systemRed, text: message)
+        default:
+            return nil
+        }
     }
 
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
@@ -1747,7 +1708,7 @@ final class EngineOrderViewController: UITableViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "翻译引擎排序"
+        title = "翻译顺序"
         navigationItem.largeTitleDisplayMode = .never
         navigationItem.rightBarButtonItem = UIBarButtonItem(
             title: "恢复默认",
@@ -1756,7 +1717,11 @@ final class EngineOrderViewController: UITableViewController {
             action: #selector(resetTapped)
         )
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "OrderCell")
+        tableView.topEdgeEffect.style = .soft
         tableView.isEditing = true
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (vc: EngineOrderViewController, _) in
+            vc.tableView.reloadData()
+        }
     }
 
     @objc private func resetTapped() {
@@ -1780,9 +1745,15 @@ final class EngineOrderViewController: UITableViewController {
         let engine = appState.engineOrder[indexPath.row]
         var config = cell.defaultContentConfiguration()
         config.text = engine.orderListName
+        let tile = makeUniformSettingsTile(
+            systemName: engine.systemIconName,
+            glyphSize: 17,
+            accentColor: engine.uiDotColor,
+            traits: traitCollection
+        )
         applyLeadingIcon(
             &config,
-            image: makeAlignedSymbolIcon(systemName: engine.systemIconName, fitSize: 18),
+            image: tile,
             tintColor: engine.uiDotColor,
             cell: cell
         )
@@ -1831,9 +1802,10 @@ final class PromptManagementViewController: UITableViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "提示词管理"
+        title = "提示词"
         navigationItem.largeTitleDisplayMode = .never
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "PromptCell")
+        tableView.topEdgeEffect.style = .soft
 
         observer.start { [weak self] in
             guard let self else { return }
@@ -1848,7 +1820,7 @@ final class PromptManagementViewController: UITableViewController {
     }
 
     override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
-        section == 0 ? "当前生效提示词" : "已保存预设"
+        section == 0 ? nil : "预设"
     }
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
@@ -1862,24 +1834,17 @@ final class PromptManagementViewController: UITableViewController {
 
         if indexPath.section == 0 {
             let target = PromptTarget.allCases[indexPath.row]
-            let template = appState.promptTemplate(for: target)
             let isCustom = appState.isPromptCustomized(for: target)
 
-            var config = cell.defaultContentConfiguration()
-            config.text = isCustom ? "\(target.displayName) · 已自定义" : target.displayName
-            config.secondaryText = template.replacingOccurrences(of: "\n", with: " ")
-            config.secondaryTextProperties.numberOfLines = 2
-            config.secondaryTextProperties.color = .secondaryLabel
-            config.secondaryTextProperties.font = .preferredFont(forTextStyle: .footnote)
+            var config = UIListContentConfiguration.valueCell()
+            config.text = target.shortName
+            config.secondaryText = isCustom ? "已修改" : nil
             cell.contentConfiguration = config
         } else {
             let preset = appState.savedPromptPresets[indexPath.row]
-            var config = cell.defaultContentConfiguration()
-            config.text = "\(preset.name) · \(preset.target.shortName)"
-            config.secondaryText = preset.body.replacingOccurrences(of: "\n", with: " ")
-            config.secondaryTextProperties.numberOfLines = 2
-            config.secondaryTextProperties.color = .secondaryLabel
-            config.secondaryTextProperties.font = .preferredFont(forTextStyle: .footnote)
+            var config = UIListContentConfiguration.valueCell()
+            config.text = preset.name
+            config.secondaryText = preset.target.shortName
             cell.contentConfiguration = config
             cell.accessoryType = .none
         }
@@ -1927,19 +1892,18 @@ final class PromptManagementViewController: UITableViewController {
     }
 }
 
-final class PromptEditorViewController: UIViewController {
+final class PromptEditorViewController: UITableViewController {
     private let appState: AppState
     private let target: PromptTarget
     private let initialDraft: String?
 
     private let textView = UITextView()
-    private let chipScroll = UIScrollView()
 
     init(appState: AppState, target: PromptTarget, initialDraft: String? = nil) {
         self.appState = appState
         self.target = target
         self.initialDraft = initialDraft
-        super.init(nibName: nil, bundle: nil)
+        super.init(style: .insetGrouped)
     }
 
     @available(*, unavailable)
@@ -1949,114 +1913,72 @@ final class PromptEditorViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = target.displayName
+        title = target.shortName
         navigationItem.largeTitleDisplayMode = .never
-        view.backgroundColor = .systemGroupedBackground
+        tableView.topEdgeEffect.style = .soft
+        tableView.keyboardDismissMode = .interactive
 
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
+        let saveItem = UIBarButtonItem(
             title: "保存",
             style: .prominent,
             target: self,
             action: #selector(saveTapped)
         )
-
-        setupLayout()
-        textView.text = initialDraft ?? appState.promptTemplate(for: target)
-    }
-
-    private func setupLayout() {
-        chipScroll.showsHorizontalScrollIndicator = false
-        chipScroll.translatesAutoresizingMaskIntoConstraints = false
-
-        let chipStack = UIStackView()
-        chipStack.axis = .horizontal
-        chipStack.spacing = 8
-        chipStack.translatesAutoresizingMaskIntoConstraints = false
-        chipScroll.addSubview(chipStack)
-
-        for placeholder in target.availablePlaceholders {
-            var config = UIButton.Configuration.tinted()
-            config.title = placeholder
-            config.cornerStyle = .capsule
-            config.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
-            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-                var out = incoming
-                out.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
-                return out
-            }
-            let chip = UIButton(configuration: config)
-            chip.addAction(UIAction { [weak self] _ in
-                self?.insertPlaceholder(placeholder)
-            }, for: .touchUpInside)
-            chipStack.addArrangedSubview(chip)
-        }
-
-        let card = UIView()
-        card.backgroundColor = .secondarySystemGroupedBackground
-        card.layer.cornerRadius = 16
-        card.layer.cornerCurve = .continuous
-        card.translatesAutoresizingMaskIntoConstraints = false
+        let moreItem = UIBarButtonItem(
+            image: UIImage(systemName: "ellipsis.circle"),
+            menu: makeActionsMenu()
+        )
+        moreItem.accessibilityLabel = "更多"
+        navigationItem.rightBarButtonItems = [saveItem, moreItem]
 
         textView.backgroundColor = .clear
         textView.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
         textView.textColor = .label
         textView.autocorrectionType = .no
         textView.autocapitalizationType = .none
-        textView.textContainerInset = UIEdgeInsets(top: 14, left: 12, bottom: 14, right: 12)
+        textView.textContainerInset = UIEdgeInsets(top: 10, left: 0, bottom: 10, right: 0)
+        textView.textContainer.lineFragmentPadding = 0
+        textView.text = initialDraft ?? appState.promptTemplate(for: target)
+    }
+
+    private func makeActionsMenu() -> UIMenu {
+        let variableActions = target.availablePlaceholders.map { token in
+            UIAction(title: token, image: UIImage(systemName: "curlybraces")) { [weak self] _ in
+                self?.insertPlaceholder(token)
+            }
+        }
+        let variablesMenu = UIMenu(title: "插入变量", image: UIImage(systemName: "plus"), children: variableActions)
+        let savePreset = UIAction(title: "存为预设", image: UIImage(systemName: "bookmark")) { [weak self] _ in
+            self?.saveAsPresetTapped()
+        }
+        let reset = UIAction(
+            title: "恢复默认",
+            image: UIImage(systemName: "arrow.counterclockwise"),
+            attributes: .destructive
+        ) { [weak self] _ in
+            self?.resetTapped()
+        }
+        return UIMenu(children: [variablesMenu, savePreset, reset])
+    }
+
+    override func numberOfSections(in tableView: UITableView) -> Int { 1 }
+
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { 1 }
+
+    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
+        cell.selectionStyle = .none
         textView.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(textView)
-
-        var presetConfig = UIButton.Configuration.tinted()
-        presetConfig.title = "存为预设"
-        presetConfig.cornerStyle = .capsule
-        let savePresetButton = UIButton(configuration: presetConfig)
-        savePresetButton.addTarget(self, action: #selector(saveAsPresetTapped), for: .touchUpInside)
-
-        var resetConfig = UIButton.Configuration.tinted()
-        resetConfig.title = "恢复默认"
-        resetConfig.baseForegroundColor = .systemRed
-        resetConfig.baseBackgroundColor = .systemRed
-        resetConfig.cornerStyle = .capsule
-        let resetButton = UIButton(configuration: resetConfig)
-        resetButton.addTarget(self, action: #selector(resetTapped), for: .touchUpInside)
-
-        let actionStack = UIStackView(arrangedSubviews: [savePresetButton, resetButton])
-        actionStack.axis = .horizontal
-        actionStack.spacing = 10
-        actionStack.distribution = .fillEqually
-        actionStack.translatesAutoresizingMaskIntoConstraints = false
-
-        view.addSubview(chipScroll)
-        view.addSubview(card)
-        view.addSubview(actionStack)
-
+        cell.contentView.addSubview(textView)
+        let margins = cell.contentView.layoutMarginsGuide
         NSLayoutConstraint.activate([
-            chipScroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
-            chipScroll.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            chipScroll.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            chipScroll.heightAnchor.constraint(equalToConstant: 32),
-
-            chipStack.topAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.topAnchor),
-            chipStack.bottomAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.bottomAnchor),
-            chipStack.leadingAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.leadingAnchor),
-            chipStack.trailingAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.trailingAnchor),
-            chipStack.heightAnchor.constraint(equalTo: chipScroll.frameLayoutGuide.heightAnchor),
-
-            card.topAnchor.constraint(equalTo: chipScroll.bottomAnchor, constant: 10),
-            card.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            card.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            card.bottomAnchor.constraint(equalTo: actionStack.topAnchor, constant: -12),
-
-            textView.topAnchor.constraint(equalTo: card.topAnchor),
-            textView.bottomAnchor.constraint(equalTo: card.bottomAnchor),
-            textView.leadingAnchor.constraint(equalTo: card.leadingAnchor),
-            textView.trailingAnchor.constraint(equalTo: card.trailingAnchor),
-
-            actionStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            actionStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            actionStack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -12),
-            actionStack.heightAnchor.constraint(equalToConstant: 44),
+            textView.topAnchor.constraint(equalTo: cell.contentView.topAnchor, constant: 4),
+            textView.bottomAnchor.constraint(equalTo: cell.contentView.bottomAnchor, constant: -4),
+            textView.leadingAnchor.constraint(equalTo: margins.leadingAnchor),
+            textView.trailingAnchor.constraint(equalTo: margins.trailingAnchor),
+            textView.heightAnchor.constraint(greaterThanOrEqualToConstant: 240),
         ])
+        return cell
     }
 
     private func insertPlaceholder(_ token: String) {
@@ -2070,12 +1992,12 @@ final class PromptEditorViewController: UIViewController {
         navigationController?.popViewController(animated: true)
     }
 
-    @objc private func saveAsPresetTapped() {
+    private func saveAsPresetTapped() {
         let body = (textView.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty else { return }
-        let alert = UIAlertController(title: "保存提示词预设", message: nil, preferredStyle: .alert)
+        let alert = UIAlertController(title: "存为预设", message: nil, preferredStyle: .alert)
         alert.addTextField { field in
-            field.placeholder = "例如：简洁口语 / 商务书面"
+            field.placeholder = "预设名称"
         }
         alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self] _ in
             guard let self, let name = alert.textFields?.first?.text, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -2086,9 +2008,9 @@ final class PromptEditorViewController: UIViewController {
         present(alert, animated: true)
     }
 
-    @objc private func resetTapped() {
-        let alert = UIAlertController(title: "恢复默认提示词？", message: nil, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "恢复默认", style: .destructive) { [weak self] _ in
+    private func resetTapped() {
+        let alert = UIAlertController(title: "恢复默认？", message: nil, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "恢复", style: .destructive) { [weak self] _ in
             guard let self else { return }
             self.appState.resetPrompt(for: self.target)
             self.textView.text = self.target.defaultTemplate
@@ -2097,4 +2019,37 @@ final class PromptEditorViewController: UIViewController {
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         present(alert, animated: true)
     }
+}
+
+@MainActor
+private func makeStatusFooterView(symbol: String, color: UIColor, text: String) -> UIView {
+    let container = UIView()
+    let iconConfig = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+    let iconView = UIImageView(image: UIImage(systemName: symbol, withConfiguration: iconConfig))
+    iconView.tintColor = color
+    iconView.contentMode = .scaleAspectFit
+    iconView.translatesAutoresizingMaskIntoConstraints = false
+
+    let label = UILabel()
+    label.text = text
+    label.font = .preferredFont(forTextStyle: .footnote)
+    label.adjustsFontForContentSizeCategory = true
+    label.textColor = .secondaryLabel
+    label.numberOfLines = 0
+    label.translatesAutoresizingMaskIntoConstraints = false
+
+    container.addSubview(iconView)
+    container.addSubview(label)
+    NSLayoutConstraint.activate([
+        iconView.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 20),
+        iconView.topAnchor.constraint(equalTo: container.topAnchor, constant: 10),
+        iconView.widthAnchor.constraint(equalToConstant: 15),
+        iconView.heightAnchor.constraint(equalToConstant: 15),
+
+        label.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 7),
+        label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -20),
+        label.topAnchor.constraint(equalTo: container.topAnchor, constant: 9),
+        label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8),
+    ])
+    return container
 }
