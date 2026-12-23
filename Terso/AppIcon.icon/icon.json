@@ -155,54 +155,6 @@
         "enabled": true,
         "value": 0.22
       }
-    },
-    {
-      "name": "PaperPlate",
-      "layers": [
-        {
-          "name": "GlassPlate",
-          "image-name": "PaperPlate.svg",
-          "glass": true,
-          "fill-specializations": [
-            {
-              "value": {
-                "linear-gradient": [
-                  "srgb:1.00000,1.00000,1.00000,1.00000",
-                  "srgb:0.97647,0.96863,0.95294,1.00000"
-                ]
-              }
-            },
-            {
-              "appearance": "dark",
-              "value": {
-                "linear-gradient": [
-                  "srgb:0.20000,0.19608,0.18039,1.00000",
-                  "srgb:0.14902,0.14510,0.13333,1.00000"
-                ]
-              }
-            },
-            {
-              "appearance": "tinted",
-              "value": {
-                "linear-gradient": [
-                  "gray:0.32000,1.00000",
-                  "gray:0.22000,1.00000"
-                ]
-              }
-            }
-          ]
-        }
-      ],
-      "lighting": "individual",
-      "specular": true,
-      "shadow": {
-        "kind": "neutral",
-        "opacity": 0.24
-      },
-      "translucency": {
-        "enabled": true,
-        "value": 0.42
-      }
     }
   ],
   "supported-platforms": {
