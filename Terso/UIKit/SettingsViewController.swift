@@ -534,20 +534,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
             switch accountRows[indexPath.row] {
             case .chatGPT:
                 handleChatGPTTapped()
-            case .chatGPTModel:
-            var config = cell.defaultContentConfiguration()
-            config.text = "ChatGPT 模型"
-            cell.contentConfiguration = config
-            cell.accessoryView = makePopUpButton(
-                label: "ChatGPT 模型",
-                actions: appState.chatGPTAvailableModels.map { option in
-                    UIAction(title: option.displayName, state: option.slug == appState.chatGPTModelSlug ? .on : .off) { [weak self] _ in
-                        self?.appState.chatGPTModelSlug = option.slug
-                    }
-                }
-            )
-
-        case .openRouter:
+            case .openRouter:
                 handleOpenRouterTapped()
             case .manualAPIKeys:
                 pushManualModels()
