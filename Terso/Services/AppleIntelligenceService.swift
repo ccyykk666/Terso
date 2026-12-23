@@ -7,14 +7,9 @@ import FoundationModels
 @MainActor
 final class AppleIntelligenceService {
     func currentAvailability() -> AppleIntelligenceAvailability {
-        // Prefer iOS 27 Private Cloud Compute server model when entitled & available;
-        // otherwise gracefully fall back to on-device SystemLanguageModel.
-        if #available(iOS 27, *) {
-            let cloud = PrivateCloudComputeLanguageModel()
-            if case .available = cloud.availability, !cloud.quotaUsage.isLimitReached {
-                return .availablePrivateCloud
-            }
-        }
+        // Use on-device SystemLanguageModel directly; do NOT instantiate
+        // PrivateCloudComputeLanguageModel without the managed com.apple.developer.private-cloud-compute
+        // entitlement, as iOS 27.4's FoundationModels FMAjaxAuthenticator asserts (SIGTRAP) on unentitled builds.
         let onDevice = SystemLanguageModel.default
         switch onDevice.availability {
         case .available:
@@ -67,24 +62,14 @@ final class AppleIntelligenceService {
         return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    if #available(iOS 27, *), availability == .availablePrivateCloud {
-                        let cloud = PrivateCloudComputeLanguageModel()
-                        let session = LanguageModelSession(model: cloud, tools: [], instructions: instructions)
-                        let stream = session.streamResponse(to: text)
-                        for try await snapshot in stream {
-                            try Task.checkCancellation()
-                            continuation.yield(TranslationOutput(translatedText: snapshot.content))
-                        }
-                    } else {
-                        let session = LanguageModelSession(
-                            model: SystemLanguageModel.default,
-                            instructions: instructions
-                        )
-                        let stream = session.streamResponse(to: text)
-                        for try await snapshot in stream {
-                            try Task.checkCancellation()
-                            continuation.yield(TranslationOutput(translatedText: snapshot.content))
-                        }
+                    let session = LanguageModelSession(
+                        model: SystemLanguageModel.default,
+                        instructions: instructions
+                    )
+                    let stream = session.streamResponse(to: text)
+                    for try await snapshot in stream {
+                        try Task.checkCancellation()
+                        continuation.yield(TranslationOutput(translatedText: snapshot.content))
                     }
                     continuation.finish()
                 } catch is CancellationError {

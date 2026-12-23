@@ -25,6 +25,7 @@ final class CameraTranslateViewController: UIViewController {
 
     // MARK: - Live OCR Throttling (guarded by lock for videoOutputQueue access)
     private let frameGate = CameraFrameGate()
+    private let localTranslationBridge = LocalTranslationBridge()
     private var liveBlocks: [CameraTextBlock] = []
     private var translationCache: [String: String] = [:]
     private var activeLiveTranslationTask: Task<Void, Never>?
@@ -68,6 +69,7 @@ final class CameraTranslateViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+        localTranslationBridge.attach(to: self)
         setupViews()
         setupGestures()
         setupInterruptionHandling()
@@ -83,6 +85,7 @@ final class CameraTranslateViewController: UIViewController {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         activeLiveTranslationTask?.cancel()
+        localTranslationBridge.cancel()
         stopSession()
     }
 
@@ -541,7 +544,7 @@ final class CameraTranslateViewController: UIViewController {
         let fullBounds = previewView.bounds
         guard fullBounds.width > 0, fullBounds.height > 0 else { return }
 
-        for block in blocks {
+        for block in blocks where block.translatedText != block.sourceText {
             // Convert normalized top-left camera rect into arOverlayContainer coordinates.
             let previewRect = CGRect(
                 x: block.normalizedRect.minX * fullBounds.width,
@@ -631,11 +634,24 @@ extension CameraTranslateViewController: AVCaptureVideoDataOutputSampleBufferDel
             }
 
             if !uncachedTexts.isEmpty {
-                if let translated = await self.appState.translateCameraTexts(uncachedTexts, source: src, target: dst),
-                   translated.count == uncachedTexts.count {
+                #if DEBUG
+                let fixtureOn = self.appState.debugFixtureEnabled
+                #else
+                let fixtureOn = false
+                #endif
+                let batch = await self.localTranslationBridge.translate(
+                    texts: uncachedTexts,
+                    source: src,
+                    target: dst,
+                    timeoutPerGroupSeconds: 2.5,
+                    debugFixtureEnabled: fixtureOn
+                )
+                if batch.texts.count == uncachedTexts.count {
                     for (offset, idx) in uncachedIndices.enumerated() {
-                        let out = translated[offset]
-                        self.translationCache[uncachedTexts[offset]] = out
+                        let out = batch.texts[offset]
+                        if out != uncachedTexts[offset] {
+                            self.translationCache[uncachedTexts[offset]] = out
+                        }
                         resolvedBlocks[idx].translatedText = out
                     }
                 }
