@@ -180,7 +180,7 @@ final class LocalTranslationBridge {
         var output = texts
         var translatedCount = 0
         var anyMissingPack = false
-        let targetLocale = target.localeLanguage
+        let targetLocale = target.localeLanguage ?? Locale.Language(identifier: target.code)
 
         if !source.isAutoDetect {
             // Skip pure numeric/price tokens that don't need translation.

@@ -1,5 +1,7 @@
 import UIKit
 
+/// Face-to-face bilingual conversation screen with two independent rounded cards
+/// supporting direct inline localized typing (no modal sheet) and voice input.
 final class ConversationViewController: UIViewController {
     private let appState: AppState
     private let observer = StateObserver()
@@ -9,6 +11,7 @@ final class ConversationViewController: UIViewController {
     private var flipBarButton: UIBarButtonItem!
     private var autoSpeakBarButton: UIBarButtonItem!
     private var clearBarButton: UIBarButtonItem!
+    private var doneBarButton: UIBarButtonItem!
 
     private let topPane = SpeakerPane(side: .top)
     private let bottomPane = SpeakerPane(side: .bottom)
@@ -59,6 +62,13 @@ final class ConversationViewController: UIViewController {
             action: #selector(clearTapped)
         )
         clearBarButton.accessibilityLabel = "清空"
+
+        doneBarButton = UIBarButtonItem(
+            title: "完成",
+            style: .prominent,
+            target: self,
+            action: #selector(dismissKeyboardTapped)
+        )
     }
 
     private func setupLayout() {
@@ -83,7 +93,7 @@ final class ConversationViewController: UIViewController {
             outerStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
             outerStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             outerStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            outerStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+            outerStack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -10),
         ])
     }
 
@@ -91,18 +101,39 @@ final class ConversationViewController: UIViewController {
         topPane.micButton.addTarget(self, action: #selector(topMicTapped), for: .touchUpInside)
         bottomPane.micButton.addTarget(self, action: #selector(bottomMicTapped), for: .touchUpInside)
 
-        topPane.keyboardButton.accessibilityIdentifier = "terso.convTopKeyboard"
-        bottomPane.keyboardButton.accessibilityIdentifier = "terso.convBottomKeyboard"
-        topPane.keyboardButton.addTarget(self, action: #selector(topKeyboardTapped), for: .touchUpInside)
-        bottomPane.keyboardButton.addTarget(self, action: #selector(bottomKeyboardTapped), for: .touchUpInside)
-
         topPane.speakButton.addTarget(self, action: #selector(topSpeakTapped), for: .touchUpInside)
         bottomPane.speakButton.addTarget(self, action: #selector(bottomSpeakTapped), for: .touchUpInside)
+
+        topPane.onSubmitText = { [weak self] text in
+            self?.appState.submitConversationText(text, from: .top)
+        }
+        bottomPane.onSubmitText = { [weak self] text in
+            self?.appState.submitConversationText(text, from: .bottom)
+        }
+
+        topPane.onEditingChanged = { [weak self] _ in
+            self?.updateRightBarItems()
+        }
+        bottomPane.onEditingChanged = { [weak self] _ in
+            self?.updateRightBarItems()
+        }
     }
 
     private func bindState() {
         observer.start { [weak self] in
             self?.syncUI()
+        }
+    }
+
+    private func updateRightBarItems() {
+        if topPane.isEditingText || bottomPane.isEditingText {
+            navigationItem.rightBarButtonItems = [doneBarButton]
+            return
+        }
+        if appState.conversationTurns.isEmpty {
+            navigationItem.rightBarButtonItems = [autoSpeakBarButton, flipBarButton]
+        } else {
+            navigationItem.rightBarButtonItems = [clearBarButton, autoSpeakBarButton, flipBarButton]
         }
     }
 
@@ -120,11 +151,7 @@ final class ConversationViewController: UIViewController {
         autoSpeakBarButton.image = UIImage(systemName: appState.autoSpeakConversation ? "speaker.wave.2.fill" : "speaker.slash")
         autoSpeakBarButton.isSelected = appState.autoSpeakConversation
 
-        if appState.conversationTurns.isEmpty {
-            navigationItem.rightBarButtonItems = [autoSpeakBarButton, flipBarButton]
-        } else {
-            navigationItem.rightBarButtonItems = [clearBarButton, autoSpeakBarButton, flipBarButton]
-        }
+        updateRightBarItems()
 
         let targetTransform: CGAffineTransform = appState.isTopFlipped
             ? CGAffineTransform(rotationAngle: .pi)
@@ -146,12 +173,16 @@ final class ConversationViewController: UIViewController {
         let bottomRecording = appState.speechRecognizer.isRecording && appState.speechRecognizer.activeTag == "conv.bottom"
 
         topPane.update(
+            language: appState.topLanguage,
+            autoSwitchKeyboard: appState.autoSwitchKeyboard,
             turn: latestTurn,
             menu: makeLanguageMenu(selected: appState.topLanguage) { [weak self] in self?.appState.topLanguage = $0 },
             isRecording: topRecording,
             isSpeaking: appState.speechSynthesizer.speakingIdentifier == "conv.top"
         )
         bottomPane.update(
+            language: appState.bottomLanguage,
+            autoSwitchKeyboard: appState.autoSwitchKeyboard,
             turn: latestTurn,
             menu: makeLanguageMenu(selected: appState.bottomLanguage) { [weak self] in self?.appState.bottomLanguage = $0 },
             isRecording: bottomRecording,
@@ -174,6 +205,7 @@ final class ConversationViewController: UIViewController {
     // MARK: - Actions
 
     @objc private func flipTapped() {
+        view.endEditing(true)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         appState.isTopFlipped.toggle()
     }
@@ -182,10 +214,16 @@ final class ConversationViewController: UIViewController {
         appState.autoSpeakConversation.toggle()
     }
 
+    @objc private func dismissKeyboardTapped() {
+        view.endEditing(true)
+    }
+
     @objc private func clearTapped() {
         let alert = UIAlertController(title: "清空对话？", message: nil, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "清空", style: .destructive) { [weak self] _ in
             self?.appState.clearConversation()
+            self?.topPane.clearInput()
+            self?.bottomPane.clearInput()
         })
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         present(alert, animated: true)
@@ -195,6 +233,7 @@ final class ConversationViewController: UIViewController {
     @objc private func bottomMicTapped() { toggleMic(side: .bottom) }
 
     private func toggleMic(side: ConversationTurn.SpeakerSide) {
+        view.endEditing(true)
         let language = side == .top ? appState.topLanguage : appState.bottomLanguage
         let tag = side == .top ? "conv.top" : "conv.bottom"
         let loc = language.locale ?? Locale(identifier: "zh-Hans")
@@ -203,25 +242,6 @@ final class ConversationViewController: UIViewController {
                 self?.appState.submitConversationText(transcript, from: side)
             }
         }
-    }
-
-    @objc private func topKeyboardTapped() { presentInputSheet(side: .top) }
-    @objc private func bottomKeyboardTapped() { presentInputSheet(side: .bottom) }
-
-    private func presentInputSheet(side: ConversationTurn.SpeakerSide) {
-        let language = side == .top ? appState.topLanguage : appState.bottomLanguage
-        let sheetVC = ConversationTextInputViewController(
-            language: language,
-            autoSwitchKeyboard: appState.autoSwitchKeyboard
-        ) { [weak self] text in
-            self?.appState.submitConversationText(text, from: side)
-        }
-        let nav = UINavigationController(rootViewController: sheetVC)
-        if let sheet = nav.sheetPresentationController {
-            sheet.detents = [.medium()]
-            sheet.prefersGrabberVisible = true
-        }
-        present(nav, animated: true)
     }
 
     @objc private func topSpeakTapped() { speak(side: .top) }
@@ -236,15 +256,21 @@ final class ConversationViewController: UIViewController {
     }
 }
 
-// MARK: - Speaker pane
+// MARK: - Inline Editable Rounded Speaker Card
 
-private final class SpeakerPane: UIView {
+private final class SpeakerPane: UIView, UITextViewDelegate {
     private let side: ConversationTurn.SpeakerSide
     private let transcript = UITextView()
+    private let inputTextView = LocalizedTextView()
     private let languageButton = UIButton(configuration: .plain())
     let speakButton = UIButton(configuration: .plain())
     let micButton = UIButton(configuration: .plain())
-    let keyboardButton = UIButton(configuration: .plain())
+
+    var onSubmitText: ((String) -> Void)?
+    var onEditingChanged: ((Bool) -> Void)?
+
+    var isEditingText: Bool { inputTextView.isFirstResponder }
+
     private var turn: ConversationTurn?
     private var isRecording = false
 
@@ -266,49 +292,73 @@ private final class SpeakerPane: UIView {
         languageButton.changesSelectionAsPrimaryAction = true
         languageButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        keyboardButton.configuration?.image = UIImage(systemName: "keyboard")
-        keyboardButton.accessibilityLabel = "输入"
         micButton.configuration?.preferredSymbolConfigurationForImage = .init(textStyle: .title2)
-        for button in [speakButton, keyboardButton, micButton] {
+        for button in [speakButton, micButton] {
             let hitWidth = button.widthAnchor.constraint(greaterThanOrEqualToConstant: 44)
             hitWidth.priority = .defaultHigh
             hitWidth.isActive = true
         }
 
-        transcript.backgroundColor = .clear
-        transcript.isEditable = false
-        transcript.isSelectable = true
-        transcript.scrollsToTop = false
-        transcript.textContainerInset = UIEdgeInsets(top: 4, left: 0, bottom: 8, right: 0)
-        transcript.textContainer.lineFragmentPadding = 0
-        transcript.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(transcript)
-
-        let divider = UIView()
-        divider.backgroundColor = .separator
-        divider.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(divider)
-
-        let controls = UIStackView(arrangedSubviews: [languageButton, UIView(), speakButton, keyboardButton, micButton])
+        let controls = UIStackView(arrangedSubviews: [languageButton, UIView(), speakButton, micButton])
         controls.alignment = .center
         controls.translatesAutoresizingMaskIntoConstraints = false
         addSubview(controls)
 
+        let topDivider = UIView()
+        topDivider.backgroundColor = .separator
+        topDivider.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(topDivider)
+
+        transcript.backgroundColor = .clear
+        transcript.isEditable = false
+        transcript.isSelectable = true
+        transcript.scrollsToTop = false
+        transcript.textContainerInset = UIEdgeInsets(top: 4, left: 0, bottom: 4, right: 0)
+        transcript.textContainer.lineFragmentPadding = 0
+        transcript.setContentHuggingPriority(.defaultLow, for: .vertical)
+        transcript.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        transcript.isHidden = true
+        transcript.translatesAutoresizingMaskIntoConstraints = false
+
+        inputTextView.delegate = self
+        inputTextView.backgroundColor = .clear
+        inputTextView.font = .systemFont(ofSize: 20, weight: .medium)
+        inputTextView.textColor = side == .top ? .label : TersoTheme.uiAccent
+        inputTextView.tintColor = side == .top ? .label : TersoTheme.uiAccent
+        inputTextView.placeholderColor = side == .top ? .tertiaryLabel : TersoTheme.uiTargetPlaceholder
+        inputTextView.returnKeyType = .send
+        inputTextView.minHeight = 44
+        inputTextView.maxHeight = 96
+        inputTextView.setContentHuggingPriority(.defaultHigh, for: .vertical)
+        inputTextView.accessibilityIdentifier = side == .top ? "terso.convTopInput" : "terso.convBottomInput"
+        inputTextView.translatesAutoresizingMaskIntoConstraints = false
+
+        let bodyStack = UIStackView(arrangedSubviews: [transcript, inputTextView])
+        bodyStack.axis = .vertical
+        bodyStack.spacing = 6
+        bodyStack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(bodyStack)
+        inputTextView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+
+        let tapFocus = UITapGestureRecognizer(target: self, action: #selector(focusInputTapped))
+        tapFocus.cancelsTouchesInView = false
+        bodyStack.addGestureRecognizer(tapFocus)
+
         NSLayoutConstraint.activate([
-            transcript.topAnchor.constraint(equalTo: topAnchor, constant: 16),
-            transcript.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
-            transcript.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
-            transcript.bottomAnchor.constraint(equalTo: divider.topAnchor, constant: -8),
-
-            divider.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
-            divider.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
-            divider.heightAnchor.constraint(equalToConstant: 0.5),
-            divider.bottomAnchor.constraint(equalTo: controls.topAnchor, constant: -6),
-
+            controls.topAnchor.constraint(equalTo: topAnchor, constant: 8),
             controls.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
             controls.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            controls.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
-            controls.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            controls.heightAnchor.constraint(greaterThanOrEqualToConstant: 40),
+
+            topDivider.topAnchor.constraint(equalTo: controls.bottomAnchor, constant: 4),
+            topDivider.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            topDivider.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            topDivider.heightAnchor.constraint(equalToConstant: 0.5),
+
+            bodyStack.topAnchor.constraint(equalTo: topDivider.bottomAnchor, constant: 10),
+            bodyStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            bodyStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            bodyStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
         ])
 
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (pane: SpeakerPane, _) in
@@ -321,8 +371,34 @@ private final class SpeakerPane: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func update(turn: ConversationTurn?, menu: UIMenu, isRecording: Bool, isSpeaking: Bool) {
+    @objc private func focusInputTapped() {
+        if !inputTextView.isFirstResponder {
+            inputTextView.becomeFirstResponder()
+        }
+    }
+
+    func clearInput() {
+        inputTextView.text = ""
+        inputTextView.updatePlaceholderVisibility()
+        inputTextView.updateScrollAndHeight()
+    }
+
+    func update(
+        language: TranslationLanguage,
+        autoSwitchKeyboard: Bool,
+        turn: ConversationTurn?,
+        menu: UIMenu,
+        isRecording: Bool,
+        isSpeaking: Bool
+    ) {
         languageButton.menu = menu
+        inputTextView.autoSwitchKeyboardEnabled = autoSwitchKeyboard
+        inputTextView.locale = autoSwitchKeyboard ? language.locale : nil
+        inputTextView.placeholderText = language.inputPlaceholder
+        if inputTextView.isFirstResponder {
+            inputTextView.reloadInputViews()
+        }
+
         let text = turn.map { $0.side == side ? $0.sourceText : $0.translatedText } ?? ""
         speakButton.isHidden = text.isEmpty
         speakButton.configuration?.image = UIImage(systemName: isSpeaking ? "waveform" : "speaker.wave.2")
@@ -351,6 +427,7 @@ private final class SpeakerPane: UIView {
             content.append(NSAttributedString(string: "聆听中…", attributes: [
                 .font: UIFont.preferredFont(forTextStyle: .body), .foregroundColor: UIColor.systemRed,
             ]))
+            transcript.isHidden = false
         } else if let turn {
             let translation = turn.isStreaming && turn.translatedText.isEmpty ? "翻译中…" : turn.translatedText
             let secondary = turn.side == side ? translation : turn.sourceText
@@ -361,107 +438,40 @@ private final class SpeakerPane: UIView {
                 ]))
             }
             content.append(NSAttributedString(string: primary, attributes: [
-                .font: UIFont.preferredFont(forTextStyle: .title2), .foregroundColor: UIColor.label,
+                .font: UIFont.preferredFont(forTextStyle: .title3), .foregroundColor: UIColor.label,
             ]))
+            transcript.isHidden = false
+        } else {
+            transcript.isHidden = true
         }
         transcript.attributedText = content
     }
-}
 
-// MARK: - Native UIKit Conversation Text Input Sheet (Direct LocalizedTextView)
+    // MARK: - UITextViewDelegate
 
-private final class ConversationTextInputViewController: UIViewController, UITextViewDelegate {
-    private let language: TranslationLanguage
-    private let autoSwitchKeyboard: Bool
-    private let onSubmit: (String) -> Void
-
-    private let textView = LocalizedTextView()
-    private var submitItem: UIBarButtonItem!
-
-    init(
-        language: TranslationLanguage,
-        autoSwitchKeyboard: Bool,
-        onSubmit: @escaping (String) -> Void
-    ) {
-        self.language = language
-        self.autoSwitchKeyboard = autoSwitchKeyboard
-        self.onSubmit = onSubmit
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        title = language.displayName
-        view.backgroundColor = .systemBackground
-
-        navigationItem.leftBarButtonItem = UIBarButtonItem(
-            title: "取消",
-            style: .plain,
-            target: self,
-            action: #selector(cancelTapped)
-        )
-        submitItem = UIBarButtonItem(
-            title: "翻译",
-            style: .prominent,
-            target: self,
-            action: #selector(submitTapped)
-        )
-        submitItem.isEnabled = false
-        navigationItem.rightBarButtonItem = submitItem
-
-        textView.delegate = self
-        textView.font = .preferredFont(forTextStyle: .body)
-        textView.tintColor = nil
-        textView.placeholderText = "输入文本"
-        textView.locale = language.locale
-        textView.autoSwitchKeyboardEnabled = autoSwitchKeyboard
-        textView.accessibilityIdentifier = "terso.conversationTextInput"
-        textView.translatesAutoresizingMaskIntoConstraints = false
-
-        view.addSubview(textView)
-        NSLayoutConstraint.activate([
-            textView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-            textView.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
-            textView.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
-            textView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
-        ])
-    }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        if textView.bounds.height > 0, textView.maxHeight != textView.bounds.height {
-            textView.maxHeight = textView.bounds.height
-            textView.updateScrollAndHeight()
+    func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+        guard text == "\n", textView.markedTextRange == nil else { return true }
+        let trimmed = (textView.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onSubmitText?(trimmed)
+            clearInput()
+        } else {
+            textView.resignFirstResponder()
         }
-    }
-
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        textView.becomeFirstResponder()
+        return false
     }
 
     func textViewDidChange(_ textView: UITextView) {
-        let trimmed = (textView.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        submitItem.isEnabled = !trimmed.isEmpty
-        if let localized = textView as? LocalizedTextView {
-            localized.updatePlaceholderVisibility()
-            localized.updateScrollAndHeight()
-        }
+        inputTextView.updatePlaceholderVisibility()
+        inputTextView.updateScrollAndHeight()
     }
 
-    @objc private func cancelTapped() {
-        dismiss(animated: true)
+    func textViewDidBeginEditing(_ textView: UITextView) {
+        onEditingChanged?(true)
     }
 
-    @objc private func submitTapped() {
-        let value = textView.text ?? ""
-        dismiss(animated: true) { [onSubmit] in
-            onSubmit(value)
-        }
+    func textViewDidEndEditing(_ textView: UITextView) {
+        onEditingChanged?(false)
     }
 }
