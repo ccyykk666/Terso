@@ -15,7 +15,11 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
     private let imageView = UIImageView()
     private let ocrOverlayView = UIView()
     private let spotlightLayer = CAShapeLayer()
+    private let highlightFillLayer = CAShapeLayer()
     private let highlightBorderLayer = CAShapeLayer()
+    private let highlightCalloutLabel = UILabel()
+    private var focusedDish: MenuDishItem?
+    private var focusedBox: NormalizedBox?
 
     private let topBar = UIView()
     private let closeButton = UIButton(type: .system)
@@ -87,15 +91,40 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         imageContainer.addSubview(ocrOverlayView)
 
         spotlightLayer.fillRule = .evenOdd
-        spotlightLayer.fillColor = UIColor.black.withAlphaComponent(0.36).cgColor
+        spotlightLayer.fillColor = UIColor.black.withAlphaComponent(0.46).cgColor
         spotlightLayer.isHidden = true
         imageContainer.layer.addSublayer(spotlightLayer)
+
+        highlightFillLayer.fillColor = TersoTheme.uiAccent.withAlphaComponent(0.24).cgColor
+        highlightFillLayer.isHidden = true
+        imageContainer.layer.addSublayer(highlightFillLayer)
 
         highlightBorderLayer.fillColor = UIColor.clear.cgColor
         highlightBorderLayer.strokeColor = TersoTheme.uiAccent.cgColor
         highlightBorderLayer.lineWidth = 2.5
+        highlightBorderLayer.shadowColor = TersoTheme.uiAccent.cgColor
+        highlightBorderLayer.shadowOpacity = 0.70
+        highlightBorderLayer.shadowRadius = 7
+        highlightBorderLayer.shadowOffset = .zero
         highlightBorderLayer.isHidden = true
         imageContainer.layer.addSublayer(highlightBorderLayer)
+
+        highlightCalloutLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        highlightCalloutLabel.textColor = .white
+        highlightCalloutLabel.backgroundColor = UIColor(white: 0.08, alpha: 0.88)
+        highlightCalloutLabel.textAlignment = .center
+        highlightCalloutLabel.layer.cornerRadius = 11
+        highlightCalloutLabel.layer.cornerCurve = .continuous
+        highlightCalloutLabel.layer.masksToBounds = true
+        highlightCalloutLabel.layer.borderWidth = 0.75
+        highlightCalloutLabel.layer.borderColor = TersoTheme.uiAccent.withAlphaComponent(0.85).cgColor
+        highlightCalloutLabel.isHidden = true
+        highlightCalloutLabel.isUserInteractionEnabled = false
+        imageContainer.addSubview(highlightCalloutLabel)
+
+        let tapToClear = UITapGestureRecognizer(target: self, action: #selector(photoBackgroundTapped))
+        tapToClear.cancelsTouchesInView = false
+        scrollView.addGestureRecognizer(tapToClear)
 
         scrollView.addSubview(imageContainer)
 
@@ -115,13 +144,21 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         let aspect = image.size.width / image.size.height
         let width = bounds.width
         let height = width / aspect
-        let yOffset = max(0, (bounds.height - height) * 0.25)
+        let topInset = view.safeAreaInsets.top + 56
+        let bottomSheetHeadroom = bounds.height * 0.54
 
-        imageContainer.frame = CGRect(x: 0, y: yOffset, width: width, height: height)
+        imageContainer.frame = CGRect(x: 0, y: 0, width: width, height: height)
         imageView.frame = imageContainer.bounds
         ocrOverlayView.frame = imageContainer.bounds
-        scrollView.contentSize = CGSize(width: width, height: max(bounds.height, height + yOffset + 220))
+        scrollView.contentSize = CGSize(width: width, height: height)
+        scrollView.contentInset = UIEdgeInsets(top: topInset, left: 0, bottom: bottomSheetHeadroom, right: 0)
+        if scrollView.contentOffset.y == 0 {
+            scrollView.contentOffset = CGPoint(x: 0, y: -topInset)
+        }
         renderOCROverlays()
+        if let dish = focusedDish {
+            applyHighlightLayers(for: dish, box: focusedBox, animatePulse: false)
+        }
     }
 
     private func setupTopBar() {
@@ -285,42 +322,128 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
 
     // MARK: - Dish Focus & Spotlight Linkage
 
-    func focusOnDish(box: NormalizedBox?) {
-        guard let box, box.isValid else {
-            spotlightLayer.isHidden = true
-            highlightBorderLayer.isHidden = true
-            ocrOverlayView.isHidden = false
+    func focusOnDish(_ dish: MenuDishItem?) {
+        guard let dish else {
+            clearDishHighlight()
             return
         }
 
+        let resolvedBox = MenuDishLocator.locateBox(for: dish, in: ocrBlocks)
+        guard let resolvedBox, resolvedBox.isValid else {
+            clearDishHighlight()
+            return
+        }
+
+        focusedDish = dish
+        focusedBox = resolvedBox
         ocrOverlayView.isHidden = true
+        applyHighlightLayers(for: dish, box: resolvedBox, animatePulse: true)
 
         let size = imageContainer.bounds.size
         guard size.width > 0, size.height > 0 else { return }
-        let rect = box.rect(in: size).insetBy(dx: -6, dy: -6)
-        let clampedRect = rect.intersection(imageContainer.bounds)
+        let clampedRect = resolvedBox.rect(in: size).insetBy(dx: -8, dy: -5).intersection(imageContainer.bounds)
+
+        // Moderately zoom in when the dish line is narrow so small menu text reads clearly.
+        let desiredZoom: CGFloat = clampedRect.width < size.width * 0.55 ? 1.35 : 1.05
+        let clampedZoom = min(scrollView.maximumZoomScale, max(scrollView.minimumZoomScale, desiredZoom))
+
+        let topSafe = view.safeAreaInsets.top + 56
+        let visibleTopHeight = max(140, view.bounds.height * 0.46 - topSafe)
+        let targetVisibleMidY = topSafe + visibleTopHeight * 0.52
+
+        let scaledCenterX = clampedRect.midX * clampedZoom
+        let scaledCenterY = clampedRect.midY * clampedZoom
+        let scaledContentW = size.width * clampedZoom
+        let scaledContentH = size.height * clampedZoom
+
+        let minOffsetX: CGFloat = 0
+        let maxOffsetX = max(0, scaledContentW - scrollView.bounds.width)
+        let desiredOffsetX = min(max(minOffsetX, scaledCenterX - scrollView.bounds.width * 0.5), maxOffsetX)
+
+        let minOffsetY = -scrollView.contentInset.top
+        let maxOffsetY = max(minOffsetY, scaledContentH + scrollView.contentInset.bottom - scrollView.bounds.height)
+        let desiredOffsetY = min(max(minOffsetY, scaledCenterY - targetVisibleMidY), maxOffsetY)
+
+        let applyCameraFocus = {
+            self.scrollView.zoomScale = clampedZoom
+            self.scrollView.contentOffset = CGPoint(x: desiredOffsetX, y: desiredOffsetY)
+        }
+
+        if UIAccessibility.isReduceMotionEnabled {
+            applyCameraFocus()
+        } else {
+            UIView.animate(springDuration: 0.42, bounce: 0.14, animations: applyCameraFocus)
+        }
+    }
+
+    private func applyHighlightLayers(for dish: MenuDishItem, box: NormalizedBox?, animatePulse: Bool) {
+        guard let box, box.isValid else { return }
+        let size = imageContainer.bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+        let clampedRect = box.rect(in: size).insetBy(dx: -8, dy: -5).intersection(imageContainer.bounds)
 
         let fullPath = UIBezierPath(rect: imageContainer.bounds)
-        let cutout = UIBezierPath(roundedRect: clampedRect, cornerRadius: 12)
+        let cutout = UIBezierPath(roundedRect: clampedRect, cornerRadius: 9)
         fullPath.append(cutout)
+
         spotlightLayer.path = fullPath.cgPath
         spotlightLayer.isHidden = false
+
+        highlightFillLayer.path = cutout.cgPath
+        highlightFillLayer.isHidden = false
 
         highlightBorderLayer.path = cutout.cgPath
         highlightBorderLayer.isHidden = false
 
-        let visibleTopHeight = view.bounds.height * 0.44
-        let targetCenterY = imageContainer.frame.minY + clampedRect.midY * scrollView.zoomScale
-        let desiredOffsetY = max(0, targetCenterY - visibleTopHeight * 0.54)
-        let maxOffsetY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
-        let targetPoint = CGPoint(x: scrollView.contentOffset.x, y: min(desiredOffsetY, maxOffsetY))
-        if UIAccessibility.isReduceMotionEnabled {
-            scrollView.contentOffset = targetPoint
+        // Floating Chinese name pill anchored cleanly above (or below if near top edge) the highlighted line.
+        let title = dish.translatedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty {
+            highlightCalloutLabel.text = "  \(title)  "
+            let maxPillW = max(80, size.width - 20)
+            let fitted = highlightCalloutLabel.sizeThatFits(CGSize(width: maxPillW, height: 26))
+            let pillW = min(maxPillW, fitted.width + 8)
+            let pillH: CGFloat = 24
+            let pillX = min(max(10, clampedRect.midX - pillW / 2), size.width - pillW - 10)
+            let aboveY = clampedRect.minY - pillH - 6
+            let pillY = aboveY >= 6 ? aboveY : min(size.height - pillH - 6, clampedRect.maxY + 6)
+            highlightCalloutLabel.frame = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
+            highlightCalloutLabel.isHidden = false
         } else {
-            UIView.animate(springDuration: 0.38, bounce: 0.14) {
-                self.scrollView.contentOffset = targetPoint
+            highlightCalloutLabel.isHidden = true
+        }
+
+        if animatePulse && !UIAccessibility.isReduceMotionEnabled {
+            highlightBorderLayer.removeAnimation(forKey: "tersoPulse")
+            let pulse = CAKeyframeAnimation(keyPath: "lineWidth")
+            pulse.values = [2.5, 4.2, 2.5]
+            pulse.keyTimes = [0, 0.45, 1.0]
+            pulse.duration = 0.42
+            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            highlightBorderLayer.add(pulse, forKey: "tersoPulse")
+
+            highlightCalloutLabel.transform = CGAffineTransform(scaleX: 0.90, y: 0.90)
+            highlightCalloutLabel.alpha = 0.4
+            UIView.animate(springDuration: 0.34, bounce: 0.22) {
+                self.highlightCalloutLabel.transform = .identity
+                self.highlightCalloutLabel.alpha = 1
             }
         }
+    }
+
+    private func clearDishHighlight() {
+        focusedDish = nil
+        focusedBox = nil
+        spotlightLayer.isHidden = true
+        highlightFillLayer.isHidden = true
+        highlightBorderLayer.isHidden = true
+        highlightCalloutLabel.isHidden = true
+        ocrOverlayView.isHidden = false
+    }
+
+    @objc private func photoBackgroundTapped() {
+        guard focusedDish != nil else { return }
+        clearDishHighlight()
+        sheetVC?.clearSelectedDish()
     }
 
     // MARK: - Native 3-Detent Menu Sheet
@@ -331,8 +454,8 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
             image: image,
             targetLanguage: targetLanguage,
             initialOCRBlocks: ocrBlocks,
-            onFocusDish: { [weak self] box in
-                self?.focusOnDish(box: box)
+            onFocusDish: { [weak self] dish in
+                self?.focusOnDish(dish)
             },
             onOpenSettings: { [weak self] in
                 guard let self else { return }
@@ -367,7 +490,9 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         UIView.animate(withDuration: duration) {
             self.ocrOverlayView.alpha = 0
             self.spotlightLayer.opacity = 0
+            self.highlightFillLayer.opacity = 0
             self.highlightBorderLayer.opacity = 0
+            self.highlightCalloutLabel.alpha = 0
         }
     }
 
@@ -376,7 +501,9 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         UIView.animate(withDuration: duration) {
             self.ocrOverlayView.alpha = 1
             self.spotlightLayer.opacity = 1
+            self.highlightFillLayer.opacity = 1
             self.highlightBorderLayer.opacity = 1
+            self.highlightCalloutLabel.alpha = 1
         }
     }
 
@@ -419,7 +546,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
     private let image: UIImage
     private let targetLanguage: TranslationLanguage
     private let model = MenuSheetModel()
-    private let onFocusDish: (NormalizedBox?) -> Void
+    private let onFocusDish: (MenuDishItem?) -> Void
     private let onOpenSettings: () -> Void
     private var analysisTask: Task<Void, Never>?
 
@@ -428,7 +555,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
         image: UIImage,
         targetLanguage: TranslationLanguage,
         initialOCRBlocks: [CameraTextBlock],
-        onFocusDish: @escaping (NormalizedBox?) -> Void,
+        onFocusDish: @escaping (MenuDishItem?) -> Void,
         onOpenSettings: @escaping () -> Void
     ) {
         self.appState = appState
@@ -458,8 +585,13 @@ final class MenuAnalysisSheetViewController: UIViewController {
             onReturnToOCR: { [weak self] in self?.returnToCompactOCR() },
             onOpenSettings: onOpenSettings,
             onSelectDish: { [weak self] dish in
-                self?.model.selectedDishID = dish.id
-                self?.onFocusDish(dish.textBox ?? dish.dishImageBox)
+                guard let self else { return }
+                UISelectionFeedbackGenerator().selectionChanged()
+                self.model.selectedDishID = dish.id
+                if self.sheetPresentationController?.selectedDetentIdentifier == .large {
+                    self.expandToMedium()
+                }
+                self.onFocusDish(dish)
             }
         )
 
@@ -479,6 +611,10 @@ final class MenuAnalysisSheetViewController: UIViewController {
 
     func updateOCRBlocks(_ blocks: [CameraTextBlock]) {
         model.ocrBlocks = blocks
+    }
+
+    func clearSelectedDish() {
+        model.selectedDishID = nil
     }
 
     private func expandToMedium() {
@@ -545,7 +681,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
                 self.model.phase = .result(result)
                 if let first = result.dishes.first {
                     self.model.selectedDishID = first.id
-                    self.onFocusDish(first.textBox ?? first.dishImageBox)
+                    self.onFocusDish(first)
                 }
             } catch let failure as MenuAnalysisFailure {
                 guard !Task.isCancelled else { return }
