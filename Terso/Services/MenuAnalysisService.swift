@@ -184,6 +184,7 @@ nonisolated struct MenuAnalysisService: Sendable {
     func analyze(
         image: UIImage,
         targetLanguage: TranslationLanguage,
+        customPrompt: String? = nil,
         credential: ResolvedAICredential?,
         allowAppleIntelligenceVision: Bool,
         debugFixtureEnabled: Bool
@@ -200,7 +201,20 @@ nonisolated struct MenuAnalysisService: Sendable {
             throw MenuAnalysisFailure.requestFailed("图片处理失败")
         }
 
-        let prompt = Self.buildMenuPrompt(targetLanguage: targetLanguage)
+        let prompt: String
+        if let custom = customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            if custom.contains("\"isMenu\"") {
+                prompt = custom
+            } else {
+                prompt = """
+                \(Self.buildMenuPrompt(targetLanguage: targetLanguage))
+                Additional style and content instructions from the user (must still strictly follow the JSON schema above):
+                \(custom)
+                """
+            }
+        } else {
+            prompt = Self.buildMenuPrompt(targetLanguage: targetLanguage)
+        }
 
         if let credential {
             do {
@@ -241,9 +255,12 @@ nonisolated struct MenuAnalysisService: Sendable {
         prompt: String,
         credential: ResolvedAICredential
     ) async throws -> String {
-        var effortsToTry: [ReasoningEffort?] = [credential.reasoningEffort]
-        if let fallback = credential.reasoningEffort.fallbackWhenRejected {
-            effortsToTry.append(fallback)
+        var effortsToTry: [ReasoningEffort?] = []
+        if let configured = credential.reasoningEffort {
+            effortsToTry.append(configured)
+            if let fallback = configured.fallbackWhenRejected, fallback != configured {
+                effortsToTry.append(fallback)
+            }
         }
         effortsToTry.append(nil)
 

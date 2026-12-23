@@ -11,7 +11,6 @@ final class PhrasebookViewController: UIViewController {
 
     private let searchController = UISearchController(searchResultsController: nil)
     private let segmentedControl = UISegmentedControl(items: ["全部", "收藏"])
-    private let filterButton = UIButton(configuration: .plain())
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<Int, UUID>!
 
@@ -19,7 +18,6 @@ final class PhrasebookViewController: UIViewController {
     private var filteredRecords: [TranslationRecord] = []
     private var recordsByID: [UUID: TranslationRecord] = [:]
     private var selectedSegment: Segment = .history
-    private var selectedPairFilter: String?
     private var searchQuery: String = ""
 
     init(appState: AppState) {
@@ -69,18 +67,7 @@ final class PhrasebookViewController: UIViewController {
     private func setupControlsAndCollection() {
         segmentedControl.selectedSegmentIndex = 0
         segmentedControl.addTarget(self, action: #selector(segmentChanged), for: .valueChanged)
-
-        filterButton.showsMenuAsPrimaryAction = true
-        filterButton.changesSelectionAsPrimaryAction = true
-        filterButton.accessibilityLabel = "语言对筛选"
-        filterButton.isHidden = true
-
-        let headerStack = UIStackView(arrangedSubviews: [segmentedControl, filterButton])
-        segmentedControl.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        filterButton.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        headerStack.alignment = .center
-        headerStack.spacing = UIStackView.spacingUseSystem
-        headerStack.translatesAutoresizingMaskIntoConstraints = false
+        segmentedControl.translatesAutoresizingMaskIntoConstraints = false
 
         var listConfig = UICollectionLayoutListConfiguration(appearance: .insetGrouped)
         listConfig.backgroundColor = .systemGroupedBackground
@@ -111,15 +98,15 @@ final class PhrasebookViewController: UIViewController {
         collectionView.keyboardDismissMode = .onDrag
         collectionView.translatesAutoresizingMaskIntoConstraints = false
 
-        view.addSubview(headerStack)
+        view.addSubview(segmentedControl)
         view.addSubview(collectionView)
 
         NSLayoutConstraint.activate([
-            headerStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
-            headerStack.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
-            headerStack.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
+            segmentedControl.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
+            segmentedControl.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
+            segmentedControl.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
 
-            collectionView.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: 6),
+            collectionView.topAnchor.constraint(equalTo: segmentedControl.bottomAnchor, constant: 6),
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -186,30 +173,14 @@ final class PhrasebookViewController: UIViewController {
         applyFilters()
     }
 
-    private func applyFilters() {
+    private func applyFilters(animated: Bool = true) {
         let base: [TranslationRecord] = switch selectedSegment {
         case .history: allRecords
         case .favorites: allRecords.filter(\.isFavorite)
         }
 
-        var seen = Set<String>()
-        var pairs: [String] = []
-        for item in base {
-            let key = item.normalizedPairLabel
-            if seen.insert(key).inserted {
-                pairs.append(key)
-            }
-        }
-        if let active = selectedPairFilter, !pairs.contains(active) {
-            selectedPairFilter = nil
-        }
-        updateFilterMenu(pairs: pairs)
-
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         filteredRecords = base.filter { record in
-            if let pair = selectedPairFilter, record.normalizedPairLabel != pair {
-                return false
-            }
             if !query.isEmpty {
                 return record.sourceText.localizedCaseInsensitiveContains(query)
                     || record.translatedText.localizedCaseInsensitiveContains(query)
@@ -223,20 +194,8 @@ final class PhrasebookViewController: UIViewController {
             snapshot.appendItems(filteredRecords.map(\.id), toSection: 0)
             snapshot.reconfigureItems(filteredRecords.map(\.id))
         }
-        dataSource.apply(snapshot, animatingDifferences: false)
+        dataSource.apply(snapshot, animatingDifferences: animated && !UIAccessibility.isReduceMotionEnabled)
         updateEmptyState()
-    }
-
-    private func updateFilterMenu(pairs: [String]) {
-        filterButton.isHidden = pairs.isEmpty
-        let options: [String?] = [nil] + pairs.map { Optional($0) }
-        let actions = options.map { pair in
-            UIAction(title: pair ?? "全部", state: selectedPairFilter == pair ? .on : .off) { [weak self] _ in
-                self?.selectedPairFilter = pair
-                self?.applyFilters()
-            }
-        }
-        filterButton.menu = UIMenu(title: "语言对", options: .singleSelection, children: actions)
     }
 
     private func updateEmptyState() {
@@ -245,18 +204,17 @@ final class PhrasebookViewController: UIViewController {
             return
         }
 
-        let hasFilter = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedPairFilter != nil
+        let hasFilter = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         var config = UIContentUnavailableConfiguration.empty()
         if hasFilter {
             config.image = UIImage(systemName: "magnifyingglass")
             config.text = "无结果"
             var buttonConfig = UIButton.Configuration.filled()
-            buttonConfig.title = "清除筛选"
+            buttonConfig.title = "清除搜索"
             config.button = buttonConfig
             config.buttonProperties.primaryAction = UIAction { [weak self] _ in
                 self?.searchController.searchBar.text = ""
                 self?.searchQuery = ""
-                self?.selectedPairFilter = nil
                 self?.applyFilters()
             }
         } else if selectedSegment == .favorites {

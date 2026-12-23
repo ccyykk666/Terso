@@ -1,9 +1,9 @@
 import SwiftUI
 import UIKit
 
-/// Minimal Apple Translate-inspired Home screen (v3):
-/// Single unified bilingual card, bidirectional localized keyboard switching,
-/// zero home engine selector, zero tone controls, top-right Settings button only.
+/// Minimal Apple Translate-inspired Home screen (v3.2):
+/// Compact unified bilingual card, Return key starts a new translation while older cards slide smoothly downward,
+/// bidirectional localized keyboard switching, Apple HIG spring animations with Reduce Motion support.
 final class TranslateViewController: UIViewController {
     private let appState: AppState
     private let observer = StateObserver()
@@ -60,7 +60,11 @@ final class TranslateViewController: UIViewController {
             selectSource: { [weak self] in self?.selectSourceLanguage($0) },
             selectTarget: { [weak self] in self?.selectTargetLanguage($0) },
             showLanguages: { [weak self] in self?.presentLanguagePicker(isSource: $0) },
-            onSwap: { [weak self] in self?.handleSwapLanguages() }
+            onSwap: { [weak self] in self?.handleSwapLanguages() },
+            onCommitNewTurn: { [weak self] in self?.commitAndFocusNewTurn(keepKeyboard: false) },
+            onPresentFullScreen: { [weak self] src, dst, text, pron in
+                self?.presentFullScreen(source: src, target: dst, translatedText: text, pronunciation: pron)
+            }
         ))
         host.view.backgroundColor = .systemGroupedBackground
         addChild(host)
@@ -77,14 +81,15 @@ final class TranslateViewController: UIViewController {
     }
 
     private func configureEditors() {
-        let primaryFont = UIFont.systemFont(ofSize: 28, weight: .semibold)
+        let primaryFont = UIFont.systemFont(ofSize: 24, weight: .semibold)
 
         sourceTextView.delegate = self
         sourceTextView.font = primaryFont
         sourceTextView.textColor = .label
         sourceTextView.placeholderColor = .tertiaryLabel
-        sourceTextView.minHeight = 96
-        sourceTextView.maxHeight = 200
+        sourceTextView.returnKeyType = .default
+        sourceTextView.minHeight = 52
+        sourceTextView.maxHeight = 156
         sourceTextView.placeholderText = appState.sourceLanguage.inputPlaceholder
         sourceTextView.accessibilityIdentifier = "terso.sourceTextInput"
         sourceTextView.onActiveKeyboardModeChange = { [weak self] primary in
@@ -96,8 +101,9 @@ final class TranslateViewController: UIViewController {
         targetTextView.textColor = TersoTheme.uiAccent
         targetTextView.tintColor = TersoTheme.uiAccent
         targetTextView.placeholderColor = TersoTheme.uiTargetPlaceholder
-        targetTextView.minHeight = 96
-        targetTextView.maxHeight = 200
+        targetTextView.returnKeyType = .default
+        targetTextView.minHeight = 52
+        targetTextView.maxHeight = 156
         targetTextView.placeholderText = appState.targetLanguage.inputPlaceholder
         targetTextView.accessibilityIdentifier = "terso.targetTextInput"
         targetTextView.onActiveKeyboardModeChange = { [weak self] primary in
@@ -138,11 +144,48 @@ final class TranslateViewController: UIViewController {
         }
     }
 
+    private func commitAndFocusNewTurn(keepKeyboard: Bool, preferredEditor: LocalizedTextView? = nil) {
+        let committed = appState.commitActiveTranslationToFeed()
+        guard committed else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        sourceTextView.text = ""
+        targetTextView.text = ""
+        sourceTextView.updatePlaceholderVisibility()
+        targetTextView.updatePlaceholderVisibility()
+        sourceTextView.updateScrollAndHeight()
+        targetTextView.updateScrollAndHeight()
+        syncEditorConfigs()
+        if keepKeyboard {
+            let editor = preferredEditor ?? sourceTextView
+            editor.becomeFirstResponder()
+            editor.reloadInputViews()
+        }
+    }
+
+    private func handleReturnKey(in textView: UITextView) {
+        let hasSource = !appState.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasOutput = !appState.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        if hasSource && hasOutput && !appState.isTranslating {
+            let preferred = (textView === targetTextView) ? targetTextView : sourceTextView
+            commitAndFocusNewTurn(keepKeyboard: true, preferredEditor: preferred)
+            return
+        }
+
+        let currentRaw = (textView.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !currentRaw.isEmpty {
+            UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+            appState.triggerTranslation(immediate: true)
+        } else {
+            textView.resignFirstResponder()
+        }
+    }
+
     private func syncEditorConfigs() {
         sourceTextView.autoSwitchKeyboardEnabled = appState.autoSwitchKeyboard
         sourceTextView.locale = appState.effectiveKeyboardLocale
         sourceTextView.placeholderText = appState.sourceLanguage.inputPlaceholder
-        let srcFontSize: CGFloat = appState.sourceText.count > 80 ? 22 : 28
+        let srcFontSize: CGFloat = appState.sourceText.count > 80 ? 19 : 24
         let srcWeight: UIFont.Weight = appState.sourceText.count > 80 ? .regular : .semibold
         if sourceTextView.font?.pointSize != srcFontSize {
             sourceTextView.font = .systemFont(ofSize: srcFontSize, weight: srcWeight)
@@ -151,7 +194,7 @@ final class TranslateViewController: UIViewController {
         targetTextView.autoSwitchKeyboardEnabled = appState.autoSwitchKeyboard
         targetTextView.locale = appState.effectiveTargetKeyboardLocale
         targetTextView.placeholderText = appState.targetLanguage.inputPlaceholder
-        let dstFontSize: CGFloat = appState.translatedText.count > 80 ? 22 : 28
+        let dstFontSize: CGFloat = appState.translatedText.count > 80 ? 19 : 24
         let dstWeight: UIFont.Weight = appState.translatedText.count > 80 ? .regular : .semibold
         if targetTextView.font?.pointSize != dstFontSize {
             targetTextView.font = .systemFont(ofSize: dstFontSize, weight: dstWeight)
@@ -171,20 +214,38 @@ final class TranslateViewController: UIViewController {
         }
 
         if appState.isFullScreenPresented, !presentedFullScreen, presentedViewController == nil {
-            presentedFullScreen = true
-            let fullVC = FullScreenTranslationViewController(
-                sourceLanguage: appState.effectiveSourceLanguage,
-                targetLanguage: appState.targetLanguage,
+            presentFullScreen(
+                source: appState.effectiveSourceLanguage,
+                target: appState.targetLanguage,
                 translatedText: appState.activeOutputText,
-                pronunciation: appState.pronunciation,
-                speechSynthesizer: appState.speechSynthesizer,
-                onCopy: { [weak self] in self?.appState.copyTranslation() }
+                pronunciation: appState.pronunciation
             )
-            fullVC.isModalInPresentation = false
-            present(fullVC, animated: true) { [weak self] in
-                self?.appState.isFullScreenPresented = false
-                self?.presentedFullScreen = false
+        }
+    }
+
+    private func presentFullScreen(
+        source: TranslationLanguage,
+        target: TranslationLanguage,
+        translatedText: String,
+        pronunciation: String?
+    ) {
+        guard !presentedFullScreen, presentedViewController == nil else { return }
+        presentedFullScreen = true
+        let fullVC = FullScreenTranslationViewController(
+            sourceLanguage: source,
+            targetLanguage: target,
+            translatedText: translatedText,
+            pronunciation: pronunciation,
+            speechSynthesizer: appState.speechSynthesizer,
+            onCopy: { [weak self] in
+                UIPasteboard.general.string = translatedText
+                self?.appState.showToast("已复制")
             }
+        )
+        fullVC.isModalInPresentation = false
+        present(fullVC, animated: true) { [weak self] in
+            self?.appState.isFullScreenPresented = false
+            self?.presentedFullScreen = false
         }
     }
 
@@ -231,6 +292,15 @@ final class TranslateViewController: UIViewController {
 }
 
 extension TranslateViewController: UITextViewDelegate {
+    func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+        // Never intercept Return while CJK/Japanese IME composition is active.
+        guard text == "\n", textView.markedTextRange == nil else {
+            return true
+        }
+        handleReturnKey(in: textView)
+        return false
+    }
+
     func textViewDidChange(_ textView: UITextView) {
         if textView === sourceTextView {
             appState.handleSourceTextChanged(textView.text ?? "")
@@ -262,7 +332,7 @@ extension TranslateViewController: UITextViewDelegate {
     }
 }
 
-// MARK: - SwiftUI Bilingual Unified Card
+// MARK: - SwiftUI Bilingual Unified Card + Stacked Session Feed
 
 private struct LocalizedEditorWrapper: UIViewRepresentable {
     let textView: LocalizedTextView
@@ -271,9 +341,10 @@ private struct LocalizedEditorWrapper: UIViewRepresentable {
     func makeUIView(context: Context) -> LocalizedTextView { textView }
 
     func updateUIView(_ view: LocalizedTextView, context: Context) {
-        // Avoid disturbing active IME marked text while typing.
         if view.markedTextRange == nil, view.text != text {
             view.text = text
+            view.updatePlaceholderVisibility()
+            view.updateScrollAndHeight()
         }
     }
 
@@ -292,19 +363,36 @@ private struct TranslateHomeCanvas: View {
     let selectTarget: (TranslationLanguage) -> Void
     let showLanguages: (Bool) -> Void
     let onSwap: () -> Void
+    let onCommitNewTurn: () -> Void
+    let onPresentFullScreen: (TranslationLanguage, TranslationLanguage, String, String?) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var swapRotation: Double = 0
     @State private var justCopied = false
 
+    private var springMotion: Animation {
+        reduceMotion ? .easeInOut(duration: 0.20) : .spring(duration: 0.40, bounce: 0.14)
+    }
+
+    private var cardTransition: AnyTransition {
+        reduceMotion
+            ? .opacity
+            : .asymmetric(
+                insertion: .move(edge: .top).combined(with: .opacity),
+                removal: .opacity
+            )
+    }
+
     var body: some View {
         ScrollView {
-            VStack(spacing: 14) {
+            VStack(spacing: 12) {
                 bilingualCard
 
                 if let keyboard = appState.keyboardToastText, appState.autoSwitchKeyboard {
                     Label(keyboard, systemImage: "keyboard")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                        .transition(.opacity)
                         .accessibilityIdentifier("terso.keyboardBadge")
                 }
 
@@ -312,11 +400,42 @@ private struct TranslateHomeCanvas: View {
                     Text(message)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                        .transition(.opacity)
+                }
+
+                if !appState.homeSessionCards.isEmpty {
+                    LazyVStack(spacing: 10) {
+                        ForEach(appState.homeSessionCards) { card in
+                            HomeSessionCardView(
+                                card: card,
+                                appState: appState,
+                                onReopen: {
+                                    withAnimation(springMotion) {
+                                        appState.loadSessionCardIntoActive(card)
+                                    }
+                                },
+                                onFullScreen: {
+                                    onPresentFullScreen(
+                                        card.sourceLanguage,
+                                        card.targetLanguage,
+                                        card.translatedText,
+                                        card.pronunciation
+                                    )
+                                }
+                            )
+                            .transition(cardTransition)
+                        }
+                    }
+                    .padding(.top, 2)
                 }
             }
             .padding(.horizontal, TersoTheme.horizontalPadding)
-            .padding(.top, 8)
-            .padding(.bottom, 24)
+            .padding(.top, 4)
+            .padding(.bottom, 20)
+            .animation(springMotion, value: appState.homeSessionCards.map(\.id))
+            .animation(springMotion, value: appState.translatedText.isEmpty)
+            .animation(.easeInOut(duration: 0.2), value: appState.toastMessage)
+            .animation(.easeInOut(duration: 0.2), value: appState.keyboardToastText)
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .scrollDismissesKeyboard(.interactively)
@@ -338,23 +457,25 @@ private struct TranslateHomeCanvas: View {
 
     private var sourceSection: some View {
         let recording = appState.speechRecognizer.isRecording && appState.speechRecognizer.activeTag == "home.source"
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 languageMenu(isSource: true)
                 Spacer()
                 if !appState.sourceText.isEmpty || !appState.translatedText.isEmpty {
                     Button("清空", systemImage: "xmark.circle.fill") {
-                        appState.clearSource()
+                        withAnimation(springMotion) {
+                            appState.clearSource()
+                        }
                     }
                     .labelStyle(.iconOnly)
                     .font(.body)
                     .foregroundStyle(.tertiary)
-                    .frame(minWidth: 36, minHeight: 36)
+                    .frame(minWidth: 34, minHeight: 34)
                     .accessibilityIdentifier("terso.clearSourceButton")
                 }
             }
 
-            HStack(alignment: .top, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
                 LocalizedEditorWrapper(textView: sourceTextView, text: appState.sourceText)
 
                 Button {
@@ -368,9 +489,9 @@ private struct TranslateHomeCanvas: View {
                     }
                 } label: {
                     Image(systemName: recording ? "stop.fill" : "mic")
-                        .font(.system(size: 22, weight: .regular))
+                        .font(.system(size: 20, weight: .regular))
                         .foregroundStyle(recording ? Color.red : Color.primary)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 40, height: 40)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -378,10 +499,10 @@ private struct TranslateHomeCanvas: View {
                 .accessibilityIdentifier("terso.sourceMicButton")
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 20)
-        .padding(.bottom, 18)
-        .frame(minHeight: 168, alignment: .topLeading)
+        .padding(.horizontal, 16)
+        .padding(.top, 14)
+        .padding(.bottom, 10)
+        .frame(minHeight: 102, alignment: .topLeading)
     }
 
     // MARK: - Center Divider + Swap Button
@@ -391,19 +512,19 @@ private struct TranslateHomeCanvas: View {
             Rectangle()
                 .fill(Color(uiColor: .separator))
                 .frame(height: 0.5)
-                .padding(.horizontal, 20)
+                .padding(.horizontal, 16)
 
             Button {
-                withAnimation(.spring(duration: 0.35, bounce: 0.25)) {
+                withAnimation(reduceMotion ? .easeInOut(duration: 0.18) : .spring(duration: 0.36, bounce: 0.22)) {
                     swapRotation += 180
                 }
                 onSwap()
             } label: {
                 Image(systemName: "arrow.up.arrow.down")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(TersoTheme.accent)
                     .rotationEffect(.degrees(swapRotation))
-                    .frame(width: 40, height: 40)
+                    .frame(width: 34, height: 34)
                     .background(
                         Circle()
                             .fill(TersoTheme.swapButtonBackground)
@@ -411,14 +532,14 @@ private struct TranslateHomeCanvas: View {
                                 Circle().stroke(TersoTheme.swapButtonBorder, lineWidth: 0.5)
                             )
                     )
-                    .frame(width: 44, height: 44)
+                    .frame(width: 44, height: 36)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("互换源语言与目标语言")
             .accessibilityIdentifier("terso.swapLanguageButton")
         }
-        .frame(height: 44)
+        .frame(height: 36)
     }
 
     // MARK: - Bottom Half (Target)
@@ -427,7 +548,7 @@ private struct TranslateHomeCanvas: View {
         let recording = appState.speechRecognizer.isRecording && appState.speechRecognizer.activeTag == "home.target"
         let hasOutput = !appState.activeOutputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 languageMenu(isSource: false)
                 Spacer()
@@ -441,11 +562,12 @@ private struct TranslateHomeCanvas: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     }
+                    .transition(.opacity)
                 }
             }
 
-            HStack(alignment: .top, spacing: 10) {
-                VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
                     LocalizedEditorWrapper(textView: targetTextView, text: appState.translatedText)
 
                     if let pron = appState.pronunciation, !pron.isEmpty {
@@ -453,6 +575,7 @@ private struct TranslateHomeCanvas: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
+                            .transition(.opacity)
                     }
 
                     if let failure = appState.currentFailure {
@@ -470,7 +593,8 @@ private struct TranslateHomeCanvas: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                         }
-                        .padding(.top, 4)
+                        .padding(.top, 2)
+                        .transition(.opacity)
                     }
                 }
 
@@ -485,9 +609,9 @@ private struct TranslateHomeCanvas: View {
                     }
                 } label: {
                     Image(systemName: recording ? "stop.fill" : "mic")
-                        .font(.system(size: 22, weight: .regular))
+                        .font(.system(size: 20, weight: .regular))
                         .foregroundStyle(recording ? Color.red : TersoTheme.accent)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 40, height: 40)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -497,8 +621,9 @@ private struct TranslateHomeCanvas: View {
 
             if hasOutput && !appState.isTranslating {
                 Divider()
-                    .padding(.top, 4)
+                    .padding(.top, 2)
                 translationToolbar
+                    .transition(.opacity)
 
                 if appState.includeUsageNote,
                    appState.isUsageNoteExpanded,
@@ -512,17 +637,17 @@ private struct TranslateHomeCanvas: View {
                 }
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 14)
-        .padding(.bottom, 18)
-        .frame(minHeight: 168, alignment: .topLeading)
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+        .frame(minHeight: 102, alignment: .topLeading)
     }
 
     private var translationToolbar: some View {
         let speaking = appState.speechSynthesizer.speakingIdentifier == "home.output"
         let hasNote = appState.includeUsageNote && !(appState.usageNote?.isEmpty ?? true)
 
-        return HStack(spacing: 4) {
+        return HStack(spacing: 2) {
             Button {
                 appState.speechSynthesizer.toggleSpeak(
                     appState.activeOutputText,
@@ -531,9 +656,9 @@ private struct TranslateHomeCanvas: View {
                 )
             } label: {
                 Image(systemName: speaking ? "stop.fill" : "speaker.wave.2")
-                    .font(.system(size: 16))
+                    .font(.system(size: 15))
                     .foregroundStyle(.secondary)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 34)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -541,28 +666,34 @@ private struct TranslateHomeCanvas: View {
 
             Button {
                 appState.copyTranslation()
-                justCopied = true
+                withAnimation(springMotion) {
+                    justCopied = true
+                }
                 Task {
                     try? await Task.sleep(for: .seconds(1.4))
-                    justCopied = false
+                    withAnimation(springMotion) {
+                        justCopied = false
+                    }
                 }
             } label: {
                 Image(systemName: justCopied ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 16))
+                    .font(.system(size: 15))
                     .foregroundStyle(justCopied ? TersoTheme.accent : .secondary)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 34)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("复制")
 
             Button {
-                appState.toggleFavoriteCurrent()
+                withAnimation(springMotion) {
+                    appState.toggleFavoriteCurrent()
+                }
             } label: {
                 Image(systemName: appState.isCurrentFavorite ? "star.fill" : "star")
-                    .font(.system(size: 16))
+                    .font(.system(size: 15))
                     .foregroundStyle(appState.isCurrentFavorite ? TersoTheme.favoriteGold : .secondary)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 34)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -573,9 +704,9 @@ private struct TranslateHomeCanvas: View {
                 appState.isFullScreenPresented = true
             } label: {
                 Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: 15))
+                    .font(.system(size: 14))
                     .foregroundStyle(.secondary)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 34)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -584,19 +715,34 @@ private struct TranslateHomeCanvas: View {
 
             if hasNote {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    withAnimation(springMotion) {
                         appState.isUsageNoteExpanded.toggle()
                     }
                 } label: {
                     Image(systemName: "sparkles")
-                        .font(.system(size: 15))
+                        .font(.system(size: 14))
                         .foregroundStyle(appState.isUsageNoteExpanded ? TersoTheme.accent : .secondary)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 34, height: 34)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("表达说明")
             }
+
+            Button {
+                withAnimation(springMotion) {
+                    onCommitNewTurn()
+                }
+            } label: {
+                Image(systemName: "plus.bubble")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("新翻译")
+            .accessibilityIdentifier("terso.newTranslationCardButton")
 
             Spacer()
 
@@ -604,10 +750,11 @@ private struct TranslateHomeCanvas: View {
                 Text(label)
                     .font(.system(size: 11, weight: .regular))
                     .foregroundStyle(.tertiary)
+                    .lineLimit(1)
                     .accessibilityIdentifier("terso.engineSourceTag")
             }
         }
-        .frame(height: 36)
+        .frame(height: 34)
     }
 
     private func languageMenu(isSource: Bool) -> some View {
@@ -634,14 +781,152 @@ private struct TranslateHomeCanvas: View {
             HStack(spacing: 4) {
                 Text(title)
                     .font(.system(size: 15, weight: .semibold))
+                    .lineLimit(1)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 11, weight: .semibold))
             }
             .foregroundStyle(isSource ? Color.primary : TersoTheme.accent)
-            .frame(minHeight: 32, alignment: .leading)
+            .frame(minHeight: 30, alignment: .leading)
             .contentShape(Rectangle())
         }
         .accessibilityLabel(isSource ? "源语言：\(title)" : "目标语言：\(title)")
         .accessibilityIdentifier(isSource ? "terso.sourceLanguageButton" : "terso.targetLanguageButton")
+    }
+}
+
+// MARK: - Stacked Session Card Row
+
+private struct HomeSessionCardView: View {
+    let card: HomeSessionCard
+    @Bindable var appState: AppState
+    let onReopen: () -> Void
+    let onFullScreen: () -> Void
+
+    @State private var copied = false
+
+    var body: some View {
+        let speakID = "session.\(card.id.uuidString)"
+        let speaking = appState.speechSynthesizer.speakingIdentifier == speakID
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("\(card.sourceLanguage.shortName) → \(card.targetLanguage.shortName)")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if let engine = card.engineLabel, !engine.isEmpty {
+                    Text(engine)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(card.sourceText)
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text(card.translatedText)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(TersoTheme.accent)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let pron = card.pronunciation, !pron.isEmpty {
+                    Text(pron)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                onReopen()
+            }
+
+            Divider()
+
+            HStack(spacing: 2) {
+                Button {
+                    appState.speechSynthesizer.toggleSpeak(
+                        card.translatedText,
+                        language: card.targetLanguage,
+                        identifier: speakID
+                    )
+                } label: {
+                    Image(systemName: speaking ? "stop.fill" : "speaker.wave.2")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(speaking ? "停止" : "朗读")
+
+                Button {
+                    UIPasteboard.general.string = card.translatedText
+                    appState.showToast("已复制")
+                    copied = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.2))
+                        copied = false
+                    }
+                } label: {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 14))
+                        .foregroundStyle(copied ? TersoTheme.accent : .secondary)
+                        .frame(width: 32, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("复制")
+
+                Button {
+                    appState.toggleFavoriteSessionCard(card)
+                } label: {
+                    Image(systemName: card.isFavorite ? "star.fill" : "star")
+                        .font(.system(size: 14))
+                        .foregroundStyle(card.isFavorite ? TersoTheme.favoriteGold : .secondary)
+                        .frame(width: 32, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(card.isFavorite ? "取消收藏" : "收藏")
+
+                Button {
+                    onFullScreen()
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("全屏")
+
+                Spacer()
+
+                Button {
+                    onReopen()
+                } label: {
+                    Image(systemName: "arrow.up.left")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("重新编辑")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(Color(uiColor: .secondarySystemGroupedBackground))
+        )
     }
 }

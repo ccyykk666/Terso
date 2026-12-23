@@ -27,7 +27,7 @@ final class ConversationViewController: UIViewController {
         super.viewDidLoad()
         title = "对话"
         navigationItem.largeTitleDisplayMode = .never
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .systemGroupedBackground
 
         setupNavigationItems()
         setupLayout()
@@ -68,21 +68,22 @@ final class ConversationViewController: UIViewController {
         fallbackLabel.textColor = .secondaryLabel
         fallbackLabel.isHidden = true
 
-        let separator = UIView()
-        separator.backgroundColor = .separator
-        let stack = UIStackView(arrangedSubviews: [fallbackLabel, topPane, separator, bottomPane])
-        stack.axis = .vertical
-        stack.spacing = 8
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
+        let cardsStack = UIStackView(arrangedSubviews: [topPane, bottomPane])
+        cardsStack.axis = .vertical
+        cardsStack.spacing = 12
+        cardsStack.distribution = .fillEqually
+
+        let outerStack = UIStackView(arrangedSubviews: [fallbackLabel, cardsStack])
+        outerStack.axis = .vertical
+        outerStack.spacing = 8
+        outerStack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(outerStack)
 
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            stack.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
-            stack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
-            topPane.heightAnchor.constraint(equalTo: bottomPane.heightAnchor),
-            separator.heightAnchor.constraint(equalToConstant: 1 / traitCollection.displayScale),
+            outerStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            outerStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            outerStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            outerStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
         ])
     }
 
@@ -130,9 +131,11 @@ final class ConversationViewController: UIViewController {
             : .identity
         if topPane.transform != targetTransform {
             if UIAccessibility.isReduceMotionEnabled {
-                topPane.transform = targetTransform
+                UIView.transition(with: topPane, duration: 0.2, options: .transitionCrossDissolve) {
+                    self.topPane.transform = targetTransform
+                }
             } else {
-                UIView.animate(springDuration: 0.38, bounce: 0.18) {
+                UIView.animate(springDuration: 0.42, bounce: 0.16) {
                     self.topPane.transform = targetTransform
                 }
             }
@@ -249,10 +252,20 @@ private final class SpeakerPane: UIView {
         self.side = side
         super.init(frame: .zero)
 
+        backgroundColor = .secondarySystemGroupedBackground
+        layer.cornerRadius = 24
+        layer.cornerCurve = .continuous
+        clipsToBounds = true
+
+        var langConfig = UIButton.Configuration.plain()
+        langConfig.titleLineBreakMode = .byTruncatingTail
+        langConfig.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 2, bottom: 6, trailing: 6)
+        langConfig.baseForegroundColor = side == .top ? .label : TersoTheme.uiAccent
+        languageButton.configuration = langConfig
         languageButton.showsMenuAsPrimaryAction = true
         languageButton.changesSelectionAsPrimaryAction = true
-        languageButton.configuration?.titleLineBreakMode = .byTruncatingTail
         languageButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
         keyboardButton.configuration?.image = UIImage(systemName: "keyboard")
         keyboardButton.accessibilityLabel = "输入"
         micButton.configuration?.preferredSymbolConfigurationForImage = .init(textStyle: .title2)
@@ -262,24 +275,39 @@ private final class SpeakerPane: UIView {
             hitWidth.isActive = true
         }
 
+        transcript.backgroundColor = .clear
         transcript.isEditable = false
         transcript.isSelectable = true
         transcript.scrollsToTop = false
+        transcript.textContainerInset = UIEdgeInsets(top: 4, left: 0, bottom: 8, right: 0)
         transcript.textContainer.lineFragmentPadding = 0
         transcript.translatesAutoresizingMaskIntoConstraints = false
         addSubview(transcript)
 
+        let divider = UIView()
+        divider.backgroundColor = .separator
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(divider)
+
         let controls = UIStackView(arrangedSubviews: [languageButton, UIView(), speakButton, keyboardButton, micButton])
+        controls.alignment = .center
         controls.translatesAutoresizingMaskIntoConstraints = false
         addSubview(controls)
+
         NSLayoutConstraint.activate([
-            transcript.topAnchor.constraint(equalTo: topAnchor),
-            transcript.leadingAnchor.constraint(equalTo: leadingAnchor),
-            transcript.trailingAnchor.constraint(equalTo: trailingAnchor),
-            transcript.bottomAnchor.constraint(equalTo: controls.topAnchor),
-            controls.leadingAnchor.constraint(equalTo: leadingAnchor),
-            controls.trailingAnchor.constraint(equalTo: trailingAnchor),
-            controls.bottomAnchor.constraint(equalTo: bottomAnchor),
+            transcript.topAnchor.constraint(equalTo: topAnchor, constant: 16),
+            transcript.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+            transcript.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
+            transcript.bottomAnchor.constraint(equalTo: divider.topAnchor, constant: -8),
+
+            divider.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+            divider.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
+            divider.heightAnchor.constraint(equalToConstant: 0.5),
+            divider.bottomAnchor.constraint(equalTo: controls.topAnchor, constant: -6),
+
+            controls.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            controls.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            controls.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
             controls.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
         ])
 
@@ -307,7 +335,13 @@ private final class SpeakerPane: UIView {
         let newTurn = self.turn?.id != turn?.id
         self.turn = turn
         self.isRecording = isRecording
-        renderTranscript()
+        if newTurn && !UIAccessibility.isReduceMotionEnabled {
+            UIView.transition(with: transcript, duration: 0.22, options: .transitionCrossDissolve) {
+                self.renderTranscript()
+            }
+        } else {
+            renderTranscript()
+        }
         if newTurn { transcript.setContentOffset(.zero, animated: false) }
     }
 

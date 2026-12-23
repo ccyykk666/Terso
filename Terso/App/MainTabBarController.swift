@@ -223,4 +223,42 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
             appState.selectedTab = tab
         }
     }
+
+    func tabBarController(
+        _ tabBarController: UITabBarController,
+        animationControllerForTransitionFrom fromVC: UIViewController,
+        to toVC: UIViewController
+    ) -> (any UIViewControllerAnimatedTransitioning)? {
+        guard !UIAccessibility.isReduceMotionEnabled else { return nil }
+        return TersoTabCrossFadeAnimator()
+    }
+}
+
+private final class TersoTabCrossFadeAnimator: NSObject, UIViewControllerAnimatedTransitioning {
+    func transitionDuration(using transitionContext: (any UIViewControllerContextTransitioning)?) -> TimeInterval {
+        0.20
+    }
+
+    func animateTransition(using transitionContext: any UIViewControllerContextTransitioning) {
+        guard let toView = transitionContext.view(forKey: .to) else {
+            transitionContext.completeTransition(false)
+            return
+        }
+        let container = transitionContext.containerView
+        toView.frame = container.bounds
+        toView.alpha = 0
+        container.addSubview(toView)
+
+        UIView.animate(
+            withDuration: transitionDuration(using: transitionContext),
+            delay: 0,
+            options: [.curveEaseInOut, .allowUserInteraction],
+            animations: {
+                toView.alpha = 1
+            },
+            completion: { finished in
+                transitionContext.completeTransition(finished && !transitionContext.transitionWasCancelled)
+            }
+        )
+    }
 }

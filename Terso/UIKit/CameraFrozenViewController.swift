@@ -313,8 +313,13 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         let targetCenterY = imageContainer.frame.minY + clampedRect.midY * scrollView.zoomScale
         let desiredOffsetY = max(0, targetCenterY - visibleTopHeight * 0.54)
         let maxOffsetY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
-        UIView.animate(springDuration: 0.35, bounce: 0.15) {
-            self.scrollView.contentOffset = CGPoint(x: self.scrollView.contentOffset.x, y: min(desiredOffsetY, maxOffsetY))
+        let targetPoint = CGPoint(x: scrollView.contentOffset.x, y: min(desiredOffsetY, maxOffsetY))
+        if UIAccessibility.isReduceMotionEnabled {
+            scrollView.contentOffset = targetPoint
+        } else {
+            UIView.animate(springDuration: 0.38, bounce: 0.14) {
+                self.scrollView.contentOffset = targetPoint
+            }
         }
     }
 
@@ -386,15 +391,21 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
     }
 
     @objc private func compareTouchDown() {
-        ocrOverlayView.alpha = 0
-        spotlightLayer.opacity = 0
-        highlightBorderLayer.opacity = 0
+        let duration = UIAccessibility.isReduceMotionEnabled ? 0.0 : 0.16
+        UIView.animate(withDuration: duration) {
+            self.ocrOverlayView.alpha = 0
+            self.spotlightLayer.opacity = 0
+            self.highlightBorderLayer.opacity = 0
+        }
     }
 
     @objc private func compareTouchUp() {
-        ocrOverlayView.alpha = 1
-        spotlightLayer.opacity = 1
-        highlightBorderLayer.opacity = 1
+        let duration = UIAccessibility.isReduceMotionEnabled ? 0.0 : 0.18
+        UIView.animate(withDuration: duration) {
+            self.ocrOverlayView.alpha = 1
+            self.spotlightLayer.opacity = 1
+            self.highlightBorderLayer.opacity = 1
+        }
     }
 
     @objc private func shareTapped() {
@@ -540,10 +551,18 @@ final class MenuAnalysisSheetViewController: UIViewController {
             self.appState.refreshAppleIntelligenceAvailability()
             let allowApple = self.appState.appleIntelligenceAvailability.isAvailable
 
+            let customMenuPrompt = self.appState.renderedPrompt(
+                for: .menuVision,
+                source: nil,
+                targetLanguage: self.targetLanguage,
+                includeUsageNote: false
+            )
+
             do {
                 let result = try await self.appState.menuAnalysisService.analyze(
                     image: self.image,
                     targetLanguage: self.targetLanguage,
+                    customPrompt: customMenuPrompt,
                     credential: credential,
                     allowAppleIntelligenceVision: allowApple,
                     debugFixtureEnabled: fixtureOn

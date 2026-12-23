@@ -2,13 +2,22 @@ import SwiftUI
 import UIKit
 
 @MainActor
-private func makePopUpButton(label: String, actions: [UIAction]) -> UIButton {
-    let button = UIButton(configuration: .plain())
+private func makePopUpButton(label: String, actions: [UIAction], maxWidth: CGFloat = 200) -> UIButton {
+    var config = UIButton.Configuration.plain()
+    config.titleLineBreakMode = .byTruncatingTail
+    config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 0)
+    let button = UIButton(configuration: config)
     button.accessibilityLabel = label
     button.showsMenuAsPrimaryAction = true
     button.changesSelectionAsPrimaryAction = true
+    button.contentHorizontalAlignment = .trailing
+    button.titleLabel?.numberOfLines = 1
+    button.titleLabel?.lineBreakMode = .byTruncatingTail
     button.menu = UIMenu(options: .singleSelection, children: actions)
-    button.sizeToFit()
+
+    let fitted = button.sizeThatFits(CGSize(width: maxWidth, height: 44))
+    let width = min(maxWidth, max(fitted.width + 6, 48))
+    button.frame = CGRect(x: 0, y: 0, width: width, height: 44)
     return button
 }
 
@@ -50,6 +59,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
 
     private enum EngineRow {
         case autoOrder
+        case promptManagement
         case preferredAI
         case reasoningEffort
         case aiTimeout
@@ -88,11 +98,13 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
     }
 
     private var engineRows: [EngineRow] {
-        var rows: [EngineRow] = [.autoOrder]
+        var rows: [EngineRow] = [.autoOrder, .promptManagement]
         if appState.availableAIChannels.count >= 2 {
             rows.append(.preferredAI)
         }
-        rows.append(.reasoningEffort)
+        if !appState.activeSupportedReasoningLevels.isEmpty {
+            rows.append(.reasoningEffort)
+        }
         rows.append(.aiTimeout)
         rows.append(.appleIntelligence)
         rows.append(.usageNote)
@@ -153,6 +165,9 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
     private func bindState() {
         observer.start { [weak self] in
             guard let self else { return }
+            _ = self.appState.engineOrder
+            _ = self.appState.customPrompts
+            _ = self.appState.savedPromptPresets
             _ = self.appState.chatGPTState
             _ = self.appState.chatGPTMissingPlanScope
             _ = self.appState.chatGPTModelSlug
@@ -191,6 +206,16 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
 
     private func pushManualModels(autoOpenAdd: Bool = false) {
         let vc = ManualModelsListViewController(appState: appState, autoOpenAdd: autoOpenAdd)
+        navigationController?.pushViewController(vc, animated: true)
+    }
+
+    private func pushEngineOrder() {
+        let vc = EngineOrderViewController(appState: appState)
+        navigationController?.pushViewController(vc, animated: true)
+    }
+
+    private func pushPromptManagement() {
+        let vc = PromptManagementViewController(appState: appState)
         navigationController?.pushViewController(vc, animated: true)
     }
 
@@ -244,6 +269,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         cell.backgroundConfiguration = nil
         cell.accessibilityIdentifier = nil
         cell.accessibilityTraits.remove(.selected)
+        cell.separatorInset = tableView.separatorInset
 
         switch sec {
         case .aiAccounts:
@@ -263,32 +289,61 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         return cell
     }
 
-    private func makeIconBadge(symbol: String, background: UIColor) -> UIImage? {
-        let size = CGSize(width: 28, height: 28)
-        let renderer = UIGraphicsImageRenderer(size: size)
-        return renderer.image { _ in
-            let rect = CGRect(origin: .zero, size: size)
-            let path = UIBezierPath(roundedRect: rect, cornerRadius: 7)
-            background.setFill()
-            path.fill()
-            let config = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
-            if let img = UIImage(systemName: symbol, withConfiguration: config)?.withTintColor(.white, renderingMode: .alwaysOriginal) {
-                let drawRect = CGRect(
-                    x: (size.width - img.size.width) / 2,
-                    y: (size.height - img.size.height) / 2,
-                    width: img.size.width,
-                    height: img.size.height
-                )
-                img.draw(in: drawRect)
-            }
+    private func makeOfficialLogoIcon(named assetName: String, drawSize: CGFloat = 22) -> UIImage? {
+        guard let source = UIImage(named: assetName) else { return nil }
+        let canvas = CGSize(width: 28, height: 28)
+        let renderer = UIGraphicsImageRenderer(size: canvas)
+        let drawn = renderer.image { _ in
+            let rect = CGRect(
+                x: (canvas.width - drawSize) / 2,
+                y: (canvas.height - drawSize) / 2,
+                width: drawSize,
+                height: drawSize
+            )
+            source.draw(in: rect)
         }
+        return drawn.withRenderingMode(.alwaysTemplate)
+    }
+
+    private func makeAlignedSymbolIcon(systemName: String) -> UIImage? {
+        let canvas = CGSize(width: 28, height: 28)
+        let config = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+        guard let symbol = UIImage(systemName: systemName, withConfiguration: config) else { return nil }
+        let renderer = UIGraphicsImageRenderer(size: canvas)
+        let drawn = renderer.image { _ in
+            let rect = CGRect(
+                x: (canvas.width - symbol.size.width) / 2,
+                y: (canvas.height - symbol.size.height) / 2,
+                width: symbol.size.width,
+                height: symbol.size.height
+            )
+            symbol.draw(in: rect)
+        }
+        return drawn.withRenderingMode(.alwaysTemplate)
+    }
+
+    private func applyAccountLeadingIcon(
+        _ config: inout UIListContentConfiguration,
+        image: UIImage?,
+        tintColor: UIColor,
+        cell: UITableViewCell
+    ) {
+        config.image = image
+        config.imageProperties.reservedLayoutSize = CGSize(width: 28, height: 28)
+        config.imageProperties.maximumSize = CGSize(width: 28, height: 28)
+        config.imageProperties.tintColor = tintColor
+        config.imageToTextPadding = 12
+        config.textProperties.numberOfLines = 1
+        cell.separatorInset = UIEdgeInsets(top: 0, left: 56, bottom: 0, right: 0)
     }
 
     private func configureAccountCell(_ cell: UITableViewCell, row: AccountRow) {
         switch row {
         case .chatGPT:
             var config = cell.defaultContentConfiguration()
-            config.image = makeIconBadge(symbol: "sparkles", background: UIColor(red: 16/255, green: 163/255, blue: 127/255, alpha: 1))
+            let logo = makeOfficialLogoIcon(named: "OpenAILogo", drawSize: 22)
+                ?? makeAlignedSymbolIcon(systemName: "sparkles")
+            applyAccountLeadingIcon(&config, image: logo, tintColor: .label, cell: cell)
             cell.selectionStyle = .default
             cell.accessibilityIdentifier = "terso.chatGPTAuthRow"
 
@@ -322,6 +377,12 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
 
         case .chatGPTReconsent:
             var config = cell.defaultContentConfiguration()
+            applyAccountLeadingIcon(
+                &config,
+                image: makeAlignedSymbolIcon(systemName: "exclamationmark.triangle"),
+                tintColor: TersoTheme.uiWarning,
+                cell: cell
+            )
             config.text = "重新授权开启套餐共享"
             config.textProperties.color = TersoTheme.uiWarning
             cell.contentConfiguration = config
@@ -329,6 +390,12 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
 
         case .chatGPTModel:
             var config = cell.defaultContentConfiguration()
+            applyAccountLeadingIcon(
+                &config,
+                image: makeAlignedSymbolIcon(systemName: "cpu"),
+                tintColor: .secondaryLabel,
+                cell: cell
+            )
             config.text = "ChatGPT 模型"
             cell.contentConfiguration = config
             let models: [ChatGPTModelOption] = appState.chatGPTAvailableModels.isEmpty
@@ -352,18 +419,21 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
                 guard let self else { return }
                 Task { await self.appState.refreshChatGPTModels() }
             })
-            cell.accessoryView = makePopUpButton(label: "ChatGPT 模型", actions: actions)
+            cell.accessoryView = makePopUpButton(label: "ChatGPT 模型", actions: actions, maxWidth: 165)
 
         case .chatGPTTest:
             configureConnectionTestCell(
                 cell,
                 title: "测试 ChatGPT 连接",
-                result: appState.chatGPTConnectionTest
+                result: appState.chatGPTConnectionTest,
+                alignWithAccountIcon: true
             )
 
         case .openRouter:
             var config = cell.defaultContentConfiguration()
-            config.image = makeIconBadge(symbol: "wand.and.stars", background: TersoTheme.uiAccent)
+            let logo = makeOfficialLogoIcon(named: "OpenRouterLogo", drawSize: 21)
+                ?? makeAlignedSymbolIcon(systemName: "arrow.triangle.branch")
+            applyAccountLeadingIcon(&config, image: logo, tintColor: .label, cell: cell)
             cell.selectionStyle = .default
             cell.accessibilityIdentifier = "terso.openRouterAuthRow"
 
@@ -395,6 +465,12 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
 
         case .openRouterTextModel:
             var config = cell.defaultContentConfiguration()
+            applyAccountLeadingIcon(
+                &config,
+                image: makeAlignedSymbolIcon(systemName: "text.bubble"),
+                tintColor: .secondaryLabel,
+                cell: cell
+            )
             config.text = "文字模型"
             cell.contentConfiguration = config
             let options = resolvedOpenRouterOptions(visionOnly: false)
@@ -410,10 +486,16 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
                 guard let self else { return }
                 Task { await self.appState.refreshOpenRouterModels() }
             })
-            cell.accessoryView = makePopUpButton(label: "文字模型", actions: actions)
+            cell.accessoryView = makePopUpButton(label: "文字模型", actions: actions, maxWidth: 185)
 
         case .openRouterVisionModel:
             var config = cell.defaultContentConfiguration()
+            applyAccountLeadingIcon(
+                &config,
+                image: makeAlignedSymbolIcon(systemName: "eye"),
+                tintColor: .secondaryLabel,
+                cell: cell
+            )
             config.text = "识图模型"
             cell.contentConfiguration = config
             let options = resolvedOpenRouterOptions(visionOnly: true)
@@ -429,19 +511,27 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
                 guard let self else { return }
                 Task { await self.appState.refreshOpenRouterModels() }
             })
-            cell.accessoryView = makePopUpButton(label: "识图模型", actions: actions)
+            cell.accessoryView = makePopUpButton(label: "识图模型", actions: actions, maxWidth: 185)
 
         case .openRouterTest:
             configureConnectionTestCell(
                 cell,
                 title: "测试 OpenRouter 连接",
-                result: appState.openRouterConnectionTest
+                result: appState.openRouterConnectionTest,
+                alignWithAccountIcon: true
             )
 
         case .manualAPIKeys:
             var config = UIListContentConfiguration.valueCell()
+            applyAccountLeadingIcon(
+                &config,
+                image: makeAlignedSymbolIcon(systemName: "key.horizontal"),
+                tintColor: .secondaryLabel,
+                cell: cell
+            )
             config.text = "手动配置 API 密钥"
             config.secondaryText = appState.activeModelProfile?.name ?? "未配置"
+            config.secondaryTextProperties.numberOfLines = 1
             cell.contentConfiguration = config
             cell.accessoryType = .disclosureIndicator
             cell.selectionStyle = .default
@@ -462,9 +552,22 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         return visionOnly ? OpenRouterModelOption.visionPresets : OpenRouterModelOption.textPresets
     }
 
-    private func configureConnectionTestCell(_ cell: UITableViewCell, title: String, result: ConnectionTestResult) {
+    private func configureConnectionTestCell(
+        _ cell: UITableViewCell,
+        title: String,
+        result: ConnectionTestResult,
+        alignWithAccountIcon: Bool = false
+    ) {
         cell.selectionStyle = result == .testing ? .none : .default
         var config = UIListContentConfiguration.valueCell()
+        if alignWithAccountIcon {
+            applyAccountLeadingIcon(
+                &config,
+                image: makeAlignedSymbolIcon(systemName: "bolt.horizontal"),
+                tintColor: result == .testing ? .tertiaryLabel : view.tintColor,
+                cell: cell
+            )
+        }
         config.text = result == .testing ? "测试中…" : title
         config.textProperties.color = result == .testing ? .tertiaryLabel : view.tintColor
         switch result {
@@ -477,6 +580,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         case .success(let ms):
             config.secondaryText = "连接成功 · \(ms) ms"
             config.secondaryTextProperties.color = TersoTheme.uiTagPositiveText
+            config.secondaryTextProperties.numberOfLines = 1
         case .failure(let message):
             config.prefersSideBySideTextAndSecondaryText = false
             config.secondaryText = message
@@ -500,8 +604,24 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         case .autoOrder:
             var config = UIListContentConfiguration.valueCell()
             config.text = "自动顺序"
-            config.secondaryText = "AI › Apple 智能 › 系统翻译"
+            config.textProperties.numberOfLines = 1
+            config.secondaryText = appState.engineOrderSummary
+            config.secondaryTextProperties.numberOfLines = 1
             cell.contentConfiguration = config
+            cell.accessoryType = .disclosureIndicator
+            cell.selectionStyle = .default
+            cell.accessibilityIdentifier = "terso.engineOrderRow"
+
+        case .promptManagement:
+            var config = UIListContentConfiguration.valueCell()
+            config.text = "提示词管理"
+            config.textProperties.numberOfLines = 1
+            config.secondaryText = appState.hasAnyCustomPrompt ? "已自定义" : "默认"
+            config.secondaryTextProperties.numberOfLines = 1
+            cell.contentConfiguration = config
+            cell.accessoryType = .disclosureIndicator
+            cell.selectionStyle = .default
+            cell.accessibilityIdentifier = "terso.promptManagementRow"
 
         case .preferredAI:
             var config = cell.defaultContentConfiguration()
@@ -526,15 +646,19 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         case .reasoningEffort:
             var config = cell.defaultContentConfiguration()
             config.text = "思考强度"
+            config.textProperties.numberOfLines = 1
             cell.contentConfiguration = config
             cell.accessibilityIdentifier = "terso.reasoningEffortRow"
+            let levels = appState.activeSupportedReasoningLevels
+            let current = levels.contains(appState.reasoningEffort) ? appState.reasoningEffort : (levels.first ?? .low)
             cell.accessoryView = makePopUpButton(
                 label: "思考强度",
-                actions: ReasoningEffort.allCases.map { effort in
-                    UIAction(title: effort.displayName, state: effort == appState.reasoningEffort ? .on : .off) { [weak self] _ in
+                actions: levels.map { effort in
+                    UIAction(title: effort.displayName, state: effort == current ? .on : .off) { [weak self] _ in
                         self?.appState.reasoningEffort = effort
                     }
-                }
+                },
+                maxWidth: 140
             )
 
         case .aiTimeout:
@@ -684,6 +808,15 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
             case .manualAPIKeys:
                 pushManualModels()
             case .chatGPTModel, .openRouterTextModel, .openRouterVisionModel:
+                break
+            }
+        case .engineRouting:
+            switch engineRows[indexPath.row] {
+            case .autoOrder:
+                pushEngineOrder()
+            case .promptManagement:
+                pushPromptManagement()
+            default:
                 break
             }
         case .cameraAndRates:
@@ -1067,6 +1200,7 @@ final class ModelConfigEditorViewController: UITableViewController {
             }
         }
         updateSaveEnabled()
+        tableView.reloadRows(at: [IndexPath(row: 0, section: 0)], with: .none)
         tableView.reloadSections(IndexSet(integer: 1), with: .none)
     }
 
@@ -1214,13 +1348,14 @@ final class ModelConfigEditorViewController: UITableViewController {
                 let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
                 var config = cell.defaultContentConfiguration()
                 config.text = "预设"
+                config.textProperties.numberOfLines = 1
                 cell.contentConfiguration = config
                 cell.selectionStyle = .none
                 cell.accessoryView = makePopUpButton(label: "预设", actions: ModelPreset.allCases.map { item in
                     UIAction(title: item.displayName, state: item == preset ? .on : .off) { [weak self] _ in
                         self?.applyPreset(item)
                     }
-                })
+                }, maxWidth: 185)
                 return cell
             case 1: return makeFieldCell(title: "名称", field: nameField)
             case 2: return makeFieldCell(title: "接口地址", field: urlField)
@@ -1316,9 +1451,17 @@ final class ModelConfigEditorViewController: UITableViewController {
         label.text = title
         label.font = .preferredFont(forTextStyle: .body)
         label.adjustsFontForContentSizeCategory = true
+        label.numberOfLines = 1
         label.sizeToFit()
-        field.leftView = label
+
+        let leftPadding: CGFloat = 14
+        let containerWidth = max(label.bounds.width + leftPadding, 86)
+        let leftContainer = UIView(frame: CGRect(x: 0, y: 0, width: containerWidth, height: max(label.bounds.height, 24)))
+        label.frame = CGRect(x: 0, y: (leftContainer.bounds.height - label.bounds.height) / 2, width: label.bounds.width, height: label.bounds.height)
+        leftContainer.addSubview(label)
+        field.leftView = leftContainer
         field.leftViewMode = .always
+
         if let trailing {
             trailing.sizeToFit()
             field.rightView = trailing
@@ -1335,5 +1478,377 @@ final class ModelConfigEditorViewController: UITableViewController {
             field.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
         ])
         return cell
+    }
+}
+
+// MARK: - Native Drag-to-Reorder Engine Priority Controller
+
+final class EngineOrderViewController: UITableViewController {
+    private let appState: AppState
+
+    init(appState: AppState) {
+        self.appState = appState
+        super.init(style: .insetGrouped)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "翻译引擎排序"
+        navigationItem.largeTitleDisplayMode = .never
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            title: "恢复默认",
+            style: .plain,
+            target: self,
+            action: #selector(resetTapped)
+        )
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "OrderCell")
+        tableView.isEditing = true
+    }
+
+    @objc private func resetTapped() {
+        UISelectionFeedbackGenerator().selectionChanged()
+        appState.resetEngineOrder()
+        tableView.reloadSections(IndexSet(integer: 0), with: UIAccessibility.isReduceMotionEnabled ? .none : .automatic)
+    }
+
+    override func numberOfSections(in tableView: UITableView) -> Int { 1 }
+
+    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        "按住右侧手柄拖动调整优先顺序"
+    }
+
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        appState.engineOrder.count
+    }
+
+    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(withIdentifier: "OrderCell", for: indexPath)
+        let engine = appState.engineOrder[indexPath.row]
+        var config = cell.defaultContentConfiguration()
+        config.text = engine.orderListName
+        config.secondaryText = switch indexPath.row {
+        case 0: "第 1 优先"
+        case 1: "第 2 备选"
+        default: "第 3 兜底"
+        }
+        config.secondaryTextProperties.color = .secondaryLabel
+        config.image = UIImage(systemName: engine.systemIconName)
+        config.imageProperties.reservedLayoutSize = CGSize(width: 24, height: 24)
+        config.imageProperties.tintColor = engine.uiDotColor
+        cell.contentConfiguration = config
+        cell.selectionStyle = .none
+        cell.showsReorderControl = true
+        return cell
+    }
+
+    override func tableView(_ tableView: UITableView, editingStyleForRowAt indexPath: IndexPath) -> UITableViewCell.EditingStyle {
+        .none
+    }
+
+    override func tableView(_ tableView: UITableView, shouldIndentWhileEditingRowAt indexPath: IndexPath) -> Bool {
+        false
+    }
+
+    override func tableView(_ tableView: UITableView, canMoveRowAt indexPath: IndexPath) -> Bool {
+        true
+    }
+
+    override func tableView(_ tableView: UITableView, moveRowAt sourceIndexPath: IndexPath, to destinationIndexPath: IndexPath) {
+        UISelectionFeedbackGenerator().selectionChanged()
+        appState.moveEngine(from: sourceIndexPath.row, to: destinationIndexPath.row)
+        DispatchQueue.main.async { [weak self] in
+            self?.tableView.reloadData()
+        }
+    }
+}
+
+// MARK: - Native Prompt Management List & Editor
+
+final class PromptManagementViewController: UITableViewController {
+    private let appState: AppState
+    private let observer = StateObserver()
+
+    init(appState: AppState) {
+        self.appState = appState
+        super.init(style: .insetGrouped)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "提示词管理"
+        navigationItem.largeTitleDisplayMode = .never
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "PromptCell")
+
+        observer.start { [weak self] in
+            guard let self else { return }
+            _ = self.appState.customPrompts
+            _ = self.appState.savedPromptPresets
+            self.tableView.reloadData()
+        }
+    }
+
+    override func numberOfSections(in tableView: UITableView) -> Int {
+        appState.savedPromptPresets.isEmpty ? 1 : 2
+    }
+
+    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        section == 0 ? "当前生效提示词" : "已保存预设"
+    }
+
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        section == 0 ? PromptTarget.allCases.count : appState.savedPromptPresets.count
+    }
+
+    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(withIdentifier: "PromptCell", for: indexPath)
+        cell.accessoryType = .disclosureIndicator
+        cell.selectionStyle = .default
+
+        if indexPath.section == 0 {
+            let target = PromptTarget.allCases[indexPath.row]
+            let template = appState.promptTemplate(for: target)
+            let isCustom = appState.isPromptCustomized(for: target)
+
+            var config = cell.defaultContentConfiguration()
+            config.text = isCustom ? "\(target.displayName) · 已自定义" : target.displayName
+            config.secondaryText = template.replacingOccurrences(of: "\n", with: " ")
+            config.secondaryTextProperties.numberOfLines = 2
+            config.secondaryTextProperties.color = .secondaryLabel
+            config.secondaryTextProperties.font = .preferredFont(forTextStyle: .footnote)
+            cell.contentConfiguration = config
+        } else {
+            let preset = appState.savedPromptPresets[indexPath.row]
+            var config = cell.defaultContentConfiguration()
+            config.text = "\(preset.name) · \(preset.target.shortName)"
+            config.secondaryText = preset.body.replacingOccurrences(of: "\n", with: " ")
+            config.secondaryTextProperties.numberOfLines = 2
+            config.secondaryTextProperties.color = .secondaryLabel
+            config.secondaryTextProperties.font = .preferredFont(forTextStyle: .footnote)
+            cell.contentConfiguration = config
+            cell.accessoryType = .none
+        }
+
+        return cell
+    }
+
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        if indexPath.section == 0 {
+            let target = PromptTarget.allCases[indexPath.row]
+            let editor = PromptEditorViewController(appState: appState, target: target)
+            navigationController?.pushViewController(editor, animated: true)
+        } else {
+            let preset = appState.savedPromptPresets[indexPath.row]
+            let alert = UIAlertController(title: preset.name, message: "应用到「\(preset.target.displayName)」？", preferredStyle: .actionSheet)
+            alert.addAction(UIAlertAction(title: "立即应用", style: .default) { [weak self] _ in
+                self?.appState.applyPromptPreset(preset)
+            })
+            alert.addAction(UIAlertAction(title: "在编辑器中打开", style: .default) { [weak self] _ in
+                guard let self else { return }
+                let editor = PromptEditorViewController(appState: self.appState, target: preset.target, initialDraft: preset.body)
+                self.navigationController?.pushViewController(editor, animated: true)
+            })
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+            if let pop = alert.popoverPresentationController, let cell = tableView.cellForRow(at: indexPath) {
+                pop.sourceView = cell
+                pop.sourceRect = cell.bounds
+            }
+            present(alert, animated: true)
+        }
+    }
+
+    override func tableView(_ tableView: UITableView, canEditRowAt indexPath: IndexPath) -> Bool {
+        indexPath.section == 1
+    }
+
+    override func tableView(
+        _ tableView: UITableView,
+        commit editingStyle: UITableViewCell.EditingStyle,
+        forRowAt indexPath: IndexPath
+    ) {
+        guard indexPath.section == 1, editingStyle == .delete, appState.savedPromptPresets.indices.contains(indexPath.row) else { return }
+        appState.deletePromptPreset(appState.savedPromptPresets[indexPath.row])
+    }
+}
+
+final class PromptEditorViewController: UIViewController {
+    private let appState: AppState
+    private let target: PromptTarget
+    private let initialDraft: String?
+
+    private let textView = UITextView()
+    private let chipScroll = UIScrollView()
+
+    init(appState: AppState, target: PromptTarget, initialDraft: String? = nil) {
+        self.appState = appState
+        self.target = target
+        self.initialDraft = initialDraft
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = target.displayName
+        navigationItem.largeTitleDisplayMode = .never
+        view.backgroundColor = .systemGroupedBackground
+
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            title: "保存",
+            style: .prominent,
+            target: self,
+            action: #selector(saveTapped)
+        )
+
+        setupLayout()
+        textView.text = initialDraft ?? appState.promptTemplate(for: target)
+    }
+
+    private func setupLayout() {
+        chipScroll.showsHorizontalScrollIndicator = false
+        chipScroll.translatesAutoresizingMaskIntoConstraints = false
+
+        let chipStack = UIStackView()
+        chipStack.axis = .horizontal
+        chipStack.spacing = 8
+        chipStack.translatesAutoresizingMaskIntoConstraints = false
+        chipScroll.addSubview(chipStack)
+
+        for placeholder in target.availablePlaceholders {
+            var config = UIButton.Configuration.tinted()
+            config.title = placeholder
+            config.cornerStyle = .capsule
+            config.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                var out = incoming
+                out.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+                return out
+            }
+            let chip = UIButton(configuration: config)
+            chip.addAction(UIAction { [weak self] _ in
+                self?.insertPlaceholder(placeholder)
+            }, for: .touchUpInside)
+            chipStack.addArrangedSubview(chip)
+        }
+
+        let card = UIView()
+        card.backgroundColor = .secondarySystemGroupedBackground
+        card.layer.cornerRadius = 16
+        card.layer.cornerCurve = .continuous
+        card.translatesAutoresizingMaskIntoConstraints = false
+
+        textView.backgroundColor = .clear
+        textView.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
+        textView.textColor = .label
+        textView.autocorrectionType = .no
+        textView.autocapitalizationType = .none
+        textView.textContainerInset = UIEdgeInsets(top: 14, left: 12, bottom: 14, right: 12)
+        textView.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(textView)
+
+        var presetConfig = UIButton.Configuration.tinted()
+        presetConfig.title = "存为预设"
+        presetConfig.cornerStyle = .capsule
+        let savePresetButton = UIButton(configuration: presetConfig)
+        savePresetButton.addTarget(self, action: #selector(saveAsPresetTapped), for: .touchUpInside)
+
+        var resetConfig = UIButton.Configuration.tinted()
+        resetConfig.title = "恢复默认"
+        resetConfig.baseForegroundColor = .systemRed
+        resetConfig.baseBackgroundColor = .systemRed
+        resetConfig.cornerStyle = .capsule
+        let resetButton = UIButton(configuration: resetConfig)
+        resetButton.addTarget(self, action: #selector(resetTapped), for: .touchUpInside)
+
+        let actionStack = UIStackView(arrangedSubviews: [savePresetButton, resetButton])
+        actionStack.axis = .horizontal
+        actionStack.spacing = 10
+        actionStack.distribution = .fillEqually
+        actionStack.translatesAutoresizingMaskIntoConstraints = false
+
+        view.addSubview(chipScroll)
+        view.addSubview(card)
+        view.addSubview(actionStack)
+
+        NSLayoutConstraint.activate([
+            chipScroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
+            chipScroll.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            chipScroll.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            chipScroll.heightAnchor.constraint(equalToConstant: 32),
+
+            chipStack.topAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.topAnchor),
+            chipStack.bottomAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.bottomAnchor),
+            chipStack.leadingAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.leadingAnchor),
+            chipStack.trailingAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.trailingAnchor),
+            chipStack.heightAnchor.constraint(equalTo: chipScroll.frameLayoutGuide.heightAnchor),
+
+            card.topAnchor.constraint(equalTo: chipScroll.bottomAnchor, constant: 10),
+            card.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            card.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            card.bottomAnchor.constraint(equalTo: actionStack.topAnchor, constant: -12),
+
+            textView.topAnchor.constraint(equalTo: card.topAnchor),
+            textView.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            textView.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            textView.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+
+            actionStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            actionStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            actionStack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -12),
+            actionStack.heightAnchor.constraint(equalToConstant: 44),
+        ])
+    }
+
+    private func insertPlaceholder(_ token: String) {
+        UISelectionFeedbackGenerator().selectionChanged()
+        textView.insertText(token)
+    }
+
+    @objc private func saveTapped() {
+        appState.savePrompt(textView.text ?? "", for: target)
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        navigationController?.popViewController(animated: true)
+    }
+
+    @objc private func saveAsPresetTapped() {
+        let body = (textView.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { return }
+        let alert = UIAlertController(title: "保存提示词预设", message: nil, preferredStyle: .alert)
+        alert.addTextField { field in
+            field.placeholder = "例如：简洁口语 / 商务书面"
+        }
+        alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self] _ in
+            guard let self, let name = alert.textFields?.first?.text, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            self.appState.savePromptPreset(name: name, target: self.target, body: body)
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        })
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    @objc private func resetTapped() {
+        let alert = UIAlertController(title: "恢复默认提示词？", message: nil, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "恢复默认", style: .destructive) { [weak self] _ in
+            guard let self else { return }
+            self.appState.resetPrompt(for: self.target)
+            self.textView.text = self.target.defaultTemplate
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        })
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        present(alert, animated: true)
     }
 }

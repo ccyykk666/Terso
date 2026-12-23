@@ -41,11 +41,22 @@ nonisolated struct ModelCatalogService: Sendable {
                 let arch = item["architecture"] as? [String: Any]
                 let modalities = arch?["input_modalities"] as? [String] ?? []
                 let supportsVision = modalities.contains("image")
+                let supportedParams = item["supported_parameters"] as? [String] ?? []
+                let supportsReasoning = supportedParams.contains("reasoning") || supportedParams.contains("reasoning_effort")
+                let explicitLevels = ChatGPTModelParser.parseReasoningLevels(from: item["supported_reasoning_levels"])
+                let defaultLevel = (item["default_reasoning_level"] as? String).map(ReasoningEffort.init(rawValue:))
 
                 scored.append((
                     priority: prefixIndex,
                     created: created,
-                    descriptor: RemoteModelDescriptor(id: id, displayName: shortName, supportsVision: supportsVision)
+                    descriptor: RemoteModelDescriptor(
+                        id: id,
+                        displayName: shortName,
+                        supportsVision: supportsVision,
+                        supportsReasoning: supportsReasoning,
+                        supportedReasoningLevels: explicitLevels,
+                        defaultReasoningLevel: defaultLevel
+                    )
                 ))
             }
 
@@ -109,14 +120,42 @@ nonisolated struct ModelCatalogService: Sendable {
                 let arch = item["architecture"] as? [String: Any]
                 let modalities = arch?["input_modalities"] as? [String]
                 let supportsVision = modalities?.contains("image") ?? true
-                parsed.append((created, RemoteModelDescriptor(id: id, displayName: displayName, supportsVision: supportsVision)))
+                let supportedParams = item["supported_parameters"] as? [String]
+                let explicitLevels = ChatGPTModelParser.parseReasoningLevels(from: item["supported_reasoning_levels"])
+                let defaultLevel = (item["default_reasoning_level"] as? String).map(ReasoningEffort.init(rawValue:))
+                let supportsReasoning: Bool
+                if !explicitLevels.isEmpty {
+                    supportsReasoning = true
+                } else if let supportedParams {
+                    supportsReasoning = supportedParams.contains("reasoning") || supportedParams.contains("reasoning_effort")
+                } else {
+                    supportsReasoning = !ReasoningEffort.inferredLevels(forModelID: id).supported.isEmpty
+                }
+                parsed.append((created, RemoteModelDescriptor(
+                    id: id,
+                    displayName: displayName,
+                    supportsVision: supportsVision,
+                    supportsReasoning: supportsReasoning,
+                    supportedReasoningLevels: explicitLevels,
+                    defaultReasoningLevel: defaultLevel
+                )))
             }
         } else if let models = json["models"] as? [[String: Any]] {
             for item in models {
                 guard let rawID = (item["slug"] as? String) ?? (item["name"] as? String), !rawID.isEmpty else { continue }
                 let id = rawID.hasPrefix("models/") ? String(rawID.dropFirst(7)) : rawID
                 let displayName = (item["display_name"] as? String) ?? (item["displayName"] as? String) ?? id
-                parsed.append((0, RemoteModelDescriptor(id: id, displayName: displayName, supportsVision: true)))
+                let explicitLevels = ChatGPTModelParser.parseReasoningLevels(from: item["supported_reasoning_levels"])
+                let defaultLevel = (item["default_reasoning_level"] as? String).map(ReasoningEffort.init(rawValue:))
+                let supportsReasoning = !explicitLevels.isEmpty || !ReasoningEffort.inferredLevels(forModelID: id).supported.isEmpty
+                parsed.append((0, RemoteModelDescriptor(
+                    id: id,
+                    displayName: displayName,
+                    supportsVision: true,
+                    supportsReasoning: supportsReasoning,
+                    supportedReasoningLevels: explicitLevels,
+                    defaultReasoningLevel: defaultLevel
+                )))
             }
         }
 
