@@ -14,6 +14,8 @@ jobs:
           persist-credentials: false
       - name: Build unsigned iOS release
         run: |
+          latest=$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)
+          export DEVELOPER_DIR="$latest/Contents/Developer"
           xcodebuild -version
           xcodebuild -quiet -project Terso.xcodeproj -scheme Terso -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
           mkdir Payload
