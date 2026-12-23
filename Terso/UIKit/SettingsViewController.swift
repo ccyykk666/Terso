@@ -1,11 +1,17 @@
 import SwiftUI
 import UIKit
 
-/// Native UIKit Settings screen (`UITableViewController(style: .insetGrouped)`).
-/// Strictly follows `copy-v2.md` & `design-v2-declutter.md`:
-/// - ZERO section footers anywhere.
-/// - Native UIKit pickers (`UIMenu` pop-up buttons), `UISwitch`es, swipe-to-delete model profiles.
-/// - Standalone last section hosting `MadeWithAirBuild()` via `UIHostingConfiguration`.
+@MainActor
+private func makePopUpButton(label: String, actions: [UIAction]) -> UIButton {
+    let button = UIButton(configuration: .plain())
+    button.accessibilityLabel = label
+    button.showsMenuAsPrimaryAction = true
+    button.changesSelectionAsPrimaryAction = true
+    button.menu = UIMenu(options: .singleSelection, children: actions)
+    button.sizeToFit()
+    return button
+}
+
 final class SettingsViewController: UITableViewController, UIAdaptivePresentationControllerDelegate {
     private enum Section: Int, CaseIterable {
         case preferences = 0
@@ -154,7 +160,8 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         cell.accessoryType = .none
         cell.selectionStyle = .none
         cell.backgroundConfiguration = nil
-        cell.tintColor = TersoTheme.uiCobalt
+        cell.accessibilityIdentifier = nil
+        cell.accessibilityTraits.remove(.selected)
 
         switch sec {
         case .preferences:
@@ -164,24 +171,24 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
                 config.text = "默认引擎"
                 cell.contentConfiguration = config
                 cell.accessoryView = makePopUpButton(
-                    title: appState.defaultEngine.displayName,
-                    menu: UIMenu(children: TranslationEngine.allCases.map { engine in
+                    label: "默认引擎",
+                    actions: TranslationEngine.allCases.map { engine in
                         UIAction(title: engine.displayName, state: engine == appState.defaultEngine ? .on : .off) { [weak self] _ in
                             self?.appState.defaultEngine = engine
                         }
-                    })
+                    }
                 )
             case 1:
                 var config = cell.defaultContentConfiguration()
                 config.text = "默认语气"
                 cell.contentConfiguration = config
                 cell.accessoryView = makePopUpButton(
-                    title: appState.selectedTone.displayName,
-                    menu: UIMenu(children: TranslationTone.allCases.map { tone in
+                    label: "默认语气",
+                    actions: TranslationTone.allCases.map { tone in
                         UIAction(title: tone.displayName, state: tone == appState.selectedTone ? .on : .off) { [weak self] _ in
                             self?.appState.selectedTone = tone
                         }
-                    })
+                    }
                 )
             default:
                 var config = cell.defaultContentConfiguration()
@@ -199,19 +206,19 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
                 var config = cell.defaultContentConfiguration()
                 config.text = profile.name
                 config.secondaryText = profile.subtitle
-                config.secondaryTextProperties.color = .secondaryLabel
-                config.secondaryTextProperties.font = .preferredFont(forTextStyle: .caption1)
+                if appState.activeModelProfile?.id == profile.id {
+                    config.image = UIImage(systemName: "checkmark")
+                    cell.accessibilityTraits.insert(.selected)
+                }
                 cell.contentConfiguration = config
                 cell.selectionStyle = .default
-
-                let isActive = appState.activeModelProfile?.id == profile.id
-                cell.accessoryView = makeModelAccessoryView(profile: profile, isActive: isActive)
+                cell.accessoryType = .detailButton
             } else {
                 var config = cell.defaultContentConfiguration()
                 config.text = "添加模型"
-                config.textProperties.color = TersoTheme.uiCobalt
+                config.textProperties.color = view.tintColor
                 config.image = UIImage(systemName: "plus.circle.fill")
-                config.imageProperties.tintColor = TersoTheme.uiCobalt
+                config.imageProperties.tintColor = view.tintColor
                 cell.contentConfiguration = config
                 cell.selectionStyle = .default
                 cell.accessibilityIdentifier = "terso.addModelProfileButton"
@@ -229,14 +236,10 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
                 toggle.addTarget(self, action: #selector(autoKeyboardSwitchChanged(_:)), for: .valueChanged)
                 cell.accessoryView = toggle
             case 1:
-                var config = cell.defaultContentConfiguration()
+                var config = UIListContentConfiguration.valueCell()
                 config.text = "Apple 智能"
+                config.secondaryText = appState.appleIntelligenceAvailability.settingsStatusText
                 cell.contentConfiguration = config
-                cell.accessoryView = makeStatusAccessory(
-                    text: appState.appleIntelligenceAvailability.settingsStatusText,
-                    dotColor: appState.appleIntelligenceAvailability.isAvailable ? TersoTheme.uiEngineAppleAI : .tertiaryLabel,
-                    textColor: appState.appleIntelligenceAvailability.isAvailable ? TersoTheme.uiEngineAppleAI : .secondaryLabel
-                )
             case 2:
                 var config = cell.defaultContentConfiguration()
                 config.text = "离线语言包"
@@ -261,7 +264,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
             case 0:
                 var config = cell.defaultContentConfiguration()
                 config.text = "清空历史"
-                config.textProperties.color = TersoTheme.uiDanger
+                config.textProperties.color = .systemRed
                 cell.contentConfiguration = config
                 cell.selectionStyle = .default
             case 1:
@@ -271,15 +274,10 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
                 cell.accessoryType = .disclosureIndicator
                 cell.selectionStyle = .default
             default:
-                var config = cell.defaultContentConfiguration()
+                var config = UIListContentConfiguration.valueCell()
                 config.text = "版本"
+                config.secondaryText = appVersionText
                 cell.contentConfiguration = config
-                let label = UILabel()
-                label.text = appVersionText
-                label.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
-                label.textColor = .secondaryLabel
-                label.sizeToFit()
-                cell.accessoryView = label
             }
 
         case .credit:
@@ -332,79 +330,10 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         appState.deleteModelProfile(appState.modelProfiles[indexPath.row])
     }
 
-    // MARK: - Accessory Builders & Actions
-
-    private func makePopUpButton(title: String, menu: UIMenu) -> UIButton {
-        var config = UIButton.Configuration.plain()
-        config.title = title
-        config.image = UIImage(
-            systemName: "chevron.up.chevron.down",
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
-        )
-        config.imagePlacement = .trailing
-        config.imagePadding = 4
-        config.baseForegroundColor = .secondaryLabel
-        config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 0)
-        let button = UIButton(configuration: config)
-        button.showsMenuAsPrimaryAction = true
-        button.menu = menu
-        button.sizeToFit()
-        return button
-    }
-
-    private func makeModelAccessoryView(profile: ModelProfile, isActive: Bool) -> UIView {
-        let stack = UIStackView()
-        stack.axis = .horizontal
-        stack.alignment = .center
-        stack.spacing = 10
-
-        if isActive {
-            let check = UIImageView(image: UIImage(
-                systemName: "checkmark",
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
-            ))
-            check.tintColor = TersoTheme.uiCobalt
-            stack.addArrangedSubview(check)
-        }
-
-        var editConfig = UIButton.Configuration.plain()
-        editConfig.image = UIImage(
-            systemName: "chevron.right",
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
-        )
-        editConfig.baseForegroundColor = .tertiaryLabel
-        editConfig.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 2)
-        let editButton = UIButton(configuration: editConfig, primaryAction: UIAction { [weak self] _ in
-            self?.pushModelEditor(editing: profile)
-        })
-        editButton.accessibilityLabel = "编辑\(profile.name)"
-        stack.addArrangedSubview(editButton)
-
-        stack.frame = CGRect(origin: .zero, size: stack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize))
-        return stack
-    }
-
-    private func makeStatusAccessory(text: String, dotColor: UIColor, textColor: UIColor) -> UIView {
-        let dot = UIView()
-        dot.backgroundColor = dotColor
-        dot.layer.cornerRadius = 3.5
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            dot.widthAnchor.constraint(equalToConstant: 7),
-            dot.heightAnchor.constraint(equalToConstant: 7),
-        ])
-
-        let label = UILabel()
-        label.text = text
-        label.font = .preferredFont(forTextStyle: .subheadline)
-        label.textColor = textColor
-
-        let stack = UIStackView(arrangedSubviews: [dot, label])
-        stack.axis = .horizontal
-        stack.alignment = .center
-        stack.spacing = 6
-        stack.frame = CGRect(origin: .zero, size: stack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize))
-        return stack
+    override func tableView(_ tableView: UITableView, accessoryButtonTappedForRowWith indexPath: IndexPath) {
+        guard Section(rawValue: indexPath.section) == .customModels,
+              appState.modelProfiles.indices.contains(indexPath.row) else { return }
+        pushModelEditor(editing: appState.modelProfiles[indexPath.row])
     }
 
     private func confirmClearHistory() {
@@ -495,7 +424,6 @@ final class ModelConfigEditorViewController: UITableViewController {
         navigationItem.rightBarButtonItem = saveItem
 
         configureFields()
-        setupPresetHeader()
         updateSaveEnabled()
     }
 
@@ -541,43 +469,6 @@ final class ModelConfigEditorViewController: UITableViewController {
         updateRevealButton()
     }
 
-    private func setupPresetHeader() {
-        let scroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: 320, height: 52))
-        scroll.showsHorizontalScrollIndicator = false
-
-        let stack = UIStackView()
-        stack.axis = .horizontal
-        stack.spacing = 6
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        scroll.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 12),
-            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -4),
-            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -16),
-            stack.heightAnchor.constraint(equalToConstant: 32),
-        ])
-
-        for item in ModelPreset.allCases {
-            let selected = item == preset
-            var config = UIButton.Configuration.filled()
-            var attr = AttributedString(item.displayName)
-            attr.font = .preferredFont(forTextStyle: .footnote).withWeight(.semibold)
-            config.attributedTitle = attr
-            config.baseForegroundColor = selected ? .white : .label
-            config.baseBackgroundColor = selected ? TersoTheme.uiCobalt : TersoTheme.uiCardSurface
-            config.cornerStyle = .capsule
-            config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 11, bottom: 6, trailing: 11)
-
-            let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in
-                self?.applyPreset(item)
-            })
-            stack.addArrangedSubview(button)
-        }
-
-        tableView.tableHeaderView = scroll
-    }
-
     private func applyPreset(_ newPreset: ModelPreset) {
         preset = newPreset
         testResult = .idle
@@ -591,7 +482,6 @@ final class ModelConfigEditorViewController: UITableViewController {
                 nameField.text = name
             }
         }
-        setupPresetHeader()
         updateSaveEnabled()
         tableView.reloadSections(IndexSet(integer: 1), with: .none)
     }
@@ -599,8 +489,6 @@ final class ModelConfigEditorViewController: UITableViewController {
     private func updateRevealButton() {
         var config = UIButton.Configuration.plain()
         config.image = UIImage(systemName: revealKey ? "eye.slash" : "eye")
-        config.baseForegroundColor = .secondaryLabel
-        config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 0)
         revealButton.configuration = config
         revealButton.accessibilityLabel = revealKey ? "隐藏" : "显示"
     }
@@ -614,7 +502,11 @@ final class ModelConfigEditorViewController: UITableViewController {
         baseURL = urlField.text ?? ""
         modelName = modelField.text ?? ""
         apiKey = keyField.text ?? ""
+        let wasEnabled = saveItem.isEnabled
         updateSaveEnabled()
+        if wasEnabled != saveItem.isEnabled {
+            tableView.reloadSections(IndexSet(integer: 1), with: .none)
+        }
     }
 
     @objc private func toggleRevealKey() {
@@ -672,7 +564,7 @@ final class ModelConfigEditorViewController: UITableViewController {
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         switch section {
-        case 0: 4
+        case 0: 5
         default: 1
         }
     }
@@ -680,9 +572,21 @@ final class ModelConfigEditorViewController: UITableViewController {
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         if indexPath.section == 0 {
             switch indexPath.row {
-            case 0: return makeFieldCell(title: "名称", field: nameField)
-            case 1: return makeFieldCell(title: "接口地址", field: urlField)
-            case 2: return makeFieldCell(title: "模型", field: modelField)
+            case 0:
+                let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
+                var config = cell.defaultContentConfiguration()
+                config.text = "预设"
+                cell.contentConfiguration = config
+                cell.selectionStyle = .none
+                cell.accessoryView = makePopUpButton(label: "预设", actions: ModelPreset.allCases.map { item in
+                    UIAction(title: item.displayName, state: item == preset ? .on : .off) { [weak self] _ in
+                        self?.applyPreset(item)
+                    }
+                })
+                return cell
+            case 1: return makeFieldCell(title: "名称", field: nameField)
+            case 2: return makeFieldCell(title: "接口地址", field: urlField)
+            case 3: return makeFieldCell(title: "模型", field: modelField)
             default: return makeFieldCell(title: "访问密钥", field: keyField, trailing: revealButton)
             }
         }
@@ -692,57 +596,25 @@ final class ModelConfigEditorViewController: UITableViewController {
             cell.selectionStyle = (canSave && testResult != .testing) ? .default : .none
             cell.accessibilityIdentifier = "terso.testConnectionButton"
 
-            let titleLabel = UILabel()
-            titleLabel.text = testResult == .testing ? "测试中…" : "测试连接"
-            titleLabel.textColor = (canSave && testResult != .testing) ? TersoTheme.uiCobalt : .tertiaryLabel
-            titleLabel.font = .preferredFont(forTextStyle: .body)
-            titleLabel.setContentHuggingPriority(.required, for: .horizontal)
-
-            let stack = UIStackView(arrangedSubviews: [titleLabel, UIView()])
-            stack.axis = .horizontal
-            stack.alignment = .center
-            stack.spacing = 10
-            stack.translatesAutoresizingMaskIntoConstraints = false
-
+            var config = UIListContentConfiguration.valueCell()
+            config.text = testResult == .testing ? "测试中…" : "测试连接"
+            config.textProperties.color = canSave && testResult != .testing ? view.tintColor : .tertiaryLabel
             switch testResult {
             case .idle:
                 break
             case .testing:
                 let spinner = UIActivityIndicatorView(style: .medium)
                 spinner.startAnimating()
-                stack.addArrangedSubview(spinner)
+                cell.accessoryView = spinner
             case .success(let ms):
-                let dot = UIView()
-                dot.backgroundColor = TersoTheme.uiEngineSystem
-                dot.layer.cornerRadius = 3.5
-                dot.translatesAutoresizingMaskIntoConstraints = false
-                NSLayoutConstraint.activate([
-                    dot.widthAnchor.constraint(equalToConstant: 7),
-                    dot.heightAnchor.constraint(equalToConstant: 7),
-                ])
-                let label = UILabel()
-                label.text = "连接成功 · \(ms) ms"
-                label.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
-                label.textColor = TersoTheme.uiEngineSystem
-                stack.addArrangedSubview(dot)
-                stack.addArrangedSubview(label)
+                config.secondaryText = "连接成功 · \(ms) ms"
             case .failure(let message):
-                let label = UILabel()
-                label.text = message
-                label.font = .preferredFont(forTextStyle: .footnote)
-                label.textColor = TersoTheme.uiDanger
-                label.textAlignment = .right
-                label.numberOfLines = 0
-                stack.addArrangedSubview(label)
+                config.prefersSideBySideTextAndSecondaryText = false
+                config.secondaryText = message
+                config.secondaryTextProperties.numberOfLines = 0
+                config.secondaryTextProperties.color = .systemRed
             }
-
-            cell.contentView.addSubview(stack)
-            NSLayoutConstraint.activate([
-                stack.topAnchor.constraint(equalTo: cell.contentView.topAnchor, constant: 12),
-                stack.bottomAnchor.constraint(equalTo: cell.contentView.bottomAnchor, constant: -12),
-                stack.leadingAnchor.constraint(equalTo: cell.contentView.leadingAnchor, constant: 16),
-                stack.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
-            ])
+            cell.contentConfiguration = config
             return cell
         }
 
@@ -751,7 +623,7 @@ final class ModelConfigEditorViewController: UITableViewController {
             cell.selectionStyle = .none
             var config = cell.defaultContentConfiguration()
             config.text = saveError
-            config.textProperties.color = TersoTheme.uiDanger
+            config.textProperties.color = .systemRed
             config.textProperties.font = .preferredFont(forTextStyle: .footnote)
             cell.contentConfiguration = config
             return cell
@@ -760,7 +632,7 @@ final class ModelConfigEditorViewController: UITableViewController {
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
         var config = cell.defaultContentConfiguration()
         config.text = "删除"
-        config.textProperties.color = TersoTheme.uiDanger
+        config.textProperties.color = .systemRed
         cell.contentConfiguration = config
         return cell
     }
@@ -779,33 +651,28 @@ final class ModelConfigEditorViewController: UITableViewController {
         let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
         cell.selectionStyle = .none
 
-        let titleLabel = UILabel()
-        titleLabel.text = title
-        titleLabel.font = .preferredFont(forTextStyle: .body)
-        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
-        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        var arranged: [UIView] = [titleLabel, field]
+        field.accessibilityLabel = title
+        let label = UILabel()
+        label.text = title
+        label.font = .preferredFont(forTextStyle: .body)
+        label.adjustsFontForContentSizeCategory = true
+        label.sizeToFit()
+        field.leftView = label
+        field.leftViewMode = .always
         if let trailing {
-            trailing.setContentHuggingPriority(.required, for: .horizontal)
-            arranged.append(trailing)
+            trailing.sizeToFit()
+            field.rightView = trailing
+            field.rightViewMode = .always
         }
-        let stack = UIStackView(arrangedSubviews: arranged)
-        stack.axis = .horizontal
-        stack.alignment = .center
-        stack.spacing = 10
-        stack.translatesAutoresizingMaskIntoConstraints = false
-
-        cell.contentView.addSubview(stack)
+        field.translatesAutoresizingMaskIntoConstraints = false
+        cell.contentView.addSubview(field)
+        let margins = cell.contentView.layoutMarginsGuide
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: cell.contentView.topAnchor, constant: 11),
-            stack.bottomAnchor.constraint(equalTo: cell.contentView.bottomAnchor, constant: -11),
-            stack.leadingAnchor.constraint(equalTo: cell.contentView.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
-            stack.heightAnchor.constraint(greaterThanOrEqualToConstant: 24),
+            field.leadingAnchor.constraint(equalTo: margins.leadingAnchor),
+            field.trailingAnchor.constraint(equalTo: margins.trailingAnchor),
+            field.topAnchor.constraint(equalTo: cell.contentView.topAnchor),
+            field.bottomAnchor.constraint(equalTo: cell.contentView.bottomAnchor),
+            field.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
         ])
         return cell
     }

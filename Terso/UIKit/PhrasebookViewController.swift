@@ -1,9 +1,5 @@
-import SwiftUI
 import UIKit
 
-/// Native UIKit Phrasebook screen built on `UICollectionView` (`.insetGrouped` list layout),
-/// `UISearchController`, `UISegmentedControl`, `UIHostingConfiguration` cells, native swipe actions,
-/// native context menus, and minimal `UIContentUnavailableConfiguration` empty states.
 final class PhrasebookViewController: UIViewController {
     private enum Segment: Int {
         case history = 0
@@ -15,8 +11,7 @@ final class PhrasebookViewController: UIViewController {
 
     private let searchController = UISearchController(searchResultsController: nil)
     private let segmentedControl = UISegmentedControl(items: ["历史", "收藏"])
-    private let filterScrollView = UIScrollView()
-    private let filterStack = UIStackView()
+    private let filterButton = UIButton(configuration: .plain())
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<Int, UUID>!
 
@@ -41,7 +36,7 @@ final class PhrasebookViewController: UIViewController {
         super.viewDidLoad()
         title = "词句本"
         navigationItem.largeTitleDisplayMode = .always
-        view.backgroundColor = TersoTheme.uiPageBackground
+        view.backgroundColor = .systemGroupedBackground
 
         setupNavigation()
         setupControlsAndCollection()
@@ -75,41 +70,20 @@ final class PhrasebookViewController: UIViewController {
         segmentedControl.selectedSegmentIndex = 0
         segmentedControl.addTarget(self, action: #selector(segmentChanged), for: .valueChanged)
 
-        filterScrollView.showsHorizontalScrollIndicator = false
-        filterScrollView.alwaysBounceHorizontal = true
-        filterScrollView.isHidden = true
-        filterScrollView.translatesAutoresizingMaskIntoConstraints = false
-        filterScrollView.heightAnchor.constraint(equalToConstant: 34).isActive = true
+        filterButton.showsMenuAsPrimaryAction = true
+        filterButton.changesSelectionAsPrimaryAction = true
+        filterButton.accessibilityLabel = "语言对筛选"
+        filterButton.isHidden = true
 
-        filterStack.axis = .horizontal
-        filterStack.spacing = 8
-        filterStack.translatesAutoresizingMaskIntoConstraints = false
-        filterScrollView.addSubview(filterStack)
-        NSLayoutConstraint.activate([
-            filterStack.topAnchor.constraint(equalTo: filterScrollView.contentLayoutGuide.topAnchor),
-            filterStack.bottomAnchor.constraint(equalTo: filterScrollView.contentLayoutGuide.bottomAnchor),
-            filterStack.leadingAnchor.constraint(equalTo: filterScrollView.contentLayoutGuide.leadingAnchor, constant: TersoTheme.horizontalPadding),
-            filterStack.trailingAnchor.constraint(equalTo: filterScrollView.contentLayoutGuide.trailingAnchor, constant: -TersoTheme.horizontalPadding),
-            filterStack.heightAnchor.constraint(equalTo: filterScrollView.frameLayoutGuide.heightAnchor),
-        ])
-
-        let segWrapper = UIView()
-        segmentedControl.translatesAutoresizingMaskIntoConstraints = false
-        segWrapper.addSubview(segmentedControl)
-        NSLayoutConstraint.activate([
-            segmentedControl.topAnchor.constraint(equalTo: segWrapper.topAnchor),
-            segmentedControl.bottomAnchor.constraint(equalTo: segWrapper.bottomAnchor),
-            segmentedControl.leadingAnchor.constraint(equalTo: segWrapper.leadingAnchor, constant: TersoTheme.horizontalPadding),
-            segmentedControl.trailingAnchor.constraint(equalTo: segWrapper.trailingAnchor, constant: -TersoTheme.horizontalPadding),
-        ])
-
-        let headerStack = UIStackView(arrangedSubviews: [segWrapper, filterScrollView])
-        headerStack.axis = .vertical
-        headerStack.spacing = 10
+        let headerStack = UIStackView(arrangedSubviews: [segmentedControl, filterButton])
+        segmentedControl.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        filterButton.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        headerStack.alignment = .center
+        headerStack.spacing = UIStackView.spacingUseSystem
         headerStack.translatesAutoresizingMaskIntoConstraints = false
 
         var listConfig = UICollectionLayoutListConfiguration(appearance: .insetGrouped)
-        listConfig.backgroundColor = TersoTheme.uiPageBackground
+        listConfig.backgroundColor = .systemGroupedBackground
         listConfig.trailingSwipeActionsConfigurationProvider = { [weak self] indexPath in
             guard let self, let record = self.record(at: indexPath) else { return nil }
             let delete = UIContextualAction(style: .destructive, title: "删除") { [weak self] _, _, done in
@@ -125,14 +99,14 @@ final class PhrasebookViewController: UIViewController {
                 self?.appState.toggleFavorite(record: record)
                 done(true)
             }
-            fav.backgroundColor = TersoTheme.uiFavoriteGold
+            fav.backgroundColor = .systemOrange
             fav.image = UIImage(systemName: record.isFavorite ? "star.slash" : "star.fill")
             return UISwipeActionsConfiguration(actions: [fav])
         }
 
         let layout = UICollectionViewCompositionalLayout.list(using: listConfig)
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
-        collectionView.backgroundColor = TersoTheme.uiPageBackground
+        collectionView.backgroundColor = .systemGroupedBackground
         collectionView.delegate = self
         collectionView.keyboardDismissMode = .onDrag
         collectionView.translatesAutoresizingMaskIntoConstraints = false
@@ -142,8 +116,8 @@ final class PhrasebookViewController: UIViewController {
 
         NSLayoutConstraint.activate([
             headerStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
-            headerStack.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            headerStack.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            headerStack.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
+            headerStack.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
 
             collectionView.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: 6),
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -154,24 +128,41 @@ final class PhrasebookViewController: UIViewController {
         let cellRegistration = UICollectionView.CellRegistration<UICollectionViewListCell, UUID> { [weak self] cell, _, recordID in
             guard let self, let record = self.recordsByID[recordID] else { return }
             let isSpeaking = self.appState.speechSynthesizer.speakingIdentifier == record.id.uuidString
-            cell.contentConfiguration = UIHostingConfiguration {
-                PhrasebookRowContent(
-                    record: record,
-                    isSpeaking: isSpeaking,
-                    onToggleFavorite: { [weak self] in
-                        self?.appState.toggleFavorite(record: record)
-                    },
-                    onSpeak: { [weak self] in
-                        self?.appState.speechSynthesizer.toggleSpeak(
-                            record.translatedText,
-                            language: record.targetLanguage,
-                            identifier: record.id.uuidString
-                        )
-                    }
+            var config = cell.defaultContentConfiguration()
+            let pair = "\(record.sourceLanguage.shortName) → \(record.targetLanguage.shortName)"
+            let age = record.createdAt.formatted(.relative(presentation: .numeric, unitsStyle: .abbreviated))
+            let text = NSMutableAttributedString(
+                string: "\(pair) · \(record.engine.displayName) · \(age)\n",
+                attributes: [.font: UIFont.preferredFont(forTextStyle: .caption1), .foregroundColor: UIColor.secondaryLabel]
+            )
+            text.append(NSAttributedString(string: record.sourceText, attributes: [.font: UIFont.preferredFont(forTextStyle: .body)]))
+            config.attributedText = text
+            config.textProperties.numberOfLines = 4
+            config.secondaryText = record.translatedText
+            config.secondaryTextProperties.numberOfLines = 2
+            cell.contentConfiguration = config
+
+            let favorite = UIButton(type: .system)
+            favorite.setImage(UIImage(systemName: record.isFavorite ? "star.fill" : "star"), for: .normal)
+            favorite.accessibilityLabel = record.isFavorite ? "取消收藏" : "收藏"
+            favorite.tintColor = record.isFavorite ? .systemYellow : .secondaryLabel
+            favorite.addAction(UIAction { [weak self] _ in
+                self?.appState.toggleFavorite(record: record)
+            }, for: .primaryActionTriggered)
+
+            let speak = UIButton(type: .system)
+            speak.setImage(UIImage(systemName: isSpeaking ? "waveform" : "speaker.wave.2"), for: .normal)
+            speak.accessibilityLabel = isSpeaking ? "停止朗读" : "朗读"
+            speak.addAction(UIAction { [weak self] _ in
+                self?.appState.speechSynthesizer.toggleSpeak(
+                    record.translatedText, language: record.targetLanguage, identifier: record.id.uuidString
                 )
+            }, for: .primaryActionTriggered)
+
+            cell.accessories = [favorite, speak].map { button in
+                button.frame.size = CGSize(width: 44, height: 44)
+                return .customView(configuration: .init(customView: button, placement: .trailing()))
             }
-            .margins(.horizontal, 14)
-            .margins(.vertical, 10)
         }
 
         dataSource = UICollectionViewDiffableDataSource<Int, UUID>(collectionView: collectionView) { collectionView, indexPath, recordID in
@@ -211,7 +202,7 @@ final class PhrasebookViewController: UIViewController {
         if let active = selectedPairFilter, !pairs.contains(active) {
             selectedPairFilter = nil
         }
-        rebuildFilterChips(pairs: pairs)
+        updateFilterMenu(pairs: pairs)
 
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         filteredRecords = base.filter { record in
@@ -235,41 +226,16 @@ final class PhrasebookViewController: UIViewController {
         updateEmptyState()
     }
 
-    private func rebuildFilterChips(pairs: [String]) {
-        filterStack.arrangedSubviews.forEach { view in
-            filterStack.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
-        guard !pairs.isEmpty else {
-            filterScrollView.isHidden = true
-            return
-        }
-        filterScrollView.isHidden = false
-
-        filterStack.addArrangedSubview(makeChipButton(title: "全部", isSelected: selectedPairFilter == nil) { [weak self] in
-            self?.selectedPairFilter = nil
-            self?.applyFilters()
-        })
-        for pair in pairs {
-            filterStack.addArrangedSubview(makeChipButton(title: pair, isSelected: selectedPairFilter == pair) { [weak self] in
+    private func updateFilterMenu(pairs: [String]) {
+        filterButton.isHidden = pairs.isEmpty
+        let options: [String?] = [nil] + pairs.map { Optional($0) }
+        let actions = options.map { pair in
+            UIAction(title: pair ?? "全部", state: selectedPairFilter == pair ? .on : .off) { [weak self] _ in
                 self?.selectedPairFilter = pair
                 self?.applyFilters()
-            })
+            }
         }
-    }
-
-    private func makeChipButton(title: String, isSelected: Bool, action: @escaping () -> Void) -> UIButton {
-        var config = UIButton.Configuration.filled()
-        var attributed = AttributedString(title)
-        attributed.font = .preferredFont(forTextStyle: .footnote).withWeight(isSelected ? .semibold : .medium)
-        config.attributedTitle = attributed
-        config.baseForegroundColor = isSelected ? .white : .label
-        config.baseBackgroundColor = isSelected ? TersoTheme.uiCobalt : TersoTheme.uiCardSurface
-        config.cornerStyle = .capsule
-        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14)
-
-        let button = UIButton(configuration: config, primaryAction: UIAction { _ in action() })
-        return button
+        filterButton.menu = UIMenu(title: "语言对", options: .singleSelection, children: actions)
     }
 
     private func updateEmptyState() {
@@ -285,8 +251,6 @@ final class PhrasebookViewController: UIViewController {
             config.text = "无结果"
             var buttonConfig = UIButton.Configuration.filled()
             buttonConfig.title = "清除筛选"
-            buttonConfig.baseBackgroundColor = TersoTheme.uiCobalt
-            buttonConfig.cornerStyle = .capsule
             config.button = buttonConfig
             config.buttonProperties.primaryAction = UIAction { [weak self] _ in
                 self?.searchController.searchBar.text = ""
@@ -372,68 +336,6 @@ extension PhrasebookViewController: UISearchResultsUpdating, UICollectionViewDel
                 self?.appState.deleteRecord(record)
             }
             return UIMenu(children: [open, speak, copy, fav, delete])
-        }
-    }
-}
-
-// MARK: - Embedded SwiftUI Row via UIHostingConfiguration
-
-private struct PhrasebookRowContent: View {
-    let record: TranslationRecord
-    let isSpeaking: Bool
-    let onToggleFavorite: () -> Void
-    let onSpeak: () -> Void
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Text("\(record.sourceLanguage.shortName) → \(record.targetLanguage.shortName)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Circle()
-                        .fill(record.engine.dotColor)
-                        .frame(width: 5, height: 5)
-                    Text(record.engine.displayName)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(record.createdAt, style: .relative)
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-
-                Text(record.sourceText)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-
-                Text(record.translatedText)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(TersoTheme.cobalt)
-                    .lineLimit(2)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            VStack(spacing: 8) {
-                Button(action: onToggleFavorite) {
-                    Image(systemName: record.isFavorite ? "star.fill" : "star")
-                        .font(.subheadline)
-                        .foregroundStyle(record.isFavorite ? TersoTheme.favoriteGold : Color(.tertiaryLabel))
-                        .frame(width: 30, height: 30)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(record.isFavorite ? "取消收藏" : "收藏")
-
-                Button(action: onSpeak) {
-                    Image(systemName: isSpeaking ? "waveform" : "speaker.wave.2")
-                        .font(.caption)
-                        .foregroundStyle(isSpeaking ? TersoTheme.cobalt : .secondary)
-                        .frame(width: 30, height: 30)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("朗读")
-            }
         }
     }
 }
