@@ -355,7 +355,7 @@ final class OAuthAuthService: NSObject, ASWebAuthenticationPresentationContextPr
 
     // MARK: - Sign in with ChatGPT (OpenAI OAuth 2.0 + PKCE + Dynamic Registration)
 
-    func signInWithChatGPT(anchor: UIWindow?) async throws -> ChatGPTOAuthTokens {
+    func signInWithChatGPT(anchor: UIWindow?, forceConsent: Bool = false) async throws -> ChatGPTOAuthTokens {
         self.anchorWindow = anchor
         let pkce = OAuthPKCE.generate()
         let loopback = LoopbackOAuthRedirector(targetScheme: Self.callbackScheme)
@@ -381,8 +381,11 @@ final class OAuthAuthService: NSObject, ASWebAuthenticationPresentationContextPr
         ]
         if isDynamicBootstrap {
             queryItems.append(URLQueryItem(name: "agent_name_hint", value: "Terso"))
-        } else if let existing = loadChatGPTTokens(), let idToken = existing.idToken, !idToken.isEmpty {
+        } else if !forceConsent, let existing = loadChatGPTTokens(), let idToken = existing.idToken, !idToken.isEmpty {
             queryItems.append(URLQueryItem(name: "id_token_hint", value: idToken))
+        }
+        if forceConsent {
+            queryItems.append(URLQueryItem(name: "prompt", value: "consent"))
         }
 
         var components = URLComponents(string: "https://auth.openai.com/api/accounts/authorize")!

@@ -13,8 +13,8 @@ private func makePopUpButton(label: String, actions: [UIAction]) -> UIButton {
 }
 
 /// Native UIKit insetGrouped Settings screen with zero footers.
-/// Prioritizes official OAuth web sign-in (ChatGPT, OpenRouter) at the top,
-/// followed by automatic 3-engine routing settings (no tone control), currency rates, and system items.
+/// Features official OAuth web sign-in (ChatGPT, OpenRouter) with live model fetching & connection diagnostics,
+/// reasoning effort selection, automatic 3-engine routing settings, currency rates, and manual API keys.
 final class SettingsViewController: UITableViewController, UIAdaptivePresentationControllerDelegate {
     private enum Section: Int, CaseIterable {
         case aiAccounts = 0
@@ -38,19 +38,24 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
 
     private enum AccountRow {
         case chatGPT
+        case chatGPTReconsent
         case chatGPTModel
+        case chatGPTTest
         case openRouter
         case openRouterTextModel
         case openRouterVisionModel
+        case openRouterTest
         case manualAPIKeys
     }
 
     private enum EngineRow {
         case autoOrder
         case preferredAI
+        case reasoningEffort
         case aiTimeout
         case appleIntelligence
         case usageNote
+        case lastAIStatus
     }
 
     private let appState: AppState
@@ -65,13 +70,18 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
 
     private var accountRows: [AccountRow] {
         var rows: [AccountRow] = [.chatGPT]
-        if appState.chatGPTState.isConnected, !appState.chatGPTAvailableModels.isEmpty {
+        if appState.chatGPTState.isConnected {
+            if appState.chatGPTMissingPlanScope {
+                rows.append(.chatGPTReconsent)
+            }
             rows.append(.chatGPTModel)
+            rows.append(.chatGPTTest)
         }
         rows.append(.openRouter)
         if appState.openRouterState.isConnected {
             rows.append(.openRouterTextModel)
             rows.append(.openRouterVisionModel)
+            rows.append(.openRouterTest)
         }
         rows.append(.manualAPIKeys)
         return rows
@@ -82,9 +92,13 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         if appState.availableAIChannels.count >= 2 {
             rows.append(.preferredAI)
         }
+        rows.append(.reasoningEffort)
         rows.append(.aiTimeout)
         rows.append(.appleIntelligence)
         rows.append(.usageNote)
+        if let summary = appState.lastAIErrorSummary, !summary.isEmpty {
+            rows.append(.lastAIStatus)
+        }
         return rows
     }
 
@@ -114,6 +128,12 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
 
         appState.refreshAppleIntelligenceAvailability()
         appState.reloadOAuthStates()
+        if appState.chatGPTState.isConnected && appState.chatGPTAvailableModels.isEmpty {
+            Task { await appState.refreshChatGPTModels() }
+        }
+        if appState.openRouterState.isConnected && appState.openRouterCatalog.isEmpty {
+            Task { await appState.refreshOpenRouterModels() }
+        }
         bindState()
     }
 
@@ -134,13 +154,21 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         observer.start { [weak self] in
             guard let self else { return }
             _ = self.appState.chatGPTState
+            _ = self.appState.chatGPTMissingPlanScope
             _ = self.appState.chatGPTModelSlug
             _ = self.appState.chatGPTAvailableModels
+            _ = self.appState.isRefreshingChatGPTModels
+            _ = self.appState.chatGPTConnectionTest
             _ = self.appState.openRouterState
             _ = self.appState.openRouterTextModel
             _ = self.appState.openRouterVisionModel
+            _ = self.appState.openRouterCatalog
+            _ = self.appState.isRefreshingOpenRouterModels
+            _ = self.appState.openRouterConnectionTest
             _ = self.appState.preferredAIChannel
+            _ = self.appState.reasoningEffort
             _ = self.appState.aiTimeoutSeconds
+            _ = self.appState.lastAIErrorSummary
             _ = self.appState.includeUsageNote
             _ = self.appState.autoSwitchKeyboard
             _ = self.appState.modelProfiles
@@ -276,8 +304,13 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
                 cell.selectionStyle = .none
             case .connected(let subtitle):
                 config.text = "ChatGPT"
-                config.secondaryText = "● \(subtitle ?? "已登录")"
-                config.secondaryTextProperties.color = TersoTheme.uiTagPositiveText
+                if appState.chatGPTMissingPlanScope {
+                    config.secondaryText = "未开启套餐共享权限"
+                    config.secondaryTextProperties.color = TersoTheme.uiWarning
+                } else {
+                    config.secondaryText = "● \(subtitle ?? "已登录")"
+                    config.secondaryTextProperties.color = TersoTheme.uiTagPositiveText
+                }
                 cell.accessoryType = .disclosureIndicator
             case .expired:
                 config.text = "ChatGPT"
@@ -287,17 +320,45 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
             }
             cell.contentConfiguration = config
 
+        case .chatGPTReconsent:
+            var config = cell.defaultContentConfiguration()
+            config.text = "重新授权开启套餐共享"
+            config.textProperties.color = TersoTheme.uiWarning
+            cell.contentConfiguration = config
+            cell.selectionStyle = .default
+
         case .chatGPTModel:
             var config = cell.defaultContentConfiguration()
             config.text = "ChatGPT 模型"
             cell.contentConfiguration = config
-            cell.accessoryView = makePopUpButton(
-                label: "ChatGPT 模型",
-                actions: appState.chatGPTAvailableModels.map { option in
-                    UIAction(title: option.displayName, state: option.slug == appState.chatGPTModelSlug ? .on : .off) { [weak self] _ in
-                        self?.appState.chatGPTModelSlug = option.slug
-                    }
+            let models: [ChatGPTModelOption] = appState.chatGPTAvailableModels.isEmpty
+                ? [
+                    ChatGPTModelOption(slug: "gpt-6.2-sol", displayName: "GPT-6.2 Sol"),
+                    ChatGPTModelOption(slug: "gpt-6.1-terra", displayName: "GPT-6.1 Terra"),
+                    ChatGPTModelOption(slug: "gpt-6-luna", displayName: "GPT-6 Luna"),
+                    ChatGPTModelOption(slug: "gpt-6.3-astra", displayName: "GPT-6.3 Astra"),
+                ]
+                : appState.chatGPTAvailableModels
+            let activeSlug = appState.chatGPTModelSlug ?? models.first?.slug ?? "gpt-6.2-sol"
+            var actions = models.map { option in
+                UIAction(title: option.displayName, state: option.slug == activeSlug ? .on : .off) { [weak self] _ in
+                    self?.appState.chatGPTModelSlug = option.slug
                 }
+            }
+            actions.append(UIAction(
+                title: appState.isRefreshingChatGPTModels ? "正在刷新…" : "在线刷新模型列表",
+                image: UIImage(systemName: "arrow.clockwise")
+            ) { [weak self] _ in
+                guard let self else { return }
+                Task { await self.appState.refreshChatGPTModels() }
+            })
+            cell.accessoryView = makePopUpButton(label: "ChatGPT 模型", actions: actions)
+
+        case .chatGPTTest:
+            configureConnectionTestCell(
+                cell,
+                title: "测试 ChatGPT 连接",
+                result: appState.chatGPTConnectionTest
             )
 
         case .openRouter:
@@ -309,7 +370,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
             switch appState.openRouterState {
             case .disconnected:
                 config.text = "登录 OpenRouter"
-                config.secondaryText = "一键网页授权 · 可用 ChatGPT / Gemini / DeepSeek"
+                config.secondaryText = "一键网页授权 · 可用 GPT-6 / Gemini / DeepSeek / Claude"
                 config.secondaryTextProperties.color = .secondaryLabel
                 config.secondaryTextProperties.font = .preferredFont(forTextStyle: .caption1)
                 cell.accessoryView = makeActionLabel("登录")
@@ -336,26 +397,45 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
             var config = cell.defaultContentConfiguration()
             config.text = "文字模型"
             cell.contentConfiguration = config
-            cell.accessoryView = makePopUpButton(
-                label: "文字模型",
-                actions: OpenRouterModelOption.textPresets.map { option in
-                    UIAction(title: option.displayName, state: option.id == appState.openRouterTextModel ? .on : .off) { [weak self] _ in
-                        self?.appState.openRouterTextModel = option.id
-                    }
+            let options = resolvedOpenRouterOptions(visionOnly: false)
+            var actions = options.map { option in
+                UIAction(title: option.displayName, state: option.id == appState.openRouterTextModel ? .on : .off) { [weak self] _ in
+                    self?.appState.openRouterTextModel = option.id
                 }
-            )
+            }
+            actions.append(UIAction(
+                title: appState.isRefreshingOpenRouterModels ? "正在刷新…" : "在线刷新模型列表",
+                image: UIImage(systemName: "arrow.clockwise")
+            ) { [weak self] _ in
+                guard let self else { return }
+                Task { await self.appState.refreshOpenRouterModels() }
+            })
+            cell.accessoryView = makePopUpButton(label: "文字模型", actions: actions)
 
         case .openRouterVisionModel:
             var config = cell.defaultContentConfiguration()
             config.text = "识图模型"
             cell.contentConfiguration = config
-            cell.accessoryView = makePopUpButton(
-                label: "识图模型",
-                actions: OpenRouterModelOption.visionPresets.map { option in
-                    UIAction(title: option.displayName, state: option.id == appState.openRouterVisionModel ? .on : .off) { [weak self] _ in
-                        self?.appState.openRouterVisionModel = option.id
-                    }
+            let options = resolvedOpenRouterOptions(visionOnly: true)
+            var actions = options.map { option in
+                UIAction(title: option.displayName, state: option.id == appState.openRouterVisionModel ? .on : .off) { [weak self] _ in
+                    self?.appState.openRouterVisionModel = option.id
                 }
+            }
+            actions.append(UIAction(
+                title: appState.isRefreshingOpenRouterModels ? "正在刷新…" : "在线刷新模型列表",
+                image: UIImage(systemName: "arrow.clockwise")
+            ) { [weak self] _ in
+                guard let self else { return }
+                Task { await self.appState.refreshOpenRouterModels() }
+            })
+            cell.accessoryView = makePopUpButton(label: "识图模型", actions: actions)
+
+        case .openRouterTest:
+            configureConnectionTestCell(
+                cell,
+                title: "测试 OpenRouter 连接",
+                result: appState.openRouterConnectionTest
             )
 
         case .manualAPIKeys:
@@ -367,6 +447,43 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
             cell.selectionStyle = .default
             cell.accessibilityIdentifier = "terso.manualAPIKeysRow"
         }
+    }
+
+    private func resolvedOpenRouterOptions(visionOnly: Bool) -> [OpenRouterModelOption] {
+        if !appState.openRouterCatalog.isEmpty {
+            let filtered = visionOnly ? appState.openRouterCatalog.filter(\.supportsVision) : appState.openRouterCatalog
+            var mapped = filtered.map { OpenRouterModelOption(id: $0.id, displayName: $0.displayName, supportsVision: $0.supportsVision) }
+            let current = visionOnly ? appState.openRouterVisionModel : appState.openRouterTextModel
+            if !mapped.contains(where: { $0.id == current }) {
+                mapped.insert(OpenRouterModelOption(id: current, displayName: OpenRouterModelOption.displayName(for: current)), at: 0)
+            }
+            return mapped
+        }
+        return visionOnly ? OpenRouterModelOption.visionPresets : OpenRouterModelOption.textPresets
+    }
+
+    private func configureConnectionTestCell(_ cell: UITableViewCell, title: String, result: ConnectionTestResult) {
+        cell.selectionStyle = result == .testing ? .none : .default
+        var config = UIListContentConfiguration.valueCell()
+        config.text = result == .testing ? "测试中…" : title
+        config.textProperties.color = result == .testing ? .tertiaryLabel : view.tintColor
+        switch result {
+        case .idle:
+            break
+        case .testing:
+            let spinner = UIActivityIndicatorView(style: .medium)
+            spinner.startAnimating()
+            cell.accessoryView = spinner
+        case .success(let ms):
+            config.secondaryText = "连接成功 · \(ms) ms"
+            config.secondaryTextProperties.color = TersoTheme.uiTagPositiveText
+        case .failure(let message):
+            config.prefersSideBySideTextAndSecondaryText = false
+            config.secondaryText = message
+            config.secondaryTextProperties.numberOfLines = 0
+            config.secondaryTextProperties.color = .systemRed
+        }
+        cell.contentConfiguration = config
     }
 
     private func makeActionLabel(_ text: String) -> UILabel {
@@ -406,6 +523,20 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
                 }
             )
 
+        case .reasoningEffort:
+            var config = cell.defaultContentConfiguration()
+            config.text = "思考强度"
+            cell.contentConfiguration = config
+            cell.accessibilityIdentifier = "terso.reasoningEffortRow"
+            cell.accessoryView = makePopUpButton(
+                label: "思考强度",
+                actions: ReasoningEffort.allCases.map { effort in
+                    UIAction(title: effort.displayName, state: effort == appState.reasoningEffort ? .on : .off) { [weak self] _ in
+                        self?.appState.reasoningEffort = effort
+                    }
+                }
+            )
+
         case .aiTimeout:
             var config = cell.defaultContentConfiguration()
             config.text = "AI 超时切换"
@@ -436,6 +567,14 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
             toggle.isOn = appState.includeUsageNote
             toggle.addTarget(self, action: #selector(usageNoteSwitchChanged(_:)), for: .valueChanged)
             cell.accessoryView = toggle
+
+        case .lastAIStatus:
+            var config = cell.defaultContentConfiguration()
+            config.text = "最近 AI 回退原因"
+            config.secondaryText = appState.lastAIErrorSummary
+            config.secondaryTextProperties.numberOfLines = 0
+            config.secondaryTextProperties.color = .systemRed
+            cell.contentConfiguration = config
         }
     }
 
@@ -534,8 +673,14 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
             switch accountRows[indexPath.row] {
             case .chatGPT:
                 handleChatGPTTapped()
+            case .chatGPTReconsent:
+                startChatGPTLogin(forceConsent: true)
+            case .chatGPTTest:
+                appState.testChatGPTConnection()
             case .openRouter:
                 handleOpenRouterTapped()
+            case .openRouterTest:
+                appState.testOpenRouterConnection()
             case .manualAPIKeys:
                 pushManualModels()
             case .chatGPTModel, .openRouterTextModel, .openRouterVisionModel:
@@ -573,19 +718,19 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
             alert.addAction(UIAlertAction(title: "取消", style: .cancel))
             present(alert, animated: true)
         case .disconnected, .expired:
-            startChatGPTLogin()
+            startChatGPTLogin(forceConsent: false)
         }
     }
 
-    private func startChatGPTLogin() {
+    private func startChatGPTLogin(forceConsent: Bool) {
         Task { [weak self] in
             guard let self else { return }
             do {
-                try await self.appState.signInWithChatGPT(anchor: self.view.window)
+                try await self.appState.signInWithChatGPT(anchor: self.view.window, forceConsent: forceConsent)
             } catch let error as OAuthError {
-                self.presentOAuthErrorAlert(error, retryAction: { [weak self] in self?.startChatGPTLogin() })
+                self.presentOAuthErrorAlert(error, retryAction: { [weak self] in self?.startChatGPTLogin(forceConsent: forceConsent) })
             } catch {
-                self.presentOAuthErrorAlert(.networkOrExpired(error.localizedDescription), retryAction: { [weak self] in self?.startChatGPTLogin() })
+                self.presentOAuthErrorAlert(.networkOrExpired(error.localizedDescription), retryAction: { [weak self] in self?.startChatGPTLogin(forceConsent: forceConsent) })
             }
         }
     }
@@ -773,7 +918,7 @@ final class ManualModelsListViewController: UITableViewController {
     }
 }
 
-// MARK: - Native UIKit Model Configuration Editor (Zero Footers)
+// MARK: - Native UIKit Model Configuration Editor (Zero Footers + Live Model Fetch)
 
 final class ModelConfigEditorViewController: UITableViewController {
     private let appState: AppState
@@ -787,6 +932,9 @@ final class ModelConfigEditorViewController: UITableViewController {
     private var apiKey: String
     private var revealKey = false
     private var testResult: ConnectionTestResult = .idle
+    private var isFetchingModels = false
+    private var fetchModelsMessage: String?
+    private var fetchedModels: [RemoteModelDescriptor] = []
     private var saveError: String?
 
     private let nameField = UITextField()
@@ -830,6 +978,12 @@ final class ModelConfigEditorViewController: UITableViewController {
             && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var canFetchModels: Bool {
+        !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !isFetchingModels
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         title = editingProfile == nil ? "添加模型" : "编辑模型"
@@ -862,7 +1016,7 @@ final class ModelConfigEditorViewController: UITableViewController {
         urlField.accessibilityIdentifier = "terso.modelURLField"
         urlField.addTarget(self, action: #selector(fieldsChanged), for: .editingChanged)
 
-        modelField.placeholder = "gpt-4o-mini"
+        modelField.placeholder = "gpt-6.2-sol"
         modelField.text = modelName
         modelField.textAlignment = .right
         modelField.autocapitalizationType = .none
@@ -898,6 +1052,8 @@ final class ModelConfigEditorViewController: UITableViewController {
     private func applyPreset(_ newPreset: ModelPreset) {
         preset = newPreset
         testResult = .idle
+        fetchedModels = []
+        fetchModelsMessage = nil
         if newPreset != .custom {
             baseURL = newPreset.defaultBaseURL
             modelName = newPreset.defaultModelName
@@ -931,11 +1087,8 @@ final class ModelConfigEditorViewController: UITableViewController {
         modelName = modelField.text ?? ""
         visionModelName = visionField.text ?? ""
         apiKey = keyField.text ?? ""
-        let wasEnabled = saveItem.isEnabled
         updateSaveEnabled()
-        if wasEnabled != saveItem.isEnabled {
-            tableView.reloadSections(IndexSet(integer: 1), with: .none)
-        }
+        tableView.reloadSections(IndexSet(integer: 1), with: .none)
     }
 
     @objc private func toggleRevealKey() {
@@ -984,6 +1137,59 @@ final class ModelConfigEditorViewController: UITableViewController {
         }
     }
 
+    private func runFetchAvailableModels() {
+        guard canFetchModels else { return }
+        view.endEditing(true)
+        isFetchingModels = true
+        fetchModelsMessage = nil
+        tableView.reloadSections(IndexSet(integer: 1), with: .none)
+        let currentURL = baseURL
+        let currentKey = apiKey
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let list = try await self.appState.modelCatalogService.fetchOpenAICompatibleModels(
+                    baseURL: currentURL,
+                    apiKey: currentKey
+                )
+                self.isFetchingModels = false
+                self.fetchedModels = list
+                if list.isEmpty {
+                    self.fetchModelsMessage = "未返回可用模型"
+                } else {
+                    self.fetchModelsMessage = "已拉取 \(list.count) 个模型"
+                    self.presentFetchedModelPicker(models: list)
+                }
+            } catch {
+                self.isFetchingModels = false
+                self.fetchModelsMessage = (error as? LocalizedError)?.errorDescription ?? "拉取失败"
+            }
+            self.tableView.reloadSections(IndexSet(integer: 1), with: .none)
+        }
+    }
+
+    private func presentFetchedModelPicker(models: [RemoteModelDescriptor]) {
+        let alert = UIAlertController(title: "选择最新模型", message: nil, preferredStyle: .actionSheet)
+        for item in models.prefix(12) {
+            alert.addAction(UIAlertAction(title: item.id, style: .default) { [weak self] _ in
+                guard let self else { return }
+                self.modelName = item.id
+                self.modelField.text = item.id
+                if self.visionModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || self.editingProfile == nil {
+                    self.visionModelName = item.id
+                    self.visionField.text = item.id
+                }
+                self.updateSaveEnabled()
+            })
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        if let pop = alert.popoverPresentationController {
+            pop.sourceView = tableView
+            pop.sourceRect = CGRect(x: tableView.bounds.midX, y: tableView.bounds.midY, width: 1, height: 1)
+        }
+        present(alert, animated: true)
+    }
+
     // MARK: - Table Data Source
 
     override func numberOfSections(in tableView: UITableView) -> Int {
@@ -994,7 +1200,11 @@ final class ModelConfigEditorViewController: UITableViewController {
     }
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        section == 0 ? 6 : 1
+        switch section {
+        case 0: 6
+        case 1: 2
+        default: 1
+        }
     }
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
@@ -1021,6 +1231,23 @@ final class ModelConfigEditorViewController: UITableViewController {
         }
 
         if indexPath.section == 1 {
+            if indexPath.row == 0 {
+                let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
+                cell.selectionStyle = canFetchModels ? .default : .none
+                var config = UIListContentConfiguration.valueCell()
+                config.text = isFetchingModels ? "正在拉取模型…" : "在线拉取可用模型"
+                config.textProperties.color = canFetchModels ? view.tintColor : .tertiaryLabel
+                if isFetchingModels {
+                    let spinner = UIActivityIndicatorView(style: .medium)
+                    spinner.startAnimating()
+                    cell.accessoryView = spinner
+                } else if let msg = fetchModelsMessage {
+                    config.secondaryText = msg
+                }
+                cell.contentConfiguration = config
+                return cell
+            }
+
             let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
             cell.selectionStyle = (canSave && testResult != .testing) ? .default : .none
             cell.accessibilityIdentifier = "terso.testConnectionButton"
@@ -1069,7 +1296,11 @@ final class ModelConfigEditorViewController: UITableViewController {
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
         if indexPath.section == 1 {
-            runConnectionTest()
+            if indexPath.row == 0 {
+                runFetchAvailableModels()
+            } else {
+                runConnectionTest()
+            }
         } else if let editingProfile, indexPath.section == numberOfSections(in: tableView) - 1 {
             appState.deleteModelProfile(editingProfile)
             navigationController?.popViewController(animated: true)

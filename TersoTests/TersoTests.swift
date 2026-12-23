@@ -13,6 +13,17 @@ struct TersoTests {
         let responsesDelta = #"data: {"type":"response.output_text.delta","delta":"Hello"}"#
         #expect(CustomModelParser.parseSSELine(responsesDelta) == .delta("Hello"))
         #expect(CustomModelParser.parseSSELine(#"data: {"type":"response.completed"}"#) == .done)
+        #expect(CustomModelParser.parseSSELine(#"data: {"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}}"#) == .failure("ChatGPT 共享额度已达上限"))
+
+        let badEffort = Data(#"{"error":{"code":"unsupported_value","param":"reasoning.effort","message":"none is not supported"}}"#.utf8)
+        let parsedErr = CustomModelParser.parseHTTPErrorBody(badEffort, statusCode: 400)
+        #expect(parsedErr.isReasoningUnsupported == true)
+        #expect(ReasoningEffort.none.fallbackWhenRejected == .low)
+        #expect(ReasoningEffort.minimal.fallbackWhenRejected == .low)
+        #expect(ModelPreset.openAI.defaultModelName == "gpt-6.2-sol")
+        #expect(ModelPreset.deepSeek.defaultModelName == "deepseek-flash")
+        #expect(ModelPreset.gemini.defaultModelName == "gemini-3.5-flash")
+        #expect(ModelCatalogService.modelsURL(from: "https://api.openai.com/v1/")?.absoluteString == "https://api.openai.com/v1/models")
 
         #expect(CustomModelParser.parseSSELine("data: [DONE]") == .done)
         #expect(CustomModelParser.parseSSELine(": keepalive") == .ignore)
