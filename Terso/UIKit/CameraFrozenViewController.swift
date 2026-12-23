@@ -8,7 +8,7 @@ import UIKit
 /// - Crisp anti-overlap in-place OCR translation patches covering the entire menu
 /// - Standalone floating "AI 解析菜单" Liquid Glass button; tapping smoothly lifts the photo upward
 ///   while presenting the native dismissible menu sheet; dismissing slides the photo smoothly back to center
-final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, UIAdaptivePresentationControllerDelegate {
+final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, UISheetPresentationControllerDelegate {
     private let appState: AppState
     private let image: UIImage
     private let sourceLanguage: TranslationLanguage
@@ -21,6 +21,16 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     private let spotlightLayer = CAShapeLayer()
     private let highlightFillLayer = CAShapeLayer()
     private let highlightBorderLayer = CAShapeLayer()
+    private let highlightCalloutPill: UIVisualEffectView = {
+        let glass = UIGlassEffect(style: .regular)
+        let view = UIVisualEffectView(effect: glass)
+        view.layer.cornerRadius = 13
+        view.layer.cornerCurve = .continuous
+        view.clipsToBounds = true
+        view.isHidden = true
+        view.isUserInteractionEnabled = false
+        return view
+    }()
     private let highlightCalloutLabel = UILabel()
     private var focusedDish: MenuDishItem?
     private var focusedBox: NormalizedBox?
@@ -117,17 +127,17 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         imageContainer.layer.addSublayer(highlightBorderLayer)
 
         highlightCalloutLabel.font = .systemFont(ofSize: 12, weight: .semibold)
-        highlightCalloutLabel.textColor = .white
-        highlightCalloutLabel.backgroundColor = UIColor(white: 0.08, alpha: 0.88)
+        highlightCalloutLabel.textColor = .label
         highlightCalloutLabel.textAlignment = .center
-        highlightCalloutLabel.layer.cornerRadius = 11
-        highlightCalloutLabel.layer.cornerCurve = .continuous
-        highlightCalloutLabel.layer.masksToBounds = true
-        highlightCalloutLabel.layer.borderWidth = 0.75
-        highlightCalloutLabel.layer.borderColor = TersoTheme.uiAccent.withAlphaComponent(0.85).cgColor
-        highlightCalloutLabel.isHidden = true
-        highlightCalloutLabel.isUserInteractionEnabled = false
-        imageContainer.addSubview(highlightCalloutLabel)
+        highlightCalloutLabel.translatesAutoresizingMaskIntoConstraints = false
+        highlightCalloutPill.contentView.addSubview(highlightCalloutLabel)
+        NSLayoutConstraint.activate([
+            highlightCalloutLabel.topAnchor.constraint(equalTo: highlightCalloutPill.contentView.topAnchor),
+            highlightCalloutLabel.bottomAnchor.constraint(equalTo: highlightCalloutPill.contentView.bottomAnchor),
+            highlightCalloutLabel.leadingAnchor.constraint(equalTo: highlightCalloutPill.contentView.leadingAnchor, constant: 10),
+            highlightCalloutLabel.trailingAnchor.constraint(equalTo: highlightCalloutPill.contentView.trailingAnchor, constant: -10),
+        ])
+        imageContainer.addSubview(highlightCalloutPill)
 
         let tapToClear = UITapGestureRecognizer(target: self, action: #selector(photoBackgroundTapped))
         tapToClear.cancelsTouchesInView = false
@@ -277,7 +287,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         config.cornerStyle = .capsule
         config.image = UIImage(systemName: "sparkles")
         config.imagePadding = 8
-        config.title = "AI 解析菜单"
+        config.title = "AI 解析"
         config.baseBackgroundColor = TersoTheme.uiAccent
         config.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 22, bottom: 12, trailing: 22)
         config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
@@ -332,7 +342,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             self.spotlightLayer.opacity = targetOpacity
             self.highlightFillLayer.opacity = targetOpacity
             self.highlightBorderLayer.opacity = targetOpacity
-            self.highlightCalloutLabel.alpha = targetAlpha
+            self.highlightCalloutPill.alpha = targetAlpha
         }
         if animated && !UIAccessibility.isReduceMotionEnabled {
             UIView.animate(withDuration: 0.18, animations: apply)
@@ -576,18 +586,18 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
 
         let title = dish.translatedName.trimmingCharacters(in: .whitespacesAndNewlines)
         if !title.isEmpty {
-            highlightCalloutLabel.text = "  \(title)  "
+            highlightCalloutLabel.text = title
             let maxPillW = max(80, size.width - 20)
-            let fitted = highlightCalloutLabel.sizeThatFits(CGSize(width: maxPillW, height: 26))
-            let pillW = min(maxPillW, fitted.width + 8)
-            let pillH: CGFloat = 24
+            let fitted = highlightCalloutLabel.sizeThatFits(CGSize(width: maxPillW - 20, height: 26))
+            let pillW = min(maxPillW, fitted.width + 20)
+            let pillH: CGFloat = 26
             let pillX = min(max(10, clampedRect.midX - pillW / 2), size.width - pillW - 10)
             let aboveY = clampedRect.minY - pillH - 6
             let pillY = aboveY >= 6 ? aboveY : min(size.height - pillH - 6, clampedRect.maxY + 6)
-            highlightCalloutLabel.frame = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
-            highlightCalloutLabel.isHidden = false
+            highlightCalloutPill.frame = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
+            highlightCalloutPill.isHidden = false
         } else {
-            highlightCalloutLabel.isHidden = true
+            highlightCalloutPill.isHidden = true
         }
 
         if animatePulse && !UIAccessibility.isReduceMotionEnabled {
@@ -599,11 +609,11 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             highlightBorderLayer.add(pulse, forKey: "tersoPulse")
 
-            highlightCalloutLabel.transform = CGAffineTransform(scaleX: 0.90, y: 0.90)
-            highlightCalloutLabel.alpha = 0.4
+            highlightCalloutPill.transform = CGAffineTransform(scaleX: 0.90, y: 0.90)
+            highlightCalloutPill.alpha = 0.4
             UIView.animate(springDuration: 0.34, bounce: 0.22) {
-                self.highlightCalloutLabel.transform = .identity
-                self.highlightCalloutLabel.alpha = 1
+                self.highlightCalloutPill.transform = .identity
+                self.highlightCalloutPill.alpha = 1
             }
         }
         updateOverlayVisibility(animated: false)
@@ -615,7 +625,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         spotlightLayer.isHidden = true
         highlightFillLayer.isHidden = true
         highlightBorderLayer.isHidden = true
-        highlightCalloutLabel.isHidden = true
+        highlightCalloutPill.isHidden = true
         ocrOverlayView.isHidden = false
     }
 
@@ -970,218 +980,170 @@ private struct MenuAnalysisSheetView: View {
     }
 
     var body: some View {
-        switch model.phase {
-        case .analyzing:
-            analyzingView
-        case .failure(let failure):
-            failureView(failure)
-        case .result(let result):
-            if result.isMenu {
-                menuResultView(result)
-            } else {
-                nonMenuFallbackView(result)
+        NavigationStack {
+            Group {
+                switch model.phase {
+                case .analyzing:
+                    analyzingView
+                case .failure(let failure):
+                    failureView(failure)
+                case .result(let result):
+                    if result.isMenu {
+                        menuResultView(result)
+                    } else {
+                        nonMenuFallbackView(result)
+                    }
+                }
+            }
+            .navigationTitle(navigationTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if case .result(let result) = model.phase {
+                    if result.isMenu {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            currencyMenu
+                        }
+                    } else {
+                        let combined = result.fallbackParagraphs.joined(separator: "\n")
+                        if !combined.isEmpty {
+                            ToolbarItemGroup(placement: .topBarTrailing) {
+                                Button("复制", systemImage: "doc.on.doc") {
+                                    UIPasteboard.general.string = combined
+                                    appState.showToast("已复制")
+                                }
+                                Button("朗读", systemImage: "speaker.wave.2") {
+                                    appState.speechSynthesizer.toggleSpeak(combined, language: targetLanguage, identifier: "camera.fallback")
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("关闭", action: onCloseSheet)
+                    }
+                }
             }
         }
+    }
+
+    private var navigationTitle: String {
+        switch model.phase {
+        case .analyzing: "解析中"
+        case .failure: "解析失败"
+        case .result(let result): result.isMenu ? "菜单" : "翻译"
+        }
+    }
+
+    private var currencyMenu: some View {
+        let targetCurrency = CurrencyInfo.info(for: activeTargetCurrencyCode)
+        return Menu {
+            Button {
+                model.overrideCurrencyCode = nil
+            } label: {
+                HStack {
+                    Text("自动")
+                    if model.overrideCurrencyCode == nil { Image(systemName: "checkmark") }
+                }
+            }
+            Divider()
+            ForEach(CurrencyInfo.supported) { info in
+                Button {
+                    model.overrideCurrencyCode = info.code
+                } label: {
+                    HStack {
+                        Text(info.menuTitle)
+                        if activeTargetCurrencyCode == info.code && model.overrideCurrencyCode != nil {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            Text(targetCurrency.compactTitle)
+                .font(.subheadline.weight(.semibold))
+        }
+        .accessibilityLabel("切换币种")
     }
 
     private var analyzingView: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("正在解析菜单…")
-                        .font(.headline)
-                }
-                Spacer()
-                Button("取消", action: onCloseSheet)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 20)
-
-            VStack(spacing: 14) {
-                ForEach(0..<3, id: \.self) { _ in
-                    HStack(spacing: 12) {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color(uiColor: .secondarySystemFill))
-                            .frame(width: 60, height: 60)
-                        VStack(alignment: .leading, spacing: 8) {
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(Color(uiColor: .secondarySystemFill))
-                                .frame(width: 150, height: 16)
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(Color(uiColor: .tertiarySystemFill))
-                                .frame(width: 110, height: 12)
-                        }
-                        Spacer()
-                    }
-                    .padding(.horizontal, 16)
-                }
-            }
-            .redacted(reason: .placeholder)
-            Spacer()
+        VStack(spacing: 12) {
+            ProgressView()
+                .controlSize(.regular)
+            Text("正在解析…")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func failureView(_ failure: MenuAnalysisFailure) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text(failure.errorDescription ?? "菜单解析失败")
-                    .font(.headline)
-                Spacer()
-                Button("关闭", action: onCloseSheet)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            HStack(spacing: 10) {
-                switch failure {
-                case .missingAICredential:
-                    Button("去授权", action: onOpenSettings)
-                        .buttonStyle(.borderedProminent)
-                        .buttonBorderShape(.capsule)
-                        .tint(TersoTheme.accent)
-                case .visionUnsupported:
-                    Button("更换识图模型", action: onOpenSettings)
-                        .buttonStyle(.borderedProminent)
-                        .buttonBorderShape(.capsule)
-                        .tint(TersoTheme.accent)
-                case .requestFailed:
+        ContentUnavailableView {
+            Label(failure.errorDescription ?? "解析失败", systemImage: "exclamationmark.triangle")
+        } actions: {
+            switch failure {
+            case .missingAICredential:
+                Button("去授权", action: onOpenSettings)
+                    .buttonStyle(.glassProminent)
+                    .tint(TersoTheme.accent)
+            case .visionUnsupported:
+                Button("更换模型", action: onOpenSettings)
+                    .buttonStyle(.glassProminent)
+                    .tint(TersoTheme.accent)
+            case .requestFailed:
+                HStack(spacing: 10) {
                     Button("重试", action: onRetryAnalysis)
-                        .buttonStyle(.borderedProminent)
-                        .buttonBorderShape(.capsule)
+                        .buttonStyle(.glassProminent)
                         .tint(TersoTheme.accent)
                     Button("模型配置", action: onOpenSettings)
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.capsule)
+                        .buttonStyle(.glass)
                 }
             }
-            Spacer()
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 22)
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func nonMenuFallbackView(_ result: MenuAnalysisResult) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("图文翻译")
-                    .font(.title3.bold())
-                Spacer()
-                let combined = result.fallbackParagraphs.joined(separator: "\n")
-                if !combined.isEmpty {
-                    Button("复制全部") {
-                        UIPasteboard.general.string = combined
-                        appState.showToast("已复制")
-                    }
-                    .font(.subheadline.weight(.medium))
-                    Button {
-                        appState.speechSynthesizer.toggleSpeak(combined, language: targetLanguage, identifier: "camera.fallback")
-                    } label: {
-                        Image(systemName: "speaker.wave.2")
-                    }
-                    .accessibilityLabel("朗读")
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 20)
-            .padding(.bottom, 12)
-
-            Divider()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if result.fallbackParagraphs.isEmpty {
-                        Text("未识别到文字")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(Array(result.fallbackParagraphs.enumerated()), id: \.offset) { _, paragraph in
-                            Text(paragraph)
-                                .font(.body)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Divider()
-                        }
+        Group {
+            if result.fallbackParagraphs.isEmpty {
+                ContentUnavailableView("未识别到文字", systemImage: "doc.text.magnifyingglass")
+            } else {
+                List {
+                    ForEach(Array(result.fallbackParagraphs.enumerated()), id: \.offset) { _, paragraph in
+                        Text(paragraph)
+                            .font(.body)
+                            .textSelection(.enabled)
                     }
                 }
-                .padding(16)
+                .listStyle(.plain)
+                .scrollEdgeEffectStyle(.soft, for: .top)
             }
         }
     }
 
     private func menuResultView(_ result: MenuAnalysisResult) -> some View {
         let targetCurrency = CurrencyInfo.info(for: activeTargetCurrencyCode)
+        let footerText = compactAttributionText(engineLabel: result.engineLabel)
 
-        return VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text("菜单")
-                    .font(.title3.bold())
-                Text("共 \(result.dishes.count) 道")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Menu {
-                    Button {
-                        model.overrideCurrencyCode = nil
-                    } label: {
-                        HStack {
-                            Text("自动匹配目标语言")
-                            if model.overrideCurrencyCode == nil { Image(systemName: "checkmark") }
-                        }
-                    }
-                    Divider()
-                    ForEach(CurrencyInfo.supported) { info in
-                        Button {
-                            model.overrideCurrencyCode = info.code
-                        } label: {
-                            HStack {
-                                Text(info.menuTitle)
-                                if activeTargetCurrencyCode == info.code && model.overrideCurrencyCode != nil {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(targetCurrency.compactTitle)
-                            .font(.subheadline.weight(.semibold))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    .foregroundStyle(TersoTheme.accent)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Capsule().fill(TersoTheme.accentSoft))
-                }
-                .accessibilityLabel("切换换算币种")
+        return List {
+            ForEach(result.dishes) { dish in
+                dishRow(dish: dish, resultCurrency: result.detectedCurrencyCode, targetCurrency: targetCurrency)
+                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                    .listRowBackground(model.selectedDishID == dish.id ? TersoTheme.accentSoft.opacity(0.6) : Color.clear)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 18)
-            .padding(.bottom, 10)
 
-            Divider()
-
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(result.dishes) { dish in
-                        dishRow(dish: dish, resultCurrency: result.detectedCurrencyCode, targetCurrency: targetCurrency)
-                        Divider()
-                            .padding(.leading, model.thumbnailCache[dish.id] != nil ? 92 : 16)
-                    }
-
-                    rateFooter(engineLabel: result.engineLabel)
-                        .padding(.top, 14)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 28)
-                }
+            if let footerText {
+                Text(footerText)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
             }
         }
+        .listStyle(.plain)
+        .scrollEdgeEffectStyle(.soft, for: .top)
     }
 
     private func dishRow(dish: MenuDishItem, resultCurrency: String?, targetCurrency: CurrencyInfo) -> some View {
         let thumb = model.thumbnailCache[dish.id]
-        let isSelected = model.selectedDishID == dish.id
         let origCurrencyCode = dish.originalCurrency ?? resultCurrency
         let origInfo = origCurrencyCode.map { CurrencyInfo.info(for: $0) }
         let convertedAmount: Double? = {
@@ -1196,15 +1158,11 @@ private struct MenuAnalysisSheetView: View {
                 Image(uiImage: thumb)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: 60, height: 60)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.5)
-                    )
+                    .frame(width: 56, height: 56)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(dish.translatedName)
                     .font(.headline)
                     .foregroundStyle(.primary)
@@ -1230,32 +1188,24 @@ private struct MenuAnalysisSheetView: View {
                             .foregroundStyle(TersoTheme.accent)
                     }
                 }
-                .frame(minWidth: 76, alignment: .trailing)
+                .frame(minWidth: 72, alignment: .trailing)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(minHeight: 64)
-        .background(isSelected ? TersoTheme.accentSoft.opacity(0.65) : Color.clear)
         .contentShape(Rectangle())
         .onTapGesture {
             onSelectDish(dish)
         }
     }
 
-    private func rateFooter(engineLabel: String) -> some View {
-        let rateText: String = {
-            if let rates = appState.exchangeRates {
-                return rates.attributionText(isOfflineFallback: appState.isUsingOfflineRates)
-            }
-            return "暂无法换算汇率"
-        }()
-        let combined = engineLabel.isEmpty ? rateText : "\(engineLabel) · \(rateText)"
-        return HStack {
-            Text(combined)
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
-            Spacer()
+    private func compactAttributionText(engineLabel: String) -> String? {
+        var parts: [String] = []
+        if !engineLabel.isEmpty {
+            parts.append(engineLabel)
         }
+        if let rates = appState.exchangeRates {
+            let day = rates.dateString.count >= 5 ? String(rates.dateString.suffix(5)) : rates.shortUpdateTime
+            parts.append("\(day) 汇率")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }

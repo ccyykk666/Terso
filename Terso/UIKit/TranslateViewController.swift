@@ -388,14 +388,6 @@ private struct TranslateHomeCanvas: View {
             VStack(spacing: 12) {
                 bilingualCard
 
-                if let keyboard = appState.keyboardToastText, appState.autoSwitchKeyboard {
-                    Label(keyboard, systemImage: "keyboard")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .transition(.opacity)
-                        .accessibilityIdentifier("terso.keyboardBadge")
-                }
-
                 if let message = appState.toastMessage {
                     Text(message)
                         .font(.footnote)
@@ -438,6 +430,7 @@ private struct TranslateHomeCanvas: View {
             .animation(.easeInOut(duration: 0.2), value: appState.keyboardToastText)
         }
         .background(Color(uiColor: .systemGroupedBackground))
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .scrollDismissesKeyboard(.interactively)
     }
 
@@ -524,18 +517,10 @@ private struct TranslateHomeCanvas: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(TersoTheme.accent)
                     .rotationEffect(.degrees(swapRotation))
-                    .frame(width: 34, height: 34)
-                    .background(
-                        Circle()
-                            .fill(TersoTheme.swapButtonBackground)
-                            .overlay(
-                                Circle().stroke(TersoTheme.swapButtonBorder, lineWidth: 0.5)
-                            )
-                    )
-                    .frame(width: 44, height: 36)
-                    .contentShape(Circle())
+                    .frame(width: 28, height: 28)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
             .accessibilityLabel("互换源语言与目标语言")
             .accessibilityIdentifier("terso.swapLanguageButton")
         }

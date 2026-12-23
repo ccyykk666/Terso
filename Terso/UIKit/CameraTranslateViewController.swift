@@ -329,7 +329,7 @@ final class CameraTranslateViewController: UIViewController {
             config.imageProperties.tintColor = .secondaryLabel
             config.text = title
             config.textProperties.color = .white
-            var btn = UIButton.Configuration.filled()
+            var btn = UIButton.Configuration.prominentGlass()
             btn.title = buttonTitle
             btn.baseBackgroundColor = TersoTheme.uiAccent
             config.button = btn

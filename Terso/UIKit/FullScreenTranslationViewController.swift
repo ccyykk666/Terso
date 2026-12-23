@@ -51,7 +51,10 @@ final class FullScreenTranslationViewController: UIViewController {
         pairLabel.adjustsFontForContentSizeCategory = true
         pairLabel.textColor = .secondaryLabel
 
-        let closeButton = UIButton(type: .close)
+        var closeConfig = UIButton.Configuration.glass()
+        closeConfig.cornerStyle = .capsule
+        closeConfig.image = UIImage(systemName: "xmark")
+        let closeButton = UIButton(configuration: closeConfig)
         closeButton.setContentHuggingPriority(.required, for: .horizontal)
         closeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         closeButton.accessibilityLabel = "关闭"
@@ -97,6 +100,7 @@ final class FullScreenTranslationViewController: UIViewController {
         actionStack.translatesAutoresizingMaskIntoConstraints = false
 
         let scrollView = UIScrollView()
+        scrollView.topEdgeEffect.style = .soft
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.addSubview(centerStack)
         view.addSubview(header)
@@ -144,18 +148,22 @@ final class FullScreenTranslationViewController: UIViewController {
     }
 
     private func configureSpeakButton(isSpeaking: Bool) {
-        var config = UIButton.Configuration.plain()
+        var config = isSpeaking ? UIButton.Configuration.prominentGlass() : UIButton.Configuration.glass()
+        config.cornerStyle = .capsule
         config.title = isSpeaking ? "停止" : "朗读"
         config.image = UIImage(systemName: isSpeaking ? "waveform" : "speaker.wave.2.fill")
         config.imagePadding = 6
+        config.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 18, bottom: 10, trailing: 18)
         speakButton.configuration = config
     }
 
     private func configureCopyButton(copied: Bool) {
-        var config = UIButton.Configuration.plain()
+        var config = copied ? UIButton.Configuration.prominentGlass() : UIButton.Configuration.glass()
+        config.cornerStyle = .capsule
         config.title = copied ? "已复制" : "复制"
         config.image = UIImage(systemName: copied ? "checkmark" : "doc.on.doc")
         config.imagePadding = 6
+        config.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 18, bottom: 10, trailing: 18)
         copyButton.configuration = config
     }
 

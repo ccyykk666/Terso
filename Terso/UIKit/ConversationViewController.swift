@@ -310,6 +310,7 @@ private final class SpeakerPane: UIView, UITextViewDelegate {
         addSubview(topDivider)
 
         transcript.backgroundColor = .clear
+        transcript.topEdgeEffect.style = .soft
         transcript.isEditable = false
         transcript.isSelectable = true
         transcript.scrollsToTop = false

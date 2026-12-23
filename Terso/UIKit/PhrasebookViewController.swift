@@ -94,6 +94,7 @@ final class PhrasebookViewController: UIViewController {
         let layout = UICollectionViewCompositionalLayout.list(using: listConfig)
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
         collectionView.backgroundColor = .systemGroupedBackground
+        collectionView.topEdgeEffect.style = .soft
         collectionView.delegate = self
         collectionView.keyboardDismissMode = .onDrag
         collectionView.translatesAutoresizingMaskIntoConstraints = false
