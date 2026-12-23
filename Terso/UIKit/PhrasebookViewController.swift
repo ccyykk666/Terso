@@ -1,3 +1,4 @@
+import SwiftUI
 import UIKit
 
 final class PhrasebookViewController: UIViewController {
@@ -91,7 +92,11 @@ final class PhrasebookViewController: UIViewController {
             return UISwipeActionsConfiguration(actions: [fav])
         }
 
-        let layout = UICollectionViewCompositionalLayout.list(using: listConfig)
+        let layout = UICollectionViewCompositionalLayout { _, layoutEnvironment in
+            let section = NSCollectionLayoutSection.list(using: listConfig, layoutEnvironment: layoutEnvironment)
+            section.contentInsets.top = 10
+            return section
+        }
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
         collectionView.backgroundColor = .systemGroupedBackground
         collectionView.topEdgeEffect.style = .soft
@@ -103,11 +108,11 @@ final class PhrasebookViewController: UIViewController {
         view.addSubview(collectionView)
 
         NSLayoutConstraint.activate([
-            segmentedControl.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
+            segmentedControl.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 2),
             segmentedControl.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
             segmentedControl.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
 
-            collectionView.topAnchor.constraint(equalTo: segmentedControl.bottomAnchor, constant: 6),
+            collectionView.topAnchor.constraint(equalTo: segmentedControl.bottomAnchor, constant: 2),
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -116,42 +121,31 @@ final class PhrasebookViewController: UIViewController {
         let cellRegistration = UICollectionView.CellRegistration<UICollectionViewListCell, UUID> { [weak self] cell, _, recordID in
             guard let self, let record = self.recordsByID[recordID] else { return }
             let isSpeaking = self.appState.speechSynthesizer.speakingIdentifier == record.id.uuidString
-            var config = cell.defaultContentConfiguration()
             let pair = "\(record.sourceLanguage.shortName) → \(record.targetLanguage.shortName)"
             let age = record.createdAt.formatted(.relative(presentation: .numeric, unitsStyle: .abbreviated))
-            let engineLabel = record.engineDetail ?? record.engine.displayName
-            let text = NSMutableAttributedString(
-                string: "\(pair) · \(engineLabel) · \(age)\n",
-                attributes: [.font: UIFont.preferredFont(forTextStyle: .caption1), .foregroundColor: UIColor.secondaryLabel]
-            )
-            text.append(NSAttributedString(string: record.sourceText, attributes: [.font: UIFont.preferredFont(forTextStyle: .body)]))
-            config.attributedText = text
-            config.textProperties.numberOfLines = 4
-            config.secondaryText = record.translatedText
-            config.secondaryTextProperties.numberOfLines = 2
-            cell.contentConfiguration = config
 
-            let favorite = UIButton(type: .system)
-            favorite.setImage(UIImage(systemName: record.isFavorite ? "star.fill" : "star"), for: .normal)
-            favorite.accessibilityLabel = record.isFavorite ? "取消收藏" : "收藏"
-            favorite.tintColor = record.isFavorite ? .systemYellow : .secondaryLabel
-            favorite.addAction(UIAction { [weak self] _ in
-                self?.appState.toggleFavorite(record: record)
-            }, for: .primaryActionTriggered)
-
-            let speak = UIButton(type: .system)
-            speak.setImage(UIImage(systemName: isSpeaking ? "waveform" : "speaker.wave.2"), for: .normal)
-            speak.accessibilityLabel = isSpeaking ? "停止朗读" : "朗读"
-            speak.addAction(UIAction { [weak self] _ in
-                self?.appState.speechSynthesizer.toggleSpeak(
-                    record.translatedText, language: record.targetLanguage, identifier: record.id.uuidString
+            cell.accessories = []
+            cell.contentConfiguration = UIHostingConfiguration {
+                HistoryRecordRowView(
+                    sourceText: record.sourceText,
+                    translatedText: record.translatedText,
+                    metaText: "\(pair) · \(age)",
+                    isFavorite: record.isFavorite,
+                    isSpeaking: isSpeaking,
+                    onToggleFavorite: { [weak self] in
+                        self?.appState.toggleFavorite(record: record)
+                    },
+                    onToggleSpeak: { [weak self] in
+                        self?.appState.speechSynthesizer.toggleSpeak(
+                            record.translatedText,
+                            language: record.targetLanguage,
+                            identifier: record.id.uuidString
+                        )
+                    }
                 )
-            }, for: .primaryActionTriggered)
-
-            cell.accessories = [favorite, speak].map { button in
-                button.frame.size = CGSize(width: 44, height: 44)
-                return .customView(configuration: .init(customView: button, placement: .trailing()))
             }
+            .margins(.horizontal, 16)
+            .margins(.vertical, 12)
         }
 
         dataSource = UICollectionViewDiffableDataSource<Int, UUID>(collectionView: collectionView) { collectionView, indexPath, recordID in
@@ -210,7 +204,7 @@ final class PhrasebookViewController: UIViewController {
         if hasFilter {
             config.image = UIImage(systemName: "magnifyingglass")
             config.text = "无结果"
-            var buttonConfig = UIButton.Configuration.filled()
+            var buttonConfig = UIButton.Configuration.prominentGlass()
             buttonConfig.title = "清除搜索"
             config.button = buttonConfig
             config.buttonProperties.primaryAction = UIAction { [weak self] _ in
@@ -296,6 +290,63 @@ extension PhrasebookViewController: UISearchResultsUpdating, UICollectionViewDel
                 self?.appState.deleteRecord(record)
             }
             return UIMenu(children: [open, speak, copy, fav, delete])
+        }
+    }
+}
+
+private struct HistoryRecordRowView: View {
+    let sourceText: String
+    let translatedText: String
+    let metaText: String
+    let isFavorite: Bool
+    let isSpeaking: Bool
+    let onToggleFavorite: () -> Void
+    let onToggleSpeak: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(sourceText)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+
+                Text(translatedText)
+                    .font(.body)
+                    .foregroundStyle(TersoTheme.accent)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+
+                Text(metaText)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .padding(.top, 2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 4) {
+                Button(action: onToggleFavorite) {
+                    Image(systemName: isFavorite ? "star.fill" : "star")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(isFavorite ? Color.yellow : Color(uiColor: .tertiaryLabel))
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isFavorite ? "取消收藏" : "收藏")
+
+                Button(action: onToggleSpeak) {
+                    Image(systemName: isSpeaking ? "waveform" : "speaker.wave.2")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(isSpeaking ? TersoTheme.accent : Color(uiColor: .secondaryLabel))
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isSpeaking ? "停止朗读" : "朗读")
+            }
         }
     }
 }
