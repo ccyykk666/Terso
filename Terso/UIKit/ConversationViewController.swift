@@ -1,11 +1,5 @@
-import SwiftUI
 import UIKit
 
-/// Native UIKit Face-to-Face Conversation screen:
-/// - UIKit owns `UINavigationBar` actions, two equal-height speaker cards with native 180° flip animation,
-///   language `UIMenu`s, mic/keyboard buttons, and the modal `LocalizedTextView` input sheet.
-/// - SwiftUI is embedded inside each card via `UIHostingController` for crisp live streaming text layout
-///   with clean whitespace when empty (zero filler prompt per `copy-v2.md`).
 final class ConversationViewController: UIViewController {
     private let appState: AppState
     private let observer = StateObserver()
@@ -16,11 +10,8 @@ final class ConversationViewController: UIViewController {
     private var autoSpeakBarButton: UIBarButtonItem!
     private var clearBarButton: UIBarButtonItem!
 
-    private let topPane = SpeakerCardView(side: .top, isPrimaryMic: false)
-    private let bottomPane = SpeakerCardView(side: .bottom, isPrimaryMic: true)
-
-    private var topTurnHost: UIHostingController<ConversationTurnBodyView>!
-    private var bottomTurnHost: UIHostingController<ConversationTurnBodyView>!
+    private let topPane = SpeakerPane(side: .top)
+    private let bottomPane = SpeakerPane(side: .bottom)
 
     init(appState: AppState) {
         self.appState = appState
@@ -36,7 +27,7 @@ final class ConversationViewController: UIViewController {
         super.viewDidLoad()
         title = "对话"
         navigationItem.largeTitleDisplayMode = .never
-        view.backgroundColor = TersoTheme.uiPageBackground
+        view.backgroundColor = .systemBackground
 
         setupNavigationItems()
         setupLayout()
@@ -71,41 +62,27 @@ final class ConversationViewController: UIViewController {
     }
 
     private func setupLayout() {
-        fallbackLabel.font = .preferredFont(forTextStyle: .caption1).withWeight(.medium)
-        fallbackLabel.textColor = TersoTheme.uiWarning
+        fallbackLabel.font = .preferredFont(forTextStyle: .footnote)
+        fallbackLabel.adjustsFontForContentSizeCategory = true
+        fallbackLabel.numberOfLines = 0
+        fallbackLabel.textColor = .secondaryLabel
         fallbackLabel.isHidden = true
 
-        topTurnHost = UIHostingController(rootView: ConversationTurnBodyView(appState: appState, side: .top))
-        topTurnHost.safeAreaRegions = []
-        topTurnHost.view.backgroundColor = .clear
-        addChild(topTurnHost)
-        topPane.installBodyView(topTurnHost.view)
-        topTurnHost.didMove(toParent: self)
-
-        bottomTurnHost = UIHostingController(rootView: ConversationTurnBodyView(appState: appState, side: .bottom))
-        bottomTurnHost.safeAreaRegions = []
-        bottomTurnHost.view.backgroundColor = .clear
-        addChild(bottomTurnHost)
-        bottomPane.installBodyView(bottomTurnHost.view)
-        bottomTurnHost.didMove(toParent: self)
-
-        let panesStack = UIStackView(arrangedSubviews: [topPane, bottomPane])
-        panesStack.axis = .vertical
-        panesStack.distribution = .fillEqually
-        panesStack.spacing = 12
-        panesStack.translatesAutoresizingMaskIntoConstraints = false
-
-        let outerStack = UIStackView(arrangedSubviews: [fallbackLabel, panesStack])
-        outerStack.axis = .vertical
-        outerStack.spacing = 8
-        outerStack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(outerStack)
+        let separator = UIView()
+        separator.backgroundColor = .separator
+        let stack = UIStackView(arrangedSubviews: [fallbackLabel, topPane, separator, bottomPane])
+        stack.axis = .vertical
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            outerStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-            outerStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: TersoTheme.horizontalPadding),
-            outerStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -TersoTheme.horizontalPadding),
-            outerStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            topPane.heightAnchor.constraint(equalTo: bottomPane.heightAnchor),
+            separator.heightAnchor.constraint(equalToConstant: 1 / traitCollection.displayScale),
         ])
     }
 
@@ -136,11 +113,11 @@ final class ConversationViewController: UIViewController {
             fallbackLabel.isHidden = true
         }
 
-        flipBarButton.tintColor = appState.isTopFlipped ? TersoTheme.uiCobalt : .secondaryLabel
+        flipBarButton.isSelected = appState.isTopFlipped
         flipBarButton.accessibilityLabel = appState.isTopFlipped ? "恢复方向" : "翻转"
 
         autoSpeakBarButton.image = UIImage(systemName: appState.autoSpeakConversation ? "speaker.wave.2.fill" : "speaker.slash")
-        autoSpeakBarButton.tintColor = appState.autoSpeakConversation ? TersoTheme.uiCobalt : .secondaryLabel
+        autoSpeakBarButton.isSelected = appState.autoSpeakConversation
 
         if appState.conversationTurns.isEmpty {
             navigationItem.rightBarButtonItems = [autoSpeakBarButton, flipBarButton]
@@ -165,21 +142,16 @@ final class ConversationViewController: UIViewController {
         let topRecording = appState.speechRecognizer.isRecording && appState.speechRecognizer.activeTag == "conv.top"
         let bottomRecording = appState.speechRecognizer.isRecording && appState.speechRecognizer.activeTag == "conv.bottom"
 
-        let topText = latestTurn.map { $0.side == .top ? $0.sourceText : $0.translatedText } ?? ""
-        let bottomText = latestTurn.map { $0.side == .bottom ? $0.sourceText : $0.translatedText } ?? ""
-
         topPane.update(
-            language: appState.topLanguage,
+            turn: latestTurn,
             menu: makeLanguageMenu(selected: appState.topLanguage) { [weak self] in self?.appState.topLanguage = $0 },
             isRecording: topRecording,
-            canSpeak: !topText.isEmpty,
             isSpeaking: appState.speechSynthesizer.speakingIdentifier == "conv.top"
         )
         bottomPane.update(
-            language: appState.bottomLanguage,
+            turn: latestTurn,
             menu: makeLanguageMenu(selected: appState.bottomLanguage) { [weak self] in self?.appState.bottomLanguage = $0 },
             isRecording: bottomRecording,
-            canSpeak: !bottomText.isEmpty,
             isSpeaking: appState.speechSynthesizer.speakingIdentifier == "conv.bottom"
         )
     }
@@ -261,23 +233,59 @@ final class ConversationViewController: UIViewController {
     }
 }
 
-// MARK: - Native UIKit Speaker Card
+// MARK: - Speaker pane
 
-private final class SpeakerCardView: UIView {
-    let side: ConversationTurn.SpeakerSide
-    let isPrimaryMic: Bool
+private final class SpeakerPane: UIView {
+    private let side: ConversationTurn.SpeakerSide
+    private let transcript = UITextView()
+    private let languageButton = UIButton(configuration: .plain())
+    let speakButton = UIButton(configuration: .plain())
+    let micButton = UIButton(configuration: .plain())
+    let keyboardButton = UIButton(configuration: .plain())
+    private var turn: ConversationTurn?
+    private var isRecording = false
 
-    let languageButton = UIButton(type: .system)
-    let speakButton = UIButton(type: .system)
-    let micButton = UIButton(type: .system)
-    let keyboardButton = UIButton(type: .system)
-    private let bodyContainer = UIView()
-
-    init(side: ConversationTurn.SpeakerSide, isPrimaryMic: Bool) {
+    init(side: ConversationTurn.SpeakerSide) {
         self.side = side
-        self.isPrimaryMic = isPrimaryMic
         super.init(frame: .zero)
-        setup()
+
+        languageButton.showsMenuAsPrimaryAction = true
+        languageButton.changesSelectionAsPrimaryAction = true
+        languageButton.configuration?.titleLineBreakMode = .byTruncatingTail
+        languageButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        keyboardButton.configuration?.image = UIImage(systemName: "keyboard")
+        keyboardButton.accessibilityLabel = "输入"
+        micButton.configuration?.preferredSymbolConfigurationForImage = .init(textStyle: .title2)
+        for button in [speakButton, keyboardButton, micButton] {
+            let hitWidth = button.widthAnchor.constraint(greaterThanOrEqualToConstant: 44)
+            hitWidth.priority = .defaultHigh
+            hitWidth.isActive = true
+        }
+
+        transcript.isEditable = false
+        transcript.isSelectable = true
+        transcript.scrollsToTop = false
+        transcript.textContainer.lineFragmentPadding = 0
+        transcript.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(transcript)
+
+        let controls = UIStackView(arrangedSubviews: [languageButton, UIView(), speakButton, keyboardButton, micButton])
+        controls.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(controls)
+        NSLayoutConstraint.activate([
+            transcript.topAnchor.constraint(equalTo: topAnchor),
+            transcript.leadingAnchor.constraint(equalTo: leadingAnchor),
+            transcript.trailingAnchor.constraint(equalTo: trailingAnchor),
+            transcript.bottomAnchor.constraint(equalTo: controls.topAnchor),
+            controls.leadingAnchor.constraint(equalTo: leadingAnchor),
+            controls.trailingAnchor.constraint(equalTo: trailingAnchor),
+            controls.bottomAnchor.constraint(equalTo: bottomAnchor),
+            controls.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+        ])
+
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (pane: SpeakerPane, _) in
+            pane.renderTranscript()
+        }
     }
 
     @available(*, unavailable)
@@ -285,173 +293,44 @@ private final class SpeakerCardView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private func setup() {
-        backgroundColor = TersoTheme.uiCardSurface
-        layer.cornerRadius = TersoTheme.mainCardRadius
-        layer.cornerCurve = .continuous
-
-        languageButton.showsMenuAsPrimaryAction = true
-
-        var speakConfig = UIButton.Configuration.plain()
-        speakConfig.image = UIImage(systemName: "speaker.wave.2")
-        speakConfig.baseForegroundColor = .secondaryLabel
-        speakButton.configuration = speakConfig
-        speakButton.accessibilityLabel = "朗读"
-        speakButton.isHidden = true
-
-        let topRow = UIStackView(arrangedSubviews: [languageButton, UIView(), speakButton])
-        topRow.axis = .horizontal
-        topRow.alignment = .center
-        topRow.translatesAutoresizingMaskIntoConstraints = false
-
-        bodyContainer.translatesAutoresizingMaskIntoConstraints = false
-
-        micButton.translatesAutoresizingMaskIntoConstraints = false
-        keyboardButton.translatesAutoresizingMaskIntoConstraints = false
-
-        var kbConfig = UIButton.Configuration.filled()
-        kbConfig.image = UIImage(systemName: "keyboard")
-        kbConfig.baseBackgroundColor = TersoTheme.uiNestedSurface
-        kbConfig.baseForegroundColor = .secondaryLabel
-        kbConfig.cornerStyle = .capsule
-        keyboardButton.configuration = kbConfig
-        keyboardButton.accessibilityLabel = "输入"
-
-        let bottomRow = UIView()
-        bottomRow.translatesAutoresizingMaskIntoConstraints = false
-        bottomRow.addSubview(micButton)
-        bottomRow.addSubview(keyboardButton)
-
-        addSubview(topRow)
-        addSubview(bodyContainer)
-        addSubview(bottomRow)
-
-        NSLayoutConstraint.activate([
-            topRow.topAnchor.constraint(equalTo: topAnchor, constant: 12),
-            topRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            topRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            topRow.heightAnchor.constraint(equalToConstant: 36),
-
-            bodyContainer.topAnchor.constraint(equalTo: topRow.bottomAnchor, constant: 6),
-            bodyContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            bodyContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            bodyContainer.bottomAnchor.constraint(equalTo: bottomRow.topAnchor, constant: -8),
-
-            bottomRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            bottomRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            bottomRow.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
-            bottomRow.heightAnchor.constraint(equalToConstant: 52),
-
-            micButton.centerXAnchor.constraint(equalTo: bottomRow.centerXAnchor),
-            micButton.centerYAnchor.constraint(equalTo: bottomRow.centerYAnchor),
-            micButton.widthAnchor.constraint(equalToConstant: 52),
-            micButton.heightAnchor.constraint(equalToConstant: 52),
-
-            keyboardButton.trailingAnchor.constraint(equalTo: bottomRow.trailingAnchor),
-            keyboardButton.centerYAnchor.constraint(equalTo: bottomRow.centerYAnchor),
-            keyboardButton.widthAnchor.constraint(equalToConstant: 44),
-            keyboardButton.heightAnchor.constraint(equalToConstant: 44),
-        ])
-    }
-
-    func installBodyView(_ view: UIView) {
-        view.translatesAutoresizingMaskIntoConstraints = false
-        bodyContainer.addSubview(view)
-        NSLayoutConstraint.activate([
-            view.topAnchor.constraint(equalTo: bodyContainer.topAnchor),
-            view.bottomAnchor.constraint(equalTo: bodyContainer.bottomAnchor),
-            view.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor),
-            view.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor),
-        ])
-    }
-
-    func update(
-        language: TranslationLanguage,
-        menu: UIMenu,
-        isRecording: Bool,
-        canSpeak: Bool,
-        isSpeaking: Bool
-    ) {
-        var langConfig = UIButton.Configuration.plain()
-        var attributed = AttributedString(language.displayName)
-        attributed.font = .preferredFont(forTextStyle: .subheadline).withWeight(.semibold)
-        attributed.foregroundColor = side == .top ? TersoTheme.uiCobalt : .label
-        langConfig.attributedTitle = attributed
-        langConfig.image = UIImage(
-            systemName: "chevron.down",
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
-        )?.withTintColor(.secondaryLabel, renderingMode: .alwaysOriginal)
-        langConfig.imagePlacement = .trailing
-        langConfig.imagePadding = 4
-        langConfig.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 2, bottom: 6, trailing: 6)
-        languageButton.configuration = langConfig
+    func update(turn: ConversationTurn?, menu: UIMenu, isRecording: Bool, isSpeaking: Bool) {
         languageButton.menu = menu
-
-        speakButton.isHidden = !canSpeak
-        var speakConfig = UIButton.Configuration.plain()
-        speakConfig.image = UIImage(systemName: isSpeaking ? "waveform" : "speaker.wave.2")
-        speakConfig.baseForegroundColor = isSpeaking ? TersoTheme.uiCobalt : .secondaryLabel
-        speakButton.configuration = speakConfig
-
-        var micConfig = UIButton.Configuration.filled()
-        micConfig.image = UIImage(
-            systemName: isRecording ? "stop.fill" : "mic.fill",
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .medium)
-        )
-        micConfig.baseForegroundColor = (isRecording || isPrimaryMic) ? .white : .label
-        micConfig.baseBackgroundColor = isRecording
-            ? TersoTheme.uiDanger
-            : (isPrimaryMic ? TersoTheme.uiCobalt : TersoTheme.uiNestedSurface)
-        micConfig.cornerStyle = .capsule
-        micButton.configuration = micConfig
+        let text = turn.map { $0.side == side ? $0.sourceText : $0.translatedText } ?? ""
+        speakButton.isHidden = text.isEmpty
+        speakButton.configuration?.image = UIImage(systemName: isSpeaking ? "waveform" : "speaker.wave.2")
+        speakButton.accessibilityLabel = isSpeaking ? "停止朗读" : "朗读"
+        micButton.configuration?.image = UIImage(systemName: isRecording ? "stop.fill" : "mic.fill")
+        micButton.tintColor = isRecording ? .systemRed : nil
         micButton.accessibilityLabel = isRecording ? "停止" : "说话"
-    }
-}
 
-// MARK: - Embedded SwiftUI Turn Body (zero filler empty state)
-
-private struct ConversationTurnBodyView: View {
-    @Bindable var appState: AppState
-    let side: ConversationTurn.SpeakerSide
-
-    private var isRecordingThisSide: Bool {
-        appState.speechRecognizer.isRecording
-            && appState.speechRecognizer.activeTag == (side == .top ? "conv.top" : "conv.bottom")
+        guard self.turn != turn || self.isRecording != isRecording else { return }
+        let newTurn = self.turn?.id != turn?.id
+        self.turn = turn
+        self.isRecording = isRecording
+        renderTranscript()
+        if newTurn { transcript.setContentOffset(.zero, animated: false) }
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Spacer(minLength: 0)
-            if isRecordingThisSide {
-                Text("聆听中…")
-                    .font(.headline)
-                    .foregroundStyle(TersoTheme.danger)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else if let turn = appState.conversationTurns.last {
-                if turn.side == side {
-                    Text(turn.translatedText.isEmpty && turn.isStreaming ? "翻译中…" : turn.translatedText)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
-                    Text(turn.sourceText)
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    Text(turn.sourceText)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
-                    Text(turn.translatedText.isEmpty && turn.isStreaming ? "翻译中…" : turn.translatedText)
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(side == .top ? TersoTheme.cobalt : .primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+    private func renderTranscript() {
+        let content = NSMutableAttributedString(string: "")
+        if isRecording {
+            content.append(NSAttributedString(string: "聆听中…", attributes: [
+                .font: UIFont.preferredFont(forTextStyle: .body), .foregroundColor: UIColor.systemRed,
+            ]))
+        } else if let turn {
+            let translation = turn.isStreaming && turn.translatedText.isEmpty ? "翻译中…" : turn.translatedText
+            let secondary = turn.side == side ? translation : turn.sourceText
+            let primary = turn.side == side ? turn.sourceText : translation
+            if !secondary.isEmpty {
+                content.append(NSAttributedString(string: secondary + "\n", attributes: [
+                    .font: UIFont.preferredFont(forTextStyle: .footnote), .foregroundColor: UIColor.secondaryLabel,
+                ]))
             }
-            Spacer(minLength: 0)
+            content.append(NSAttributedString(string: primary, attributes: [
+                .font: UIFont.preferredFont(forTextStyle: .title2), .foregroundColor: UIColor.label,
+            ]))
         }
-        .textSelection(.enabled)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        transcript.attributedText = content
     }
 }
 
@@ -484,7 +363,7 @@ private final class ConversationTextInputViewController: UIViewController, UITex
     override func viewDidLoad() {
         super.viewDidLoad()
         title = language.displayName
-        view.backgroundColor = TersoTheme.uiPageBackground
+        view.backgroundColor = .systemBackground
 
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             title: "取消",
@@ -501,33 +380,30 @@ private final class ConversationTextInputViewController: UIViewController, UITex
         submitItem.isEnabled = false
         navigationItem.rightBarButtonItem = submitItem
 
-        let card = UIView()
-        card.backgroundColor = TersoTheme.uiCardSurface
-        card.layer.cornerRadius = 18
-        card.layer.cornerCurve = .continuous
-        card.translatesAutoresizingMaskIntoConstraints = false
-
         textView.delegate = self
-        textView.font = .systemFont(ofSize: 20, weight: .medium)
+        textView.font = .preferredFont(forTextStyle: .body)
+        textView.tintColor = nil
         textView.placeholderText = "输入文本"
         textView.locale = language.locale
         textView.autoSwitchKeyboardEnabled = autoSwitchKeyboard
         textView.accessibilityIdentifier = "terso.conversationTextInput"
         textView.translatesAutoresizingMaskIntoConstraints = false
 
-        card.addSubview(textView)
-        view.addSubview(card)
-
+        view.addSubview(textView)
         NSLayoutConstraint.activate([
-            card.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 16),
-            card.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            card.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-
-            textView.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
-            textView.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
-            textView.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
-            textView.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
+            textView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            textView.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
+            textView.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
+            textView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
         ])
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if textView.bounds.height > 0, textView.maxHeight != textView.bounds.height {
+            textView.maxHeight = textView.bounds.height
+            textView.updateScrollAndHeight()
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
