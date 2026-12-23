@@ -12,23 +12,44 @@ private func makePopUpButton(label: String, actions: [UIAction]) -> UIButton {
     return button
 }
 
+/// Native UIKit insetGrouped Settings screen with zero footers.
+/// Prioritizes official OAuth web sign-in (ChatGPT, OpenRouter) at the top,
+/// followed by automatic 3-engine routing settings (no tone control), currency rates, and system items.
 final class SettingsViewController: UITableViewController, UIAdaptivePresentationControllerDelegate {
     private enum Section: Int, CaseIterable {
-        case preferences = 0
-        case customModels = 1
-        case system = 2
-        case dataAndAbout = 3
-        case credit = 4
+        case aiAccounts = 0
+        case engineRouting = 1
+        case cameraAndRates = 2
+        case system = 3
+        case dataAndAbout = 4
+        case credit = 5
 
         var title: String? {
             switch self {
-            case .preferences: "偏好"
-            case .customModels: "自定义模型"
+            case .aiAccounts: "AI 账号"
+            case .engineRouting: "翻译引擎"
+            case .cameraAndRates: "相机与汇率"
             case .system: "系统"
             case .dataAndAbout: "数据与关于"
             case .credit: nil
             }
         }
+    }
+
+    private enum AccountRow {
+        case chatGPT
+        case openRouter
+        case openRouterTextModel
+        case openRouterVisionModel
+        case manualAPIKeys
+    }
+
+    private enum EngineRow {
+        case autoOrder
+        case preferredAI
+        case aiTimeout
+        case appleIntelligence
+        case usageNote
     }
 
     private let appState: AppState
@@ -39,6 +60,27 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         return "\(short) (\(build))"
+    }
+
+    private var accountRows: [AccountRow] {
+        var rows: [AccountRow] = [.chatGPT, .openRouter]
+        if appState.openRouterState.isConnected {
+            rows.append(.openRouterTextModel)
+            rows.append(.openRouterVisionModel)
+        }
+        rows.append(.manualAPIKeys)
+        return rows
+    }
+
+    private var engineRows: [EngineRow] {
+        var rows: [EngineRow] = [.autoOrder]
+        if appState.availableAIChannels.count >= 2 {
+            rows.append(.preferredAI)
+        }
+        rows.append(.aiTimeout)
+        rows.append(.appleIntelligence)
+        rows.append(.usageNote)
+        return rows
     }
 
     init(appState: AppState) {
@@ -66,6 +108,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "CreditCell")
 
         appState.refreshAppleIntelligenceAvailability()
+        appState.reloadOAuthStates()
         bindState()
     }
 
@@ -74,7 +117,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         if appState.shouldOpenAddModelInSettings, !didAutoPushAddModel {
             didAutoPushAddModel = true
             appState.shouldOpenAddModelInSettings = false
-            pushModelEditor(editing: nil)
+            pushManualModels(autoOpenAdd: true)
         }
     }
 
@@ -85,13 +128,20 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
     private func bindState() {
         observer.start { [weak self] in
             guard let self else { return }
-            _ = self.appState.defaultEngine
-            _ = self.appState.selectedTone
+            _ = self.appState.chatGPTState
+            _ = self.appState.openRouterState
+            _ = self.appState.openRouterTextModel
+            _ = self.appState.openRouterVisionModel
+            _ = self.appState.preferredAIChannel
+            _ = self.appState.aiTimeoutSeconds
             _ = self.appState.includeUsageNote
             _ = self.appState.autoSwitchKeyboard
             _ = self.appState.modelProfiles
             _ = self.appState.activeModelProfileID
             _ = self.appState.appleIntelligenceAvailability
+            _ = self.appState.preferredTargetCurrencyCode
+            _ = self.appState.exchangeRates
+            _ = self.appState.isRefreshingRates
             #if DEBUG
             _ = self.appState.debugFixtureEnabled
             #endif
@@ -104,9 +154,9 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         dismiss(animated: true)
     }
 
-    private func pushModelEditor(editing profile: ModelProfile?) {
-        let editor = ModelConfigEditorViewController(appState: appState, editingProfile: profile)
-        navigationController?.pushViewController(editor, animated: true)
+    private func pushManualModels(autoOpenAdd: Bool = false) {
+        let vc = ManualModelsListViewController(appState: appState, autoOpenAdd: autoOpenAdd)
+        navigationController?.pushViewController(vc, animated: true)
     }
 
     // MARK: - Table Data Source
@@ -122,20 +172,17 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         guard let sec = Section(rawValue: section) else { return 0 }
         switch sec {
-        case .preferences:
-            return 3
-        case .customModels:
-            return appState.modelProfiles.count + 1
+        case .aiAccounts: return accountRows.count
+        case .engineRouting: return engineRows.count
+        case .cameraAndRates: return 2
         case .system:
             #if DEBUG
-            return 4
+            return 3
             #else
-            return 3
+            return 2
             #endif
-        case .dataAndAbout:
-            return 3
-        case .credit:
-            return 1
+        case .dataAndAbout: return 3
+        case .credit: return 1
         }
     }
 
@@ -164,122 +211,16 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         cell.accessibilityTraits.remove(.selected)
 
         switch sec {
-        case .preferences:
-            switch indexPath.row {
-            case 0:
-                var config = cell.defaultContentConfiguration()
-                config.text = "默认引擎"
-                cell.contentConfiguration = config
-                cell.accessoryView = makePopUpButton(
-                    label: "默认引擎",
-                    actions: TranslationEngine.allCases.map { engine in
-                        UIAction(title: engine.displayName, state: engine == appState.defaultEngine ? .on : .off) { [weak self] _ in
-                            self?.appState.defaultEngine = engine
-                        }
-                    }
-                )
-            case 1:
-                var config = cell.defaultContentConfiguration()
-                config.text = "默认语气"
-                cell.contentConfiguration = config
-                cell.accessoryView = makePopUpButton(
-                    label: "默认语气",
-                    actions: TranslationTone.allCases.map { tone in
-                        UIAction(title: tone.displayName, state: tone == appState.selectedTone ? .on : .off) { [weak self] _ in
-                            self?.appState.selectedTone = tone
-                        }
-                    }
-                )
-            default:
-                var config = cell.defaultContentConfiguration()
-                config.text = "表达说明"
-                cell.contentConfiguration = config
-                let toggle = UISwitch()
-                toggle.isOn = appState.includeUsageNote
-                toggle.addTarget(self, action: #selector(usageNoteSwitchChanged(_:)), for: .valueChanged)
-                cell.accessoryView = toggle
-            }
-
-        case .customModels:
-            if indexPath.row < appState.modelProfiles.count {
-                let profile = appState.modelProfiles[indexPath.row]
-                var config = cell.defaultContentConfiguration()
-                config.text = profile.name
-                config.secondaryText = profile.subtitle
-                if appState.activeModelProfile?.id == profile.id {
-                    config.image = UIImage(systemName: "checkmark")
-                    cell.accessibilityTraits.insert(.selected)
-                }
-                cell.contentConfiguration = config
-                cell.selectionStyle = .default
-                cell.accessoryType = .detailButton
-            } else {
-                var config = cell.defaultContentConfiguration()
-                config.text = "添加模型"
-                config.textProperties.color = view.tintColor
-                config.image = UIImage(systemName: "plus.circle.fill")
-                config.imageProperties.tintColor = view.tintColor
-                cell.contentConfiguration = config
-                cell.selectionStyle = .default
-                cell.accessibilityIdentifier = "terso.addModelProfileButton"
-            }
-
+        case .aiAccounts:
+            configureAccountCell(cell, row: accountRows[indexPath.row])
+        case .engineRouting:
+            configureEngineCell(cell, row: engineRows[indexPath.row])
+        case .cameraAndRates:
+            configureCameraRateCell(cell, row: indexPath.row)
         case .system:
-            switch indexPath.row {
-            case 0:
-                var config = cell.defaultContentConfiguration()
-                config.text = "自动切键盘"
-                cell.contentConfiguration = config
-                let toggle = UISwitch()
-                toggle.isOn = appState.autoSwitchKeyboard
-                toggle.accessibilityIdentifier = "terso.autoSwitchKeyboardToggle"
-                toggle.addTarget(self, action: #selector(autoKeyboardSwitchChanged(_:)), for: .valueChanged)
-                cell.accessoryView = toggle
-            case 1:
-                var config = UIListContentConfiguration.valueCell()
-                config.text = "Apple 智能"
-                config.secondaryText = appState.appleIntelligenceAvailability.settingsStatusText
-                cell.contentConfiguration = config
-            case 2:
-                var config = cell.defaultContentConfiguration()
-                config.text = "离线语言包"
-                cell.contentConfiguration = config
-                cell.accessoryType = .disclosureIndicator
-                cell.selectionStyle = .default
-            default:
-                #if DEBUG
-                var config = cell.defaultContentConfiguration()
-                config.text = "模拟器演示"
-                cell.contentConfiguration = config
-                let toggle = UISwitch()
-                toggle.isOn = appState.debugFixtureEnabled
-                toggle.accessibilityIdentifier = "terso.debugFixtureToggle"
-                toggle.addTarget(self, action: #selector(debugFixtureSwitchChanged(_:)), for: .valueChanged)
-                cell.accessoryView = toggle
-                #endif
-            }
-
+            configureSystemCell(cell, row: indexPath.row)
         case .dataAndAbout:
-            switch indexPath.row {
-            case 0:
-                var config = cell.defaultContentConfiguration()
-                config.text = "清空历史"
-                config.textProperties.color = .systemRed
-                cell.contentConfiguration = config
-                cell.selectionStyle = .default
-            case 1:
-                var config = cell.defaultContentConfiguration()
-                config.text = "意见反馈"
-                cell.contentConfiguration = config
-                cell.accessoryType = .disclosureIndicator
-                cell.selectionStyle = .default
-            default:
-                var config = UIListContentConfiguration.valueCell()
-                config.text = "版本"
-                config.secondaryText = appVersionText
-                cell.contentConfiguration = config
-            }
-
+            configureDataCell(cell, row: indexPath.row)
         case .credit:
             break
         }
@@ -287,19 +228,305 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         return cell
     }
 
+    private func makeIconBadge(symbol: String, background: UIColor) -> UIImage? {
+        let size = CGSize(width: 28, height: 28)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { _ in
+            let rect = CGRect(origin: .zero, size: size)
+            let path = UIBezierPath(roundedRect: rect, cornerRadius: 7)
+            background.setFill()
+            path.fill()
+            let config = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+            if let img = UIImage(systemName: symbol, withConfiguration: config)?.withTintColor(.white, renderingMode: .alwaysOriginal) {
+                let drawRect = CGRect(
+                    x: (size.width - img.size.width) / 2,
+                    y: (size.height - img.size.height) / 2,
+                    width: img.size.width,
+                    height: img.size.height
+                )
+                img.draw(in: drawRect)
+            }
+        }
+    }
+
+    private func configureAccountCell(_ cell: UITableViewCell, row: AccountRow) {
+        switch row {
+        case .chatGPT:
+            var config = cell.defaultContentConfiguration()
+            config.image = makeIconBadge(symbol: "sparkles", background: UIColor(red: 16/255, green: 163/255, blue: 127/255, alpha: 1))
+            cell.selectionStyle = .default
+            cell.accessibilityIdentifier = "terso.chatGPTAuthRow"
+
+            switch appState.chatGPTState {
+            case .disconnected:
+                config.text = "使用 ChatGPT 登录"
+                cell.accessoryView = makeActionLabel("登录")
+            case .authenticating:
+                config.text = "正在登录…"
+                let spinner = UIActivityIndicatorView(style: .medium)
+                spinner.startAnimating()
+                cell.accessoryView = spinner
+                cell.selectionStyle = .none
+            case .connected(let subtitle):
+                config.text = "ChatGPT"
+                config.secondaryText = "● \(subtitle ?? "已登录")"
+                config.secondaryTextProperties.color = TersoTheme.uiTagPositiveText
+                cell.accessoryType = .disclosureIndicator
+            case .expired:
+                config.text = "ChatGPT"
+                config.secondaryText = "登录已过期"
+                config.secondaryTextProperties.color = TersoTheme.uiWarning
+                cell.accessoryView = makeActionLabel("登录")
+            }
+            cell.contentConfiguration = config
+
+        case .openRouter:
+            var config = cell.defaultContentConfiguration()
+            config.image = makeIconBadge(symbol: "wand.and.stars", background: TersoTheme.uiAccent)
+            cell.selectionStyle = .default
+            cell.accessibilityIdentifier = "terso.openRouterAuthRow"
+
+            switch appState.openRouterState {
+            case .disconnected:
+                config.text = "登录 OpenRouter"
+                config.secondaryText = "一键网页授权 · 可用 ChatGPT / Gemini / DeepSeek"
+                config.secondaryTextProperties.color = .secondaryLabel
+                config.secondaryTextProperties.font = .preferredFont(forTextStyle: .caption1)
+                cell.accessoryView = makeActionLabel("登录")
+            case .authenticating:
+                config.text = "正在登录…"
+                let spinner = UIActivityIndicatorView(style: .medium)
+                spinner.startAnimating()
+                cell.accessoryView = spinner
+                cell.selectionStyle = .none
+            case .connected(let subtitle):
+                config.text = "OpenRouter"
+                config.secondaryText = "● \(subtitle ?? "已登录")"
+                config.secondaryTextProperties.color = TersoTheme.uiTagPositiveText
+                cell.accessoryType = .disclosureIndicator
+            case .expired:
+                config.text = "OpenRouter"
+                config.secondaryText = "登录已过期"
+                config.secondaryTextProperties.color = TersoTheme.uiWarning
+                cell.accessoryView = makeActionLabel("登录")
+            }
+            cell.contentConfiguration = config
+
+        case .openRouterTextModel:
+            var config = cell.defaultContentConfiguration()
+            config.text = "文字模型"
+            cell.contentConfiguration = config
+            cell.accessoryView = makePopUpButton(
+                label: "文字模型",
+                actions: OpenRouterModelOption.textPresets.map { option in
+                    UIAction(title: option.displayName, state: option.id == appState.openRouterTextModel ? .on : .off) { [weak self] _ in
+                        self?.appState.openRouterTextModel = option.id
+                    }
+                }
+            )
+
+        case .openRouterVisionModel:
+            var config = cell.defaultContentConfiguration()
+            config.text = "识图模型"
+            cell.contentConfiguration = config
+            cell.accessoryView = makePopUpButton(
+                label: "识图模型",
+                actions: OpenRouterModelOption.visionPresets.map { option in
+                    UIAction(title: option.displayName, state: option.id == appState.openRouterVisionModel ? .on : .off) { [weak self] _ in
+                        self?.appState.openRouterVisionModel = option.id
+                    }
+                }
+            )
+
+        case .manualAPIKeys:
+            var config = UIListContentConfiguration.valueCell()
+            config.text = "手动配置 API 密钥"
+            config.secondaryText = appState.activeModelProfile?.name ?? "未配置"
+            cell.contentConfiguration = config
+            cell.accessoryType = .disclosureIndicator
+            cell.selectionStyle = .default
+            cell.accessibilityIdentifier = "terso.manualAPIKeysRow"
+        }
+    }
+
+    private func makeActionLabel(_ text: String) -> UILabel {
+        let label = UILabel()
+        label.text = text
+        label.font = .systemFont(ofSize: 15, weight: .semibold)
+        label.textColor = TersoTheme.uiAccent
+        label.sizeToFit()
+        return label
+    }
+
+    private func configureEngineCell(_ cell: UITableViewCell, row: EngineRow) {
+        switch row {
+        case .autoOrder:
+            var config = UIListContentConfiguration.valueCell()
+            config.text = "自动顺序"
+            config.secondaryText = "AI › Apple 智能 › 系统翻译"
+            cell.contentConfiguration = config
+
+        case .preferredAI:
+            var config = cell.defaultContentConfiguration()
+            config.text = "优先 AI"
+            cell.contentConfiguration = config
+            let channels = appState.availableAIChannels
+            cell.accessoryView = makePopUpButton(
+                label: "优先 AI",
+                actions: channels.map { channel in
+                    let title: String
+                    if channel == .manualProfile, let name = appState.activeModelProfile?.name {
+                        title = name
+                    } else {
+                        title = channel.displayName
+                    }
+                    return UIAction(title: title, state: channel == appState.preferredAIChannel ? .on : .off) { [weak self] _ in
+                        self?.appState.preferredAIChannel = channel
+                    }
+                }
+            )
+
+        case .aiTimeout:
+            var config = cell.defaultContentConfiguration()
+            config.text = "AI 超时切换"
+            cell.contentConfiguration = config
+            cell.accessoryView = makePopUpButton(
+                label: "AI 超时切换",
+                actions: AITimeoutOption.allCases.map { option in
+                    UIAction(
+                        title: option.displayName,
+                        state: abs(option.rawValue - appState.aiTimeoutSeconds) < 0.05 ? .on : .off
+                    ) { [weak self] _ in
+                        self?.appState.aiTimeoutSeconds = option.rawValue
+                    }
+                }
+            )
+
+        case .appleIntelligence:
+            var config = UIListContentConfiguration.valueCell()
+            config.text = "Apple 智能"
+            config.secondaryText = appState.appleIntelligenceAvailability.settingsStatusText
+            cell.contentConfiguration = config
+
+        case .usageNote:
+            var config = cell.defaultContentConfiguration()
+            config.text = "表达说明"
+            cell.contentConfiguration = config
+            let toggle = UISwitch()
+            toggle.isOn = appState.includeUsageNote
+            toggle.addTarget(self, action: #selector(usageNoteSwitchChanged(_:)), for: .valueChanged)
+            cell.accessoryView = toggle
+        }
+    }
+
+    private func configureCameraRateCell(_ cell: UITableViewCell, row: Int) {
+        if row == 0 {
+            var config = cell.defaultContentConfiguration()
+            config.text = "换算币种"
+            cell.contentConfiguration = config
+            var actions: [UIAction] = [
+                UIAction(title: "自动匹配目标语言", state: appState.preferredTargetCurrencyCode == nil ? .on : .off) { [weak self] _ in
+                    self?.appState.preferredTargetCurrencyCode = nil
+                },
+            ]
+            actions.append(contentsOf: CurrencyInfo.supported.map { info in
+                UIAction(title: info.menuTitle, state: appState.preferredTargetCurrencyCode == info.code ? .on : .off) { [weak self] _ in
+                    self?.appState.preferredTargetCurrencyCode = info.code
+                }
+            })
+            cell.accessoryView = makePopUpButton(label: "换算币种", actions: actions)
+        } else {
+            var config = UIListContentConfiguration.valueCell()
+            config.text = "汇率更新"
+            if appState.isRefreshingRates {
+                config.secondaryText = "更新中…"
+            } else if let rates = appState.exchangeRates {
+                config.secondaryText = rates.shortUpdateTime
+            } else {
+                config.secondaryText = "未更新"
+            }
+            cell.contentConfiguration = config
+            cell.selectionStyle = .default
+        }
+    }
+
+    private func configureSystemCell(_ cell: UITableViewCell, row: Int) {
+        switch row {
+        case 0:
+            var config = cell.defaultContentConfiguration()
+            config.text = "自动切键盘"
+            cell.contentConfiguration = config
+            let toggle = UISwitch()
+            toggle.isOn = appState.autoSwitchKeyboard
+            toggle.accessibilityIdentifier = "terso.autoSwitchKeyboardToggle"
+            toggle.addTarget(self, action: #selector(autoKeyboardSwitchChanged(_:)), for: .valueChanged)
+            cell.accessoryView = toggle
+        case 1:
+            var config = cell.defaultContentConfiguration()
+            config.text = "离线语言包"
+            cell.contentConfiguration = config
+            cell.accessoryType = .disclosureIndicator
+            cell.selectionStyle = .default
+        default:
+            #if DEBUG
+            var config = cell.defaultContentConfiguration()
+            config.text = "模拟器演示"
+            cell.contentConfiguration = config
+            let toggle = UISwitch()
+            toggle.isOn = appState.debugFixtureEnabled
+            toggle.accessibilityIdentifier = "terso.debugFixtureToggle"
+            toggle.addTarget(self, action: #selector(debugFixtureSwitchChanged(_:)), for: .valueChanged)
+            cell.accessoryView = toggle
+            #endif
+        }
+    }
+
+    private func configureDataCell(_ cell: UITableViewCell, row: Int) {
+        switch row {
+        case 0:
+            var config = cell.defaultContentConfiguration()
+            config.text = "清空历史"
+            config.textProperties.color = .systemRed
+            cell.contentConfiguration = config
+            cell.selectionStyle = .default
+        case 1:
+            var config = cell.defaultContentConfiguration()
+            config.text = "意见反馈"
+            cell.contentConfiguration = config
+            cell.accessoryType = .disclosureIndicator
+            cell.selectionStyle = .default
+        default:
+            var config = UIListContentConfiguration.valueCell()
+            config.text = "版本"
+            config.secondaryText = appVersionText
+            cell.contentConfiguration = config
+        }
+    }
+
+    // MARK: - Selection Handling
+
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
         guard let sec = Section(rawValue: indexPath.section) else { return }
 
         switch sec {
-        case .customModels:
-            if indexPath.row < appState.modelProfiles.count {
-                appState.selectModelProfile(appState.modelProfiles[indexPath.row])
-            } else {
-                pushModelEditor(editing: nil)
+        case .aiAccounts:
+            switch accountRows[indexPath.row] {
+            case .chatGPT:
+                handleChatGPTTapped()
+            case .openRouter:
+                handleOpenRouterTapped()
+            case .manualAPIKeys:
+                pushManualModels()
+            case .openRouterTextModel, .openRouterVisionModel:
+                break
+            }
+        case .cameraAndRates:
+            if indexPath.row == 1 {
+                appState.refreshExchangeRatesIfNeeded(force: true)
             }
         case .system:
-            if indexPath.row == 2 {
+            if indexPath.row == 1 {
                 appState.openSystemSettings()
             }
         case .dataAndAbout:
@@ -314,26 +541,85 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         }
     }
 
-    override func tableView(_ tableView: UITableView, canEditRowAt indexPath: IndexPath) -> Bool {
-        Section(rawValue: indexPath.section) == .customModels && indexPath.row < appState.modelProfiles.count
+    private func handleChatGPTTapped() {
+        switch appState.chatGPTState {
+        case .authenticating:
+            return
+        case .connected:
+            let alert = UIAlertController(title: "退出 ChatGPT？", message: nil, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "退出登录", style: .destructive) { [weak self] _ in
+                self?.appState.signOutChatGPT()
+            })
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+            present(alert, animated: true)
+        case .disconnected, .expired:
+            startChatGPTLogin()
+        }
     }
 
-    override func tableView(
-        _ tableView: UITableView,
-        commit editingStyle: UITableViewCell.EditingStyle,
-        forRowAt indexPath: IndexPath
-    ) {
-        guard editingStyle == .delete,
-              Section(rawValue: indexPath.section) == .customModels,
-              indexPath.row < appState.modelProfiles.count
-        else { return }
-        appState.deleteModelProfile(appState.modelProfiles[indexPath.row])
+    private func startChatGPTLogin() {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.appState.signInWithChatGPT(anchor: self.view.window)
+            } catch let error as OAuthError {
+                self.presentOAuthErrorAlert(error, retryAction: { [weak self] in self?.startChatGPTLogin() })
+            } catch {
+                self.presentOAuthErrorAlert(.networkOrExpired(error.localizedDescription), retryAction: { [weak self] in self?.startChatGPTLogin() })
+            }
+        }
     }
 
-    override func tableView(_ tableView: UITableView, accessoryButtonTappedForRowWith indexPath: IndexPath) {
-        guard Section(rawValue: indexPath.section) == .customModels,
-              appState.modelProfiles.indices.contains(indexPath.row) else { return }
-        pushModelEditor(editing: appState.modelProfiles[indexPath.row])
+    private func handleOpenRouterTapped() {
+        switch appState.openRouterState {
+        case .authenticating:
+            return
+        case .connected:
+            let alert = UIAlertController(title: "退出 OpenRouter？", message: nil, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "退出登录", style: .destructive) { [weak self] _ in
+                self?.appState.signOutOpenRouter()
+            })
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+            present(alert, animated: true)
+        case .disconnected, .expired:
+            startOpenRouterLogin()
+        }
+    }
+
+    private func startOpenRouterLogin() {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.appState.signInWithOpenRouter(anchor: self.view.window)
+            } catch let error as OAuthError {
+                self.presentOAuthErrorAlert(error, retryAction: { [weak self] in self?.startOpenRouterLogin() })
+            } catch {
+                self.presentOAuthErrorAlert(.networkOrExpired(error.localizedDescription), retryAction: { [weak self] in self?.startOpenRouterLogin() })
+            }
+        }
+    }
+
+    private func presentOAuthErrorAlert(_ error: OAuthError, retryAction: @escaping () -> Void) {
+        guard error != .userCancelled else { return }
+        let alert = UIAlertController(title: error.alertTitle, message: error.errorDescription, preferredStyle: .alert)
+        switch error {
+        case .chatGPTRegistrationRestricted, .chatGPTRegionUnavailable:
+            alert.addAction(UIAlertAction(title: "登录 OpenRouter", style: .default) { [weak self] _ in
+                self?.startOpenRouterLogin()
+            })
+            alert.addAction(UIAlertAction(title: "手动配置密钥", style: .default) { [weak self] _ in
+                self?.pushManualModels(autoOpenAdd: true)
+            })
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        case .networkOrExpired:
+            alert.addAction(UIAlertAction(title: "重试", style: .default) { _ in
+                retryAction()
+            })
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        case .userCancelled:
+            return
+        }
+        present(alert, animated: true)
     }
 
     private func confirmClearHistory() {
@@ -360,6 +646,113 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
     #endif
 }
 
+// MARK: - Secondary Page: Manual API Key Configurations
+
+final class ManualModelsListViewController: UITableViewController {
+    private let appState: AppState
+    private let observer = StateObserver()
+    private var autoOpenAdd: Bool
+
+    init(appState: AppState, autoOpenAdd: Bool = false) {
+        self.appState = appState
+        self.autoOpenAdd = autoOpenAdd
+        super.init(style: .insetGrouped)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "手动配置 API 密钥"
+        navigationItem.largeTitleDisplayMode = .never
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "ModelCell")
+
+        observer.start { [weak self] in
+            guard let self else { return }
+            _ = self.appState.modelProfiles
+            _ = self.appState.activeModelProfileID
+            self.tableView.reloadData()
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if autoOpenAdd {
+            autoOpenAdd = false
+            pushEditor(editing: nil)
+        }
+    }
+
+    private func pushEditor(editing profile: ModelProfile?) {
+        let editor = ModelConfigEditorViewController(appState: appState, editingProfile: profile)
+        navigationController?.pushViewController(editor, animated: true)
+    }
+
+    override func numberOfSections(in tableView: UITableView) -> Int { 1 }
+
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        appState.modelProfiles.count + 1
+    }
+
+    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(withIdentifier: "ModelCell", for: indexPath)
+        cell.accessoryType = .none
+        cell.accessibilityTraits.remove(.selected)
+
+        if indexPath.row < appState.modelProfiles.count {
+            let profile = appState.modelProfiles[indexPath.row]
+            var config = cell.defaultContentConfiguration()
+            config.text = profile.name
+            config.secondaryText = profile.subtitle
+            if appState.activeModelProfile?.id == profile.id {
+                config.image = UIImage(systemName: "checkmark")
+                cell.accessibilityTraits.insert(.selected)
+            }
+            cell.contentConfiguration = config
+            cell.accessoryType = .detailButton
+        } else {
+            var config = cell.defaultContentConfiguration()
+            config.text = "添加模型"
+            config.textProperties.color = view.tintColor
+            config.image = UIImage(systemName: "plus.circle.fill")
+            config.imageProperties.tintColor = view.tintColor
+            cell.contentConfiguration = config
+            cell.accessibilityIdentifier = "terso.addModelProfileButton"
+        }
+        return cell
+    }
+
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        if indexPath.row < appState.modelProfiles.count {
+            appState.selectModelProfile(appState.modelProfiles[indexPath.row])
+        } else {
+            pushEditor(editing: nil)
+        }
+    }
+
+    override func tableView(_ tableView: UITableView, accessoryButtonTappedForRowWith indexPath: IndexPath) {
+        guard appState.modelProfiles.indices.contains(indexPath.row) else { return }
+        pushEditor(editing: appState.modelProfiles[indexPath.row])
+    }
+
+    override func tableView(_ tableView: UITableView, canEditRowAt indexPath: IndexPath) -> Bool {
+        indexPath.row < appState.modelProfiles.count
+    }
+
+    override func tableView(
+        _ tableView: UITableView,
+        commit editingStyle: UITableViewCell.EditingStyle,
+        forRowAt indexPath: IndexPath
+    ) {
+        guard editingStyle == .delete, indexPath.row < appState.modelProfiles.count else { return }
+        appState.deleteModelProfile(appState.modelProfiles[indexPath.row])
+    }
+}
+
 // MARK: - Native UIKit Model Configuration Editor (Zero Footers)
 
 final class ModelConfigEditorViewController: UITableViewController {
@@ -370,6 +763,7 @@ final class ModelConfigEditorViewController: UITableViewController {
     private var name: String
     private var baseURL: String
     private var modelName: String
+    private var visionModelName: String
     private var apiKey: String
     private var revealKey = false
     private var testResult: ConnectionTestResult = .idle
@@ -378,6 +772,7 @@ final class ModelConfigEditorViewController: UITableViewController {
     private let nameField = UITextField()
     private let urlField = UITextField()
     private let modelField = UITextField()
+    private let visionField = UITextField()
     private let keyField = UITextField()
     private let revealButton = UIButton(type: .system)
     private var saveItem: UIBarButtonItem!
@@ -390,12 +785,14 @@ final class ModelConfigEditorViewController: UITableViewController {
             self.name = profile.name
             self.baseURL = profile.baseURL
             self.modelName = profile.modelName
+            self.visionModelName = profile.visionModelName ?? ""
             self.apiKey = appState.keychain.loadKey(for: profile.id) ?? ""
         } else {
-            self.preset = .deepSeek
-            self.name = ModelPreset.deepSeek.defaultProfileName
-            self.baseURL = ModelPreset.deepSeek.defaultBaseURL
-            self.modelName = ModelPreset.deepSeek.defaultModelName
+            self.preset = .openAI
+            self.name = ModelPreset.openAI.defaultProfileName
+            self.baseURL = ModelPreset.openAI.defaultBaseURL
+            self.modelName = ModelPreset.openAI.defaultModelName
+            self.visionModelName = ModelPreset.openAI.defaultVisionModelName
             self.apiKey = ""
         }
         super.init(style: .insetGrouped)
@@ -454,6 +851,15 @@ final class ModelConfigEditorViewController: UITableViewController {
         modelField.accessibilityIdentifier = "terso.modelIDField"
         modelField.addTarget(self, action: #selector(fieldsChanged), for: .editingChanged)
 
+        visionField.placeholder = "选填，默认同上"
+        visionField.text = visionModelName
+        visionField.textAlignment = .right
+        visionField.autocapitalizationType = .none
+        visionField.autocorrectionType = .no
+        visionField.font = .monospacedSystemFont(ofSize: 15, weight: .regular)
+        visionField.accessibilityIdentifier = "terso.visionModelIDField"
+        visionField.addTarget(self, action: #selector(fieldsChanged), for: .editingChanged)
+
         keyField.placeholder = "API 密钥"
         keyField.text = apiKey
         keyField.textAlignment = .right
@@ -475,8 +881,10 @@ final class ModelConfigEditorViewController: UITableViewController {
         if newPreset != .custom {
             baseURL = newPreset.defaultBaseURL
             modelName = newPreset.defaultModelName
+            visionModelName = newPreset.defaultVisionModelName
             urlField.text = baseURL
             modelField.text = modelName
+            visionField.text = visionModelName
             if editingProfile == nil {
                 name = newPreset.defaultProfileName
                 nameField.text = name
@@ -501,6 +909,7 @@ final class ModelConfigEditorViewController: UITableViewController {
         name = nameField.text ?? ""
         baseURL = urlField.text ?? ""
         modelName = modelField.text ?? ""
+        visionModelName = visionField.text ?? ""
         apiKey = keyField.text ?? ""
         let wasEnabled = saveItem.isEnabled
         updateSaveEnabled()
@@ -516,12 +925,14 @@ final class ModelConfigEditorViewController: UITableViewController {
     }
 
     @objc private func saveTapped() {
+        let trimmedVision = visionModelName.trimmingCharacters(in: .whitespacesAndNewlines)
         let profile = ModelProfile(
             id: editingProfile?.id ?? UUID(),
             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
             preset: preset,
             baseURL: baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
             modelName: modelName.trimmingCharacters(in: .whitespacesAndNewlines),
+            visionModelName: trimmedVision.isEmpty ? nil : trimmedVision,
             createdAt: editingProfile?.createdAt ?? .now
         )
         do {
@@ -556,17 +967,14 @@ final class ModelConfigEditorViewController: UITableViewController {
     // MARK: - Table Data Source
 
     override func numberOfSections(in tableView: UITableView) -> Int {
-        var count = 2 // Fields + Test Connection
+        var count = 2
         if saveError != nil { count += 1 }
         if editingProfile != nil { count += 1 }
         return count
     }
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        switch section {
-        case 0: 5
-        default: 1
-        }
+        section == 0 ? 6 : 1
     }
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
@@ -586,7 +994,8 @@ final class ModelConfigEditorViewController: UITableViewController {
                 return cell
             case 1: return makeFieldCell(title: "名称", field: nameField)
             case 2: return makeFieldCell(title: "接口地址", field: urlField)
-            case 3: return makeFieldCell(title: "模型", field: modelField)
+            case 3: return makeFieldCell(title: "文字模型", field: modelField)
+            case 4: return makeFieldCell(title: "识图模型", field: visionField)
             default: return makeFieldCell(title: "访问密钥", field: keyField, trailing: revealButton)
             }
         }

@@ -2,18 +2,71 @@ import SwiftUI
 import UIKit
 
 enum TersoTheme {
-    // MARK: - UIKit Adaptive Colors
+    // MARK: - UIKit Adaptive Colors (Quiet Paper & Ink + Steel Teal)
 
-    static let uiCobalt = UIColor { traits in
+    static let uiAccent = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 94/255, green: 144/255, blue: 224/255, alpha: 1) // #5E90E0
-            : UIColor(red: 46/255, green: 95/255, blue: 168/255, alpha: 1)  // #2E5FA8
+            ? UIColor(red: 58/255, green: 196/255, blue: 216/255, alpha: 1) // #3AC4D8
+            : UIColor(red: 44/255, green: 110/255, blue: 133/255, alpha: 1) // #2C6E85
     }
 
-    static let uiCobaltSoft = UIColor { traits in
+    /// Backwards-compatible alias used across existing views.
+    static let uiCobalt = uiAccent
+
+    static let uiAccentSoft = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 94/255, green: 144/255, blue: 224/255, alpha: 0.18)
-            : UIColor(red: 46/255, green: 95/255, blue: 168/255, alpha: 0.11)
+            ? UIColor(red: 58/255, green: 196/255, blue: 216/255, alpha: 0.16)
+            : UIColor(red: 44/255, green: 110/255, blue: 133/255, alpha: 0.12)
+    }
+
+    static let uiCobaltSoft = uiAccentSoft
+
+    static let uiTargetPlaceholder = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 58/255, green: 196/255, blue: 216/255, alpha: 0.36)
+            : UIColor(red: 44/255, green: 110/255, blue: 133/255, alpha: 0.36)
+    }
+
+    static let uiSwapButtonBackground = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 10/255, green: 10/255, blue: 10/255, alpha: 1)
+            : UIColor(red: 242/255, green: 242/255, blue: 247/255, alpha: 1)
+    }
+
+    static let uiSwapButtonBorder = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(white: 1, alpha: 0.10)
+            : UIColor.separator
+    }
+
+    static let uiTagWarningText = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 255/255, green: 179/255, blue: 64/255, alpha: 1) // #FFB340
+            : UIColor(red: 179/255, green: 75/255, blue: 18/255, alpha: 1)  // #B34B12
+    }
+
+    static let uiTagWarningFill = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 255/255, green: 159/255, blue: 10/255, alpha: 0.16)
+            : UIColor(red: 217/255, green: 107/255, blue: 39/255, alpha: 0.12)
+    }
+
+    static let uiTagPositiveText = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 50/255, green: 215/255, blue: 75/255, alpha: 1)  // #32D74B
+            : UIColor(red: 37/255, green: 115/255, blue: 71/255, alpha: 1)  // #257347
+    }
+
+    static let uiTagPositiveFill = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 50/255, green: 215/255, blue: 75/255, alpha: 0.16)
+            : UIColor(red: 46/255, green: 125/255, blue: 79/255, alpha: 0.12)
+    }
+
+    static let uiOrderCardPaper = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 17/255, green: 18/255, blue: 20/255, alpha: 1)    // #111214
+            : UIColor(red: 250/255, green: 249/255, blue: 246/255, alpha: 1) // #FAF9F6
     }
 
     static let uiEngineAppleAI = UIColor { traits in
@@ -22,13 +75,8 @@ enum TersoTheme {
             : UIColor(red: 110/255, green: 92/255, blue: 230/255, alpha: 1)
     }
 
-    static let uiEngineSystem = UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 48/255, green: 209/255, blue: 88/255, alpha: 1)
-            : UIColor(red: 30/255, green: 142/255, blue: 90/255, alpha: 1)
-    }
-
-    static let uiEngineCustom = uiCobalt
+    static let uiEngineSystem = uiTagPositiveText
+    static let uiEngineCustom = uiAccent
 
     static let uiWarning = UIColor { traits in
         traits.userInterfaceStyle == .dark
@@ -58,11 +106,21 @@ enum TersoTheme {
 
     // MARK: - SwiftUI Adaptive Colors
 
-    static let cobalt = Color(uiColor: uiCobalt)
-    static let cobaltSoft = Color(uiColor: uiCobaltSoft)
+    static let accent = Color(uiColor: uiAccent)
+    static let cobalt = accent
+    static let accentSoft = Color(uiColor: uiAccentSoft)
+    static let cobaltSoft = accentSoft
+    static let targetPlaceholder = Color(uiColor: uiTargetPlaceholder)
+    static let swapButtonBackground = Color(uiColor: uiSwapButtonBackground)
+    static let swapButtonBorder = Color(uiColor: uiSwapButtonBorder)
+    static let tagWarningText = Color(uiColor: uiTagWarningText)
+    static let tagWarningFill = Color(uiColor: uiTagWarningFill)
+    static let tagPositiveText = Color(uiColor: uiTagPositiveText)
+    static let tagPositiveFill = Color(uiColor: uiTagPositiveFill)
+    static let orderCardPaper = Color(uiColor: uiOrderCardPaper)
     static let engineAppleAI = Color(uiColor: uiEngineAppleAI)
     static let engineSystem = Color(uiColor: uiEngineSystem)
-    static let engineCustom = cobalt
+    static let engineCustom = accent
     static let warning = Color(uiColor: uiWarning)
     static let danger = Color(uiColor: uiDanger)
     static let favoriteGold = Color(uiColor: uiFavoriteGold)
@@ -73,7 +131,7 @@ enum TersoTheme {
     // MARK: - Metrics
 
     static let horizontalPadding: CGFloat = 16
-    static let mainCardRadius: CGFloat = 24
+    static let mainCardRadius: CGFloat = 28
     static let groupCardRadius: CGFloat = 20
     static let nestedCardRadius: CGFloat = 16
 }

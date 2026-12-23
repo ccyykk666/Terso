@@ -31,6 +31,66 @@ struct TranslationLanguage: Identifiable, Hashable, Codable, Sendable {
         return prefixes.contains { code.hasPrefix($0) }
     }
 
+    /// Localized input placeholder matching copy-v3.md for both source and target boxes.
+    var inputPlaceholder: String {
+        switch code {
+        case "zh-Hans": "输入文本"
+        case "zh-Hant": "輸入文字"
+        case "en-US": "Enter text"
+        case "ja-JP": "テキストを入力"
+        case "ko-KR": "텍스트 입력"
+        case "vi-VN": "Nhập văn bản"
+        case "fr-FR": "Saisir du texte"
+        case "de-DE": "Text eingeben"
+        case "es-ES": "Introducir texto"
+        case "it-IT": "Inserisci testo"
+        case "pt-BR": "Digite o texto"
+        case "ru-RU": "Введите текст"
+        case "ar-SA": "أدخل النص"
+        case "th-TH": "ป้อนข้อความ"
+        case "id-ID": "Masukkan teks"
+        default: "输入文本"
+        }
+    }
+
+    /// Default currency code associated with this language for menu price conversion.
+    var defaultCurrencyCode: String {
+        switch code {
+        case "zh-Hans": "CNY"
+        case "zh-Hant": "TWD"
+        case "en-US": "USD"
+        case "ja-JP": "JPY"
+        case "ko-KR": "KRW"
+        case "fr-FR", "de-DE", "es-ES", "it-IT": "EUR"
+        case "th-TH": "THB"
+        case "vi-VN": "VND"
+        case "id-ID": "IDR"
+        case "pt-BR": "BRL"
+        case "ru-RU": "RUB"
+        case "ar-SA": "SAR"
+        case "tr-TR": "TRY"
+        case "hi-IN": "INR"
+        default: "USD"
+        }
+    }
+
+    /// Polite opening sentence shown at the top of the full-screen staff order card.
+    var staffOrderOpeningPhrase: String? {
+        switch code {
+        case "ja-JP": "こちらをお願いします"
+        case "en-US": "I'd like to order:"
+        case "ko-KR": "이것들로 주문할게요"
+        case "th-TH": "ขอสั่งตามนี้ครับ/ค่ะ"
+        case "fr-FR": "Je voudrais commander :"
+        case "de-DE": "Ich möchte gern bestellen:"
+        case "es-ES": "Quisiera pedir:"
+        case "it-IT": "Vorrei ordinare:"
+        case "vi-VN": "Tôi muốn gọi món này:"
+        case "zh-Hans", "zh-Hant": "请给我点这些："
+        default: nil
+        }
+    }
+
     static let autoDetect = TranslationLanguage(
         code: "auto",
         displayName: "自动检测",

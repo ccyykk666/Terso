@@ -1,9 +1,7 @@
 import Foundation
 
-/// Pure parser for streaming OpenAI SSE payloads and structured translation sections.
+/// Pure parser for streaming OpenAI Chat Completions & Responses SSE payloads and structured translation sections.
 nonisolated enum CustomModelParser {
-    /// Extracts incremental text delta from one SSE `data:` line.
-    /// Returns `.done` on `[DONE]`, `.delta(text)` when content is present, or `.ignore` for empty/keepalive frames.
     enum SSEEvent: Equatable, Sendable {
         case delta(String)
         case done
@@ -16,8 +14,24 @@ nonisolated enum CustomModelParser {
         let payload = line.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines)
         if payload == "[DONE]" { return .done }
         guard let data = payload.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let choices = json["choices"] as? [[String: Any]],
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return .ignore
+        }
+
+        // OpenAI Responses API streaming events
+        if let type = json["type"] as? String {
+            if type == "response.output_text.delta", let delta = json["delta"] as? String {
+                return delta.isEmpty ? .ignore : .delta(delta)
+            }
+            if type == "response.completed" {
+                return .done
+            }
+            return .ignore
+        }
+
+        // OpenAI Chat Completions streaming events
+        guard let choices = json["choices"] as? [[String: Any]],
               let first = choices.first
         else {
             return .ignore
@@ -35,7 +49,6 @@ nonisolated enum CustomModelParser {
     static func parseSections(_ accumulated: String, isStreaming: Bool) -> TranslationOutput {
         var working = accumulated
         if isStreaming {
-            // Hide incomplete trailing tag prefixes like "[PR" or "[NOT" while streaming.
             for prefix in ["[PRON]", "[NOTE]"] {
                 for len in stride(from: prefix.count - 1, through: 1, by: -1) {
                     let partial = String(prefix.prefix(len))
@@ -110,9 +123,30 @@ nonisolated enum CustomModelParser {
         }
         return URL(string: trimmed + "/chat/completions")
     }
+
+    static func extractResponsesAPIText(from json: [String: Any]) -> String? {
+        if let direct = json["output_text"] as? String, !direct.isEmpty {
+            return direct
+        }
+        if let outputs = json["output"] as? [[String: Any]] {
+            var chunks: [String] = []
+            for item in outputs {
+                if let content = item["content"] as? [[String: Any]] {
+                    for part in content {
+                        if let text = part["text"] as? String {
+                            chunks.append(text)
+                        }
+                    }
+                }
+            }
+            let joined = chunks.joined()
+            if !joined.isEmpty { return joined }
+        }
+        return nil
+    }
 }
 
-/// Direct on-device client for OpenAI Chat Completions compatible endpoints with SSE streaming.
+/// Direct on-device client for OpenAI Chat Completions and OpenAI Responses API endpoints with SSE streaming.
 nonisolated struct CustomModelService: Sendable {
     private let session: URLSession
 
@@ -124,28 +158,16 @@ nonisolated struct CustomModelService: Sendable {
         text: String,
         source: TranslationLanguage,
         target: TranslationLanguage,
-        tone: TranslationTone,
         includeUsageNote: Bool,
-        profile: ModelProfile,
-        apiKey: String
+        credential: ResolvedAICredential
     ) -> AsyncThrowingStream<TranslationOutput, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    guard let endpoint = CustomModelParser.chatCompletionsURL(from: profile.baseURL) else {
-                        throw TranslationFailure.notFound
-                    }
-                    let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmedKey = credential.bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmedKey.isEmpty else {
                         throw TranslationFailure.unauthorized
                     }
-
-                    var request = URLRequest(url: endpoint)
-                    request.httpMethod = "POST"
-                    request.timeoutInterval = 45
-                    request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
-                    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
 
                     let sourceClause = source.isAutoDetect
                         ? "Detect the source language automatically"
@@ -160,19 +182,49 @@ nonisolated struct CustomModelService: Sendable {
                     }
 
                     let systemPrompt = """
-                    You are Terso, a concise and idiomatic translator. \(sourceClause) and translate into \(target.englishName). \(tone.promptInstruction) \(formatRules)
+                    You are Terso, a concise and idiomatic translator. \(sourceClause) and translate into \(target.englishName) using natural, idiomatic phrasing. \(formatRules)
                     """
 
-                    let payload: [String: Any] = [
-                        "model": profile.modelName.trimmingCharacters(in: .whitespacesAndNewlines),
-                        "stream": true,
-                        "temperature": 0.3,
-                        "messages": [
-                            ["role": "system", "content": systemPrompt],
-                            ["role": "user", "content": text],
-                        ],
-                    ]
-                    request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+                    var request: URLRequest
+                    switch credential.transport {
+                    case .openAIChatCompletions(let baseURL):
+                        guard let endpoint = CustomModelParser.chatCompletionsURL(from: baseURL) else {
+                            throw TranslationFailure.notFound
+                        }
+                        request = URLRequest(url: endpoint)
+                        let payload: [String: Any] = [
+                            "model": credential.textModel.trimmingCharacters(in: .whitespacesAndNewlines),
+                            "stream": true,
+                            "temperature": 0.3,
+                            "messages": [
+                                ["role": "system", "content": systemPrompt],
+                                ["role": "user", "content": text],
+                            ],
+                        ]
+                        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+                    case .openAIResponsesAPI:
+                        guard let endpoint = URL(string: "https://api.openai.com/v1/responses") else {
+                            throw TranslationFailure.notFound
+                        }
+                        request = URLRequest(url: endpoint)
+                        let payload: [String: Any] = [
+                            "model": credential.textModel.trimmingCharacters(in: .whitespacesAndNewlines),
+                            "stream": true,
+                            "instructions": systemPrompt,
+                            "input": text,
+                        ]
+                        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+                    }
+
+                    request.httpMethod = "POST"
+                    request.timeoutInterval = 35
+                    request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+                    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                    for (header, value) in credential.extraHeaders {
+                        request.setValue(value, forHTTPHeaderField: header)
+                    }
 
                     let (bytes, response) = try await session.bytes(for: request)
                     guard let http = response as? HTTPURLResponse else {
@@ -192,15 +244,21 @@ nonisolated struct CustomModelService: Sendable {
                             try Task.checkCancellation()
                             rawBuffer.append(byte)
                         }
-                        if let json = try? JSONSerialization.jsonObject(with: rawBuffer) as? [String: Any],
-                           let choices = json["choices"] as? [[String: Any]],
-                           let message = choices.first?["message"] as? [String: Any],
-                           let content = message["content"] as? String,
-                           !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            let parsed = CustomModelParser.parseSections(content, isStreaming: false)
-                            continuation.yield(parsed)
-                            continuation.finish()
-                            return
+                        if let json = try? JSONSerialization.jsonObject(with: rawBuffer) as? [String: Any] {
+                            let content: String?
+                            if let choices = json["choices"] as? [[String: Any]],
+                               let message = choices.first?["message"] as? [String: Any],
+                               let msgText = message["content"] as? String {
+                                content = msgText
+                            } else {
+                                content = CustomModelParser.extractResponsesAPIText(from: json)
+                            }
+                            if let content, !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                let parsed = CustomModelParser.parseSections(content, isStreaming: false)
+                                continuation.yield(parsed)
+                                continuation.finish()
+                                return
+                            }
                         }
                         throw TranslationFailure.incompatibleResponse
                     }

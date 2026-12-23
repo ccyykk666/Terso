@@ -1,14 +1,19 @@
-import UIKit
 import Foundation
 import Testing
+import UIKit
 @testable import Terso
 
 @Suite("Terso Core Tests")
 struct TersoTests {
-    @Test("SSE parser extracts deltas, handles DONE, and ignores keepalives")
+    @Test("SSE parser handles Chat Completions, Responses API, DONE, and keepalives")
     func sseLineParsing() {
-        let deltaLine = #"data: {"choices":[{"delta":{"content":"少し作業"}}]}"#
-        #expect(CustomModelParser.parseSSELine(deltaLine) == .delta("少し作業"))
+        let chatDelta = #"data: {"choices":[{"delta":{"content":"少し作業"}}]}"#
+        #expect(CustomModelParser.parseSSELine(chatDelta) == .delta("少し作業"))
+
+        let responsesDelta = #"data: {"type":"response.output_text.delta","delta":"Hello"}"#
+        #expect(CustomModelParser.parseSSELine(responsesDelta) == .delta("Hello"))
+        #expect(CustomModelParser.parseSSELine(#"data: {"type":"response.completed"}"#) == .done)
+
         #expect(CustomModelParser.parseSSELine("data: [DONE]") == .done)
         #expect(CustomModelParser.parseSSELine(": keepalive") == .ignore)
         #expect(CustomModelParser.parseSSELine("") == .ignore)
@@ -67,7 +72,8 @@ struct TersoTests {
             name: "常用模型",
             preset: .deepSeek,
             baseURL: "https://api.deepseek.com/v1",
-            modelName: "deepseek-chat"
+            modelName: "deepseek-chat",
+            visionModelName: "gpt-4o"
         )
         let data = try JSONEncoder().encode(profile)
         let json = String(decoding: data, as: UTF8.self)
@@ -75,9 +81,10 @@ struct TersoTests {
         #expect(!json.contains("secret"))
         let decoded = try JSONDecoder().decode(ModelProfile.self, from: data)
         #expect(decoded == profile)
+        #expect(decoded.effectiveVisionModelName == "gpt-4o")
     }
 
-    @Test("Language swap and keyboard locale resolution stay consistent")
+    @Test("Language swap, localized placeholders, and keyboard locale resolution stay consistent")
     @MainActor
     func languageSwapAndKeyboardLocale() {
         let suiteName = "terso.tests.\(UUID().uuidString)"
@@ -88,6 +95,9 @@ struct TersoTests {
         state.selectSourceLanguage(.arabic)
         #expect(state.effectiveKeyboardLocale?.identifier == "ar-SA")
         #expect(state.keyboardBadgeText == "阿拉伯语键盘")
+        #expect(TranslationLanguage.vietnamese.inputPlaceholder == "Nhập văn bản")
+        #expect(TranslationLanguage.japanese.inputPlaceholder == "テキストを入力")
+        #expect(TranslationLanguage.japanese.staffOrderOpeningPhrase == "こちらをお願いします")
 
         state.autoSwitchKeyboard = false
         #expect(state.effectiveKeyboardLocale == nil)
@@ -101,9 +111,86 @@ struct TersoTests {
         #expect(state.targetLanguage == .chineseSimplified)
         #expect(state.effectiveKeyboardLocale?.identifier == "ja-JP")
     }
-}
 
-extension TersoTests {
+    @Test("MenuAnalysisParser parses structured menu JSON, filters tags, and handles non-menu fallback")
+    func menuAnalysisParsing() throws {
+        let fencedJSON = """
+        ```json
+        {
+          "isMenu": true,
+          "detectedLanguageCode": "ja-JP",
+          "detectedCurrencyCode": "円",
+          "dishes": [
+            {
+              "translatedName": "豚骨拉面",
+              "originalName": "豚骨ラーメン",
+              "summary": "浓汤叉烧拉面",
+              "tags": ["招牌", "猪肉", "自定义无效标签", "辣"],
+              "originalPrice": 1280,
+              "originalCurrency": "JPY",
+              "dishImageBox": [0.05, 0.10, 0.35, 0.25],
+              "textBox": [0.05, 0.10, 0.90, 0.25]
+            },
+            {
+              "translatedName": "毛豆",
+              "originalName": "枝豆",
+              "summary": "盐煮毛豆",
+              "tags": ["素食"],
+              "originalPrice": "480",
+              "dishImageBox": [0.0, 0.0, 0.005, 0.005],
+              "textBox": [0.1, 0.8, 0.4, 0.1]
+            }
+          ]
+        }
+        ```
+        """
+        let result = try #require(MenuAnalysisParser.parse(rawText: fencedJSON, engineLabel: "OpenRouter"))
+        #expect(result.isMenu == true)
+        #expect(result.detectedCurrencyCode == "JPY")
+        #expect(result.dishes.count == 2)
+        #expect(result.dishes[0].tags == ["招牌", "猪肉", "辣"])
+        #expect(result.dishes[0].dishImageBox != nil)
+        #expect(result.dishes[1].originalPrice == 480)
+        // Too-small invalid box is rejected cleanly so no placeholder renders
+        #expect(result.dishes[1].dishImageBox == nil)
+
+        let nonMenu = #"{"isMenu":false,"fallbackParagraphs":["前方施工，请绕行。"]}"#
+        let fallback = try #require(MenuAnalysisParser.parse(rawText: nonMenu, engineLabel: "ChatGPT"))
+        #expect(fallback.isMenu == false)
+        #expect(fallback.dishes.isEmpty)
+        #expect(fallback.fallbackParagraphs == ["前方施工，请绕行。"])
+    }
+
+    @Test("ExchangeRateSnapshot converts currencies and formats attribution accurately")
+    func exchangeRateConversion() throws {
+        let snapshot = ExchangeRateSnapshot(
+            baseCurrency: "USD",
+            rates: ["USD": 1.0, "JPY": 150.0, "CNY": 7.2, "VND": 25000.0],
+            sourceName: "ExchangeRate-API",
+            updatedAt: Date(timeIntervalSince1970: 1_766_553_600),
+            dateString: "2026-12-24"
+        )
+        let jpyToCny = try #require(snapshot.convert(amount: 1500, from: "JPY", to: "CNY"))
+        #expect(abs(jpyToCny - 72.0) < 0.001)
+        #expect(CurrencyInfo.info(for: "JPY").format(1280) == "¥1,280")
+        #expect(snapshot.attributionText(isOfflineFallback: true).contains("离线缓存汇率"))
+    }
+
+    @Test("OAuthPKCE generates valid S256 challenge and parses callback queries")
+    func oauthPKCEHelpers() throws {
+        let pkce = OAuthPKCE.generate()
+        #expect(!pkce.verifier.isEmpty)
+        #expect(pkce.challenge == OAuthPKCE.sha256Base64URL(pkce.verifier))
+        #expect(!pkce.challenge.contains("="))
+        #expect(!pkce.challenge.contains("+"))
+        #expect(!pkce.challenge.contains("/"))
+
+        let url = try #require(URL(string: "terso://oauth-callback?code=abc123&state=xyz&client_id=oaiapp_test"))
+        let params = OAuthPKCE.queryItems(from: url)
+        #expect(params["code"] == "abc123")
+        #expect(params["client_id"] == "oaiapp_test")
+    }
+
     @Test("Native language search filters by name and code, preserves selection and resets empty state")
     @MainActor
     func nativeLanguageSearch() throws {
