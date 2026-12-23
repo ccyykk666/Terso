@@ -57,7 +57,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         navigationItem.largeTitleDisplayMode = .never
         navigationItem.rightBarButtonItem = UIBarButtonItem(
             title: "完成",
-            style: .done,
+            style: .prominent,
             target: self,
             action: #selector(doneTapped)
         )
@@ -419,7 +419,7 @@ final class ModelConfigEditorViewController: UITableViewController {
         navigationItem.largeTitleDisplayMode = .never
         tableView.keyboardDismissMode = .interactive
 
-        saveItem = UIBarButtonItem(title: "保存", style: .done, target: self, action: #selector(saveTapped))
+        saveItem = UIBarButtonItem(title: "保存", style: .prominent, target: self, action: #selector(saveTapped))
         saveItem.accessibilityIdentifier = "terso.saveModelButton"
         navigationItem.rightBarButtonItem = saveItem
 

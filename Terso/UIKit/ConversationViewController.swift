@@ -373,7 +373,7 @@ private final class ConversationTextInputViewController: UIViewController, UITex
         )
         submitItem = UIBarButtonItem(
             title: "翻译",
-            style: .done,
+            style: .prominent,
             target: self,
             action: #selector(submitTapped)
         )

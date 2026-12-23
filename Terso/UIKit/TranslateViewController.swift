@@ -363,8 +363,8 @@ private struct TranslateCanvas: View {
                     appState.speechRecognizer.stopRecording()
                 } else {
                     let locale = appState.effectiveSourceLanguage.locale ?? Locale(identifier: "zh-Hans")
-                    appState.speechRecognizer.toggleRecording(locale: locale, tag: "canvas") { [weak appState] text in
-                        appState?.handleSourceTextChanged(text)
+                    appState.speechRecognizer.toggleRecording(locale: locale, tag: "canvas") { [weak state = appState] text in
+                        state?.handleSourceTextChanged(text)
                     }
                 }
             }
