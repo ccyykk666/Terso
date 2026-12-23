@@ -1,3 +1,4 @@
+import UIKit
 import Foundation
 import Testing
 @testable import Terso
@@ -99,5 +100,29 @@ struct TersoTests {
         #expect(state.sourceLanguage == .japanese)
         #expect(state.targetLanguage == .chineseSimplified)
         #expect(state.effectiveKeyboardLocale?.identifier == "ja-JP")
+    }
+}
+
+extension TersoTests {
+    @Test("Native language search filters by name and code, preserves selection and resets empty state")
+    @MainActor
+    func nativeLanguageSearch() throws {
+        let picker = LanguagePickerViewController(title: "源语言", languages: TranslationLanguage.sourceLanguages, selected: .arabic) { _ in }
+        picker.loadViewIfNeeded()
+        let search = try #require(picker.navigationItem.searchController)
+        for query in ["阿拉伯语", "Arabic", "ar-SA"] {
+            search.searchBar.text = query
+            picker.updateSearchResults(for: search)
+            #expect(picker.tableView(picker.tableView, numberOfRowsInSection: 0) == 1)
+            let cell = picker.tableView(picker.tableView, cellForRowAt: IndexPath(row: 0, section: 0))
+            #expect(cell.accessoryType == .checkmark)
+        }
+        search.searchBar.text = "no-such-language"
+        picker.updateSearchResults(for: search)
+        #expect(picker.contentUnavailableConfiguration != nil)
+        search.searchBar.text = ""
+        picker.updateSearchResults(for: search)
+        #expect(picker.contentUnavailableConfiguration == nil)
+        #expect(picker.tableView(picker.tableView, numberOfRowsInSection: 0) == TranslationLanguage.sourceLanguages.count)
     }
 }
