@@ -274,6 +274,8 @@ nonisolated struct MenuAnalysisService: Sendable {
             request = URLRequest(url: endpoint)
             let payload: [String: Any] = [
                 "model": model,
+                "store": false,
+                "stream": true,
                 "input": [
                     [
                         "role": "user",
@@ -293,6 +295,33 @@ nonisolated struct MenuAnalysisService: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         for (k, v) in credential.extraHeaders {
             request.setValue(v, forHTTPHeaderField: k)
+        }
+
+        if case .openAIResponsesAPI = credential.transport {
+            request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw MenuAnalysisFailure.requestFailed("连接超时")
+            }
+            guard (200 ..< 300).contains(http.statusCode) else {
+                throw MenuAnalysisFailure.requestFailed(CustomModelParser.mapHTTPStatus(http.statusCode).connectionTestMessage)
+            }
+            var accumulated = ""
+            for try await line in bytes.lines {
+                try Task.checkCancellation()
+                switch CustomModelParser.parseSSELine(line) {
+                case .delta(let chunk):
+                    accumulated += chunk
+                case .done:
+                    break
+                case .ignore:
+                    continue
+                }
+            }
+            guard !accumulated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw MenuAnalysisFailure.requestFailed("返回格式不兼容")
+            }
+            return accumulated
         }
 
         let (data, response) = try await session.data(for: request)

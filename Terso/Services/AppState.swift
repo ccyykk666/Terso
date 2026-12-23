@@ -40,6 +40,16 @@ final class AppState {
     var openRouterVisionModel: String {
         didSet { defaults.set(openRouterVisionModel, forKey: Keys.openRouterVisionModel) }
     }
+    var chatGPTModelSlug: String? {
+        didSet {
+            if let slug = chatGPTModelSlug {
+                defaults.set(slug, forKey: Keys.chatGPTModelSlug)
+            } else {
+                defaults.removeObject(forKey: Keys.chatGPTModelSlug)
+            }
+        }
+    }
+    var chatGPTAvailableModels: [ChatGPTModelOption] = []
     var preferredTargetCurrencyCode: String? {
         didSet {
             if let code = preferredTargetCurrencyCode {
@@ -159,6 +169,7 @@ final class AppState {
         static let autoSwitchKeyboard = "terso.autoSwitchKeyboard"
         static let openRouterTextModel = "terso.v3.openRouterTextModel"
         static let openRouterVisionModel = "terso.v3.openRouterVisionModel"
+        static let chatGPTModelSlug = "terso.v3.chatGPTModelSlug"
         static let preferredTargetCurrencyCode = "terso.v3.preferredTargetCurrencyCode"
         static let cachedExchangeRates = "terso.v3.cachedExchangeRates"
         static let profiles = "terso.modelProfiles"
@@ -193,6 +204,7 @@ final class AppState {
             ?? OpenRouterModelOption.textPresets[0].id
         self.openRouterVisionModel = defaults.string(forKey: Keys.openRouterVisionModel)
             ?? OpenRouterModelOption.visionPresets[0].id
+        self.chatGPTModelSlug = defaults.string(forKey: Keys.chatGPTModelSlug)
         self.preferredTargetCurrencyCode = defaults.string(forKey: Keys.preferredTargetCurrencyCode)
 
         #if DEBUG
@@ -314,6 +326,11 @@ final class AppState {
             let tokens = try await oauthService.signInWithChatGPT(anchor: anchor)
             chatGPTState = .connected(subtitle: tokens.email ?? "已登录")
             preferredAIChannel = .chatGPT
+            let models = await oauthService.fetchChatGPTModels(accessToken: tokens.accessToken)
+            chatGPTAvailableModels = models
+            if let first = models.first, chatGPTModelSlug == nil || !models.contains(where: { $0.slug == chatGPTModelSlug }) {
+                chatGPTModelSlug = first.slug
+            }
             showToast("ChatGPT 已登录")
         } catch let error as OAuthError {
             reloadOAuthStates()
@@ -326,6 +343,8 @@ final class AppState {
 
     func signOutChatGPT() {
         oauthService.signOutChatGPT()
+        chatGPTAvailableModels = []
+        chatGPTModelSlug = nil
         reloadOAuthStates()
     }
 
@@ -366,13 +385,25 @@ final class AppState {
             switch channel {
             case .chatGPT:
                 if let token = await oauthService.validChatGPTAccessToken() {
+                    var modelSlug = chatGPTModelSlug
+                    if modelSlug == nil || chatGPTAvailableModels.isEmpty {
+                        let models = await oauthService.fetchChatGPTModels(accessToken: token)
+                        if !models.isEmpty {
+                            chatGPTAvailableModels = models
+                            if modelSlug == nil || !models.contains(where: { $0.slug == modelSlug }) {
+                                modelSlug = models.first?.slug
+                                chatGPTModelSlug = modelSlug
+                            }
+                        }
+                    }
+                    let resolvedModel = modelSlug ?? "gpt-4o-mini"
                     return ResolvedAICredential(
                         channel: .chatGPT,
                         badgeLabel: "ChatGPT",
                         transport: .openAIResponsesAPI,
                         bearerToken: token,
-                        textModel: "gpt-4o-mini",
-                        visionModel: "gpt-4o",
+                        textModel: resolvedModel,
+                        visionModel: resolvedModel,
                         extraHeaders: [:]
                     )
                 } else if oauthService.loadChatGPTTokens() != nil {

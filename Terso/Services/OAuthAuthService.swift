@@ -33,6 +33,13 @@ enum OAuthError: LocalizedError, Equatable, Sendable {
     }
 }
 
+struct ChatGPTModelOption: Identifiable, Codable, Hashable, Sendable {
+    let slug: String
+    let displayName: String
+
+    var id: String { slug }
+}
+
 nonisolated struct OAuthPKCE: Sendable {
     let verifier: String
     let challenge: String
@@ -63,6 +70,19 @@ nonisolated struct OAuthPKCE: Sendable {
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
+    }
+
+    /// Ensures `ext_agent_host_id` strictly complies with OpenAI's URN requirement (`urn:uuid:<uuidv4>`).
+    static func normalizeHostID(_ existing: String?) -> String {
+        if let raw = existing?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            if raw.hasPrefix("urn:uuid:") || raw.hasPrefix("urn:ietf:params:oauth:jwk-thumbprint:") {
+                return raw
+            }
+            if UUID(uuidString: raw) != nil {
+                return "urn:uuid:\(raw.lowercased())"
+            }
+        }
+        return "urn:uuid:\(UUID().uuidString.lowercased())"
     }
 
     static func queryItems(from url: URL) -> [String: String] {
@@ -195,15 +215,22 @@ private final class LoopbackOAuthRedirector: @unchecked Sendable {
 struct ChatGPTOAuthTokens: Codable, Sendable {
     var accessToken: String
     var refreshToken: String?
+    var idToken: String?
     var expiresAt: Date?
     var clientID: String
     var email: String?
     var grantedScopes: String?
+
+    var hasPlanUsageScope: Bool {
+        guard let grantedScopes else { return true }
+        return grantedScopes.contains("chatgpt.tokens.use.direct")
+    }
 }
 
 @MainActor
 final class OAuthAuthService: NSObject, ASWebAuthenticationPresentationContextProviding {
     static let callbackScheme = "terso"
+    static let openAIResource = "https://api.openai.com/v1"
 
     private let keychain: KeychainStore
     private let defaults: UserDefaults
@@ -261,12 +288,12 @@ final class OAuthAuthService: NSObject, ASWebAuthenticationPresentationContextPr
     }
 
     private var persistentHostID: String {
-        if let existing = defaults.string(forKey: DefaultsKeys.chatGPTHostID), !existing.isEmpty {
-            return existing
+        let existing = defaults.string(forKey: DefaultsKeys.chatGPTHostID)
+        let normalized = OAuthPKCE.normalizeHostID(existing)
+        if existing != normalized {
+            defaults.set(normalized, forKey: DefaultsKeys.chatGPTHostID)
         }
-        let fresh = UUID().uuidString.lowercased()
-        defaults.set(fresh, forKey: DefaultsKeys.chatGPTHostID)
-        return fresh
+        return normalized
     }
 
     // MARK: - OpenRouter OAuth PKCE
@@ -278,7 +305,7 @@ final class OAuthAuthService: NSObject, ASWebAuthenticationPresentationContextPr
         let port = try await loopback.start()
         defer { loopback.stop() }
 
-        let callbackURLString = "http://127.0.0.1:\(port)/callback"
+        let callbackURLString = "http://127.0.0.1:\(port)/auth/callback"
         var components = URLComponents(string: "https://openrouter.ai/auth")!
         components.queryItems = [
             URLQueryItem(name: "callback_url", value: callbackURLString),
@@ -335,17 +362,18 @@ final class OAuthAuthService: NSObject, ASWebAuthenticationPresentationContextPr
         let port = try await loopback.start()
         defer { loopback.stop() }
 
-        let redirectURI = "http://127.0.0.1:\(port)/callback"
+        let redirectURI = "http://127.0.0.1:\(port)/auth/callback"
         let savedClientID = defaults.string(forKey: DefaultsKeys.chatGPTClientID)
-        let isDynamicBootstrap = (savedClientID == nil || savedClientID?.isEmpty == true)
+        let isDynamicBootstrap = (savedClientID == nil || savedClientID?.isEmpty == true || savedClientID == "dynamic_agent_client")
         let requestClientID = isDynamicBootstrap ? "dynamic_agent_client" : savedClientID!
 
         var queryItems: [URLQueryItem] = [
             URLQueryItem(name: "response_type", value: "code"),
             URLQueryItem(name: "client_id", value: requestClientID),
+            URLQueryItem(name: "ext_agent_host_id", value: persistentHostID),
             URLQueryItem(name: "redirect_uri", value: redirectURI),
             URLQueryItem(name: "scope", value: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"),
-            URLQueryItem(name: "resource", value: "https://api.openai.com/v1"),
+            URLQueryItem(name: "resource", value: Self.openAIResource),
             URLQueryItem(name: "code_challenge", value: pkce.challenge),
             URLQueryItem(name: "code_challenge_method", value: "S256"),
             URLQueryItem(name: "state", value: pkce.state),
@@ -353,7 +381,8 @@ final class OAuthAuthService: NSObject, ASWebAuthenticationPresentationContextPr
         ]
         if isDynamicBootstrap {
             queryItems.append(URLQueryItem(name: "agent_name_hint", value: "Terso"))
-            queryItems.append(URLQueryItem(name: "ext_agent_host_id", value: persistentHostID))
+        } else if let existing = loadChatGPTTokens(), let idToken = existing.idToken, !idToken.isEmpty {
+            queryItems.append(URLQueryItem(name: "id_token_hint", value: idToken))
         }
 
         var components = URLComponents(string: "https://auth.openai.com/api/accounts/authorize")!
@@ -385,6 +414,12 @@ final class OAuthAuthService: NSObject, ASWebAuthenticationPresentationContextPr
         }
 
         let issuedClientID = params["client_id"] ?? requestClientID
+        guard issuedClientID != "dynamic_agent_client", !issuedClientID.isEmpty else {
+            throw OAuthError.chatGPTRegistrationRestricted
+        }
+        // Persist issued client_id before exchanging the code so a failed exchange can reuse it.
+        defaults.set(issuedClientID, forKey: DefaultsKeys.chatGPTClientID)
+
         let tokens = try await exchangeChatGPTCode(
             code: code,
             verifier: pkce.verifier,
@@ -416,6 +451,7 @@ final class OAuthAuthService: NSObject, ASWebAuthenticationPresentationContextPr
             URLQueryItem(name: "redirect_uri", value: redirectURI),
             URLQueryItem(name: "client_id", value: clientID),
             URLQueryItem(name: "code_verifier", value: verifier),
+            URLQueryItem(name: "resource", value: Self.openAIResource),
         ]
         request.httpBody = form.percentEncodedQuery?.data(using: .utf8)
 
@@ -445,14 +481,16 @@ final class OAuthAuthService: NSObject, ASWebAuthenticationPresentationContextPr
         }
 
         let refreshToken = json["refresh_token"] as? String
+        let idToken = json["id_token"] as? String
         let expiresIn = (json["expires_in"] as? NSNumber)?.doubleValue
         let expiresAt = expiresIn.map { Date().addingTimeInterval($0) }
-        let email = OAuthPKCE.extractEmailFromJWT(json["id_token"] as? String)
+        let email = OAuthPKCE.extractEmailFromJWT(idToken)
         let scopes = json["scope"] as? String
 
         return ChatGPTOAuthTokens(
             accessToken: accessToken,
             refreshToken: refreshToken,
+            idToken: idToken,
             expiresAt: expiresAt,
             clientID: clientID,
             email: email,
@@ -462,7 +500,7 @@ final class OAuthAuthService: NSObject, ASWebAuthenticationPresentationContextPr
 
     /// Returns a fresh ChatGPT access token, refreshing automatically if within 120s of expiry.
     func validChatGPTAccessToken() async -> String? {
-        guard let tokens = loadChatGPTTokens() else { return nil }
+        guard let tokens = loadChatGPTTokens(), tokens.hasPlanUsageScope else { return nil }
         if let expiresAt = tokens.expiresAt, expiresAt.timeIntervalSinceNow > 120 {
             return tokens.accessToken
         }
@@ -484,6 +522,7 @@ final class OAuthAuthService: NSObject, ASWebAuthenticationPresentationContextPr
             URLQueryItem(name: "grant_type", value: "refresh_token"),
             URLQueryItem(name: "refresh_token", value: refreshToken),
             URLQueryItem(name: "client_id", value: tokens.clientID),
+            URLQueryItem(name: "resource", value: Self.openAIResource),
         ]
         request.httpBody = form.percentEncodedQuery?.data(using: .utf8)
 
@@ -495,19 +534,57 @@ final class OAuthAuthService: NSObject, ASWebAuthenticationPresentationContextPr
             else { return nil }
 
             let newRefresh = (json["refresh_token"] as? String) ?? refreshToken
+            let newIDToken = (json["id_token"] as? String) ?? tokens.idToken
             let expiresIn = (json["expires_in"] as? NSNumber)?.doubleValue ?? 3600
             let updated = ChatGPTOAuthTokens(
                 accessToken: newAccess,
                 refreshToken: newRefresh,
+                idToken: newIDToken,
                 expiresAt: Date().addingTimeInterval(expiresIn),
                 clientID: tokens.clientID,
-                email: OAuthPKCE.extractEmailFromJWT(json["id_token"] as? String) ?? tokens.email,
+                email: OAuthPKCE.extractEmailFromJWT(newIDToken) ?? tokens.email,
                 grantedScopes: (json["scope"] as? String) ?? tokens.grantedScopes
             )
             try? saveChatGPTTokens(updated)
             return newAccess
         } catch {
             return nil
+        }
+    }
+
+    /// Lists models available to the signed-in ChatGPT account per OpenAI SIWC documentation.
+    func fetchChatGPTModels(accessToken: String) async -> [ChatGPTModelOption] {
+        guard let url = URL(string: "https://api.openai.com/v1/models") else { return [] }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { return [] }
+
+            if let models = json["models"] as? [[String: Any]] {
+                let listed = models.compactMap { item -> ChatGPTModelOption? in
+                    guard let slug = item["slug"] as? String, !slug.isEmpty else { return nil }
+                    let visibility = (item["visibility"] as? String) ?? "list"
+                    guard visibility == "list" else { return nil }
+                    let display = (item["display_name"] as? String) ?? slug
+                    return ChatGPTModelOption(slug: slug, displayName: display)
+                }
+                if !listed.isEmpty { return listed }
+            }
+
+            if let dataList = json["data"] as? [[String: Any]] {
+                return dataList.compactMap { item in
+                    guard let id = item["id"] as? String, !id.isEmpty else { return nil }
+                    return ChatGPTModelOption(slug: id, displayName: id)
+                }
+            }
+            return []
+        } catch {
+            return []
         }
     }
 
