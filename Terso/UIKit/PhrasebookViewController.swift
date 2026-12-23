@@ -129,7 +129,8 @@ final class PhrasebookViewController: UIViewController {
                 HistoryRecordRowView(
                     sourceText: record.sourceText,
                     translatedText: record.translatedText,
-                    metaText: "\(pair) · \(age)",
+                    pairText: pair,
+                    timeText: age,
                     isFavorite: record.isFavorite,
                     isSpeaking: isSpeaking,
                     onToggleFavorite: { [weak self] in
@@ -297,56 +298,68 @@ extension PhrasebookViewController: UISearchResultsUpdating, UICollectionViewDel
 private struct HistoryRecordRowView: View {
     let sourceText: String
     let translatedText: String
-    let metaText: String
+    let pairText: String
+    let timeText: String
     let isFavorite: Bool
     let isSpeaking: Bool
     let onToggleFavorite: () -> Void
     let onToggleSpeak: () -> Void
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(sourceText)
                     .font(.body.weight(.medium))
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                Text(translatedText)
-                    .font(.body)
-                    .foregroundStyle(TersoTheme.accent)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-
-                Text(metaText)
+                Text(timeText)
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
-                    .padding(.top, 2)
+                    .fixedSize()
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: 4) {
-                Button(action: onToggleFavorite) {
-                    Image(systemName: isFavorite ? "star.fill" : "star")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(isFavorite ? Color.yellow : Color(uiColor: .tertiaryLabel))
-                        .frame(width: 34, height: 34)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isFavorite ? "取消收藏" : "收藏")
+            Text(translatedText)
+                .font(.body)
+                .foregroundStyle(TersoTheme.accent)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                Button(action: onToggleSpeak) {
-                    Image(systemName: isSpeaking ? "waveform" : "speaker.wave.2")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(isSpeaking ? TersoTheme.accent : Color(uiColor: .secondaryLabel))
-                        .frame(width: 34, height: 34)
-                        .contentShape(Rectangle())
+            HStack(alignment: .center, spacing: 8) {
+                Text(pairText)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 4) {
+                    Button(action: onToggleFavorite) {
+                        Image(systemName: isFavorite ? "star.fill" : "star")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(isFavorite ? Color.yellow : Color(uiColor: .tertiaryLabel))
+                            .frame(width: 32, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isFavorite ? "取消收藏" : "收藏")
+
+                    Button(action: onToggleSpeak) {
+                        Image(systemName: isSpeaking ? "waveform" : "speaker.wave.2")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(isSpeaking ? TersoTheme.accent : Color(uiColor: .secondaryLabel))
+                            .frame(width: 32, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isSpeaking ? "停止朗读" : "朗读")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isSpeaking ? "停止朗读" : "朗读")
             }
+            .padding(.top, 2)
         }
     }
 }
