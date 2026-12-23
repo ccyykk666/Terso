@@ -15,9 +15,17 @@ final class PhrasebookViewController: UIViewController {
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<Int, UUID>!
 
+    private struct RowState: Equatable {
+        let sourceText: String
+        let translatedText: String
+        let isFavorite: Bool
+        let isSpeaking: Bool
+    }
+
     private var allRecords: [TranslationRecord] = []
     private var filteredRecords: [TranslationRecord] = []
     private var recordsByID: [UUID: TranslationRecord] = [:]
+    private var renderedRowStates: [UUID: RowState] = [:]
     private var selectedSegment: Segment = .history
     private var searchQuery: String = ""
 
@@ -184,13 +192,38 @@ final class PhrasebookViewController: UIViewController {
             return true
         }
 
-        var snapshot = NSDiffableDataSourceSnapshot<Int, UUID>()
-        if !filteredRecords.isEmpty {
-            snapshot.appendSections([0])
-            snapshot.appendItems(filteredRecords.map(\.id), toSection: 0)
-            snapshot.reconfigureItems(filteredRecords.map(\.id))
+        let previousIDs = dataSource.snapshot().itemIdentifiers
+        let newIDs = filteredRecords.map(\.id)
+        let speakingID = appState.speechSynthesizer.speakingIdentifier
+        var nextStates: [UUID: RowState] = [:]
+        var changedIDs: [UUID] = []
+        let previousIDSet = Set(previousIDs)
+
+        for record in filteredRecords {
+            let state = RowState(
+                sourceText: record.sourceText,
+                translatedText: record.translatedText,
+                isFavorite: record.isFavorite,
+                isSpeaking: speakingID == record.id.uuidString
+            )
+            nextStates[record.id] = state
+            if previousIDSet.contains(record.id), renderedRowStates[record.id] != state {
+                changedIDs.append(record.id)
+            }
         }
-        dataSource.apply(snapshot, animatingDifferences: animated && !UIAccessibility.isReduceMotionEnabled)
+        renderedRowStates = nextStates
+
+        let membershipChanged = (newIDs != previousIDs)
+        var snapshot = NSDiffableDataSourceSnapshot<Int, UUID>()
+        if !newIDs.isEmpty {
+            snapshot.appendSections([0])
+            snapshot.appendItems(newIDs, toSection: 0)
+            if !changedIDs.isEmpty {
+                snapshot.reconfigureItems(changedIDs)
+            }
+        }
+        let shouldAnimate = animated && membershipChanged && !UIAccessibility.isReduceMotionEnabled
+        dataSource.apply(snapshot, animatingDifferences: shouldAnimate)
         updateEmptyState()
     }
 
