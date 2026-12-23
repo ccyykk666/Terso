@@ -241,6 +241,39 @@ nonisolated struct MenuAnalysisService: Sendable {
         prompt: String,
         credential: ResolvedAICredential
     ) async throws -> String {
+        var effortsToTry: [ReasoningEffort?] = [credential.reasoningEffort]
+        if let fallback = credential.reasoningEffort.fallbackWhenRejected {
+            effortsToTry.append(fallback)
+        }
+        effortsToTry.append(nil)
+
+        var lastError: MenuAnalysisFailure = .requestFailed("菜单解析失败")
+        for effort in effortsToTry {
+            do {
+                return try await performCloudVisionAttempt(
+                    jpegData: jpegData,
+                    prompt: prompt,
+                    credential: credential,
+                    effortOverride: effort
+                )
+            } catch VisionRetryEffort.unsupported(let detail) {
+                lastError = .requestFailed(detail)
+                continue
+            }
+        }
+        throw lastError
+    }
+
+    private enum VisionRetryEffort: Error {
+        case unsupported(String)
+    }
+
+    private func performCloudVisionAttempt(
+        jpegData: Data,
+        prompt: String,
+        credential: ResolvedAICredential,
+        effortOverride: ReasoningEffort?
+    ) async throws -> String {
         let base64 = jpegData.base64EncodedString()
         let dataURL = "data:image/jpeg;base64,\(base64)"
         let model = credential.visionModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -252,9 +285,8 @@ nonisolated struct MenuAnalysisService: Sendable {
                 throw MenuAnalysisFailure.requestFailed("接口或模型不存在")
             }
             request = URLRequest(url: endpoint)
-            let payload: [String: Any] = [
+            var payload: [String: Any] = [
                 "model": model,
-                "temperature": 0.2,
                 "messages": [
                     [
                         "role": "user",
@@ -265,6 +297,16 @@ nonisolated struct MenuAnalysisService: Sendable {
                     ],
                 ],
             ]
+            if let effort = effortOverride {
+                let lowerBase = baseURL.lowercased()
+                if lowerBase.contains("openrouter.ai") {
+                    payload["reasoning"] = effort == .none ? ["enabled": false] : ["effort": effort.rawValue]
+                } else if lowerBase.contains("deepseek.com") {
+                    payload["thinking"] = ["type": effort == .none ? "disabled" : "enabled"]
+                } else {
+                    payload["reasoning_effort"] = effort.rawValue
+                }
+            }
             request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         case .openAIResponsesAPI:
@@ -272,7 +314,7 @@ nonisolated struct MenuAnalysisService: Sendable {
                 throw MenuAnalysisFailure.requestFailed("接口不可用")
             }
             request = URLRequest(url: endpoint)
-            let payload: [String: Any] = [
+            var payload: [String: Any] = [
                 "model": model,
                 "store": false,
                 "stream": true,
@@ -286,6 +328,9 @@ nonisolated struct MenuAnalysisService: Sendable {
                     ],
                 ],
             ]
+            if let effort = effortOverride {
+                payload["reasoning"] = ["effort": effort.rawValue]
+            }
             request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         }
 
@@ -304,7 +349,16 @@ nonisolated struct MenuAnalysisService: Sendable {
                 throw MenuAnalysisFailure.requestFailed("连接超时")
             }
             guard (200 ..< 300).contains(http.statusCode) else {
-                throw MenuAnalysisFailure.requestFailed(CustomModelParser.mapHTTPStatus(http.statusCode).connectionTestMessage)
+                var errData = Data()
+                for try await byte in bytes {
+                    errData.append(byte)
+                    if errData.count >= 4096 { break }
+                }
+                let parsed = CustomModelParser.parseHTTPErrorBody(errData, statusCode: http.statusCode)
+                if parsed.isReasoningUnsupported, effortOverride != nil {
+                    throw VisionRetryEffort.unsupported(parsed.detail)
+                }
+                throw MenuAnalysisFailure.requestFailed(parsed.detail)
             }
             var accumulated = ""
             for try await line in bytes.lines {
@@ -314,6 +368,8 @@ nonisolated struct MenuAnalysisService: Sendable {
                     accumulated += chunk
                 case .done:
                     break
+                case .failure(let message):
+                    throw MenuAnalysisFailure.requestFailed(message)
                 case .ignore:
                     continue
                 }
@@ -329,11 +385,15 @@ nonisolated struct MenuAnalysisService: Sendable {
             throw MenuAnalysisFailure.requestFailed("连接超时")
         }
         guard (200 ..< 300).contains(http.statusCode) else {
+            let parsed = CustomModelParser.parseHTTPErrorBody(data, statusCode: http.statusCode)
+            if parsed.isReasoningUnsupported, effortOverride != nil {
+                throw VisionRetryEffort.unsupported(parsed.detail)
+            }
             let bodyLower = (String(data: data, encoding: .utf8) ?? "").lowercased()
             if http.statusCode == 400 && (bodyLower.contains("image") || bodyLower.contains("vision") || bodyLower.contains("multimodal")) {
                 throw MenuAnalysisFailure.visionUnsupported
             }
-            throw MenuAnalysisFailure.requestFailed(CustomModelParser.mapHTTPStatus(http.statusCode).connectionTestMessage)
+            throw MenuAnalysisFailure.requestFailed(parsed.detail)
         }
 
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {

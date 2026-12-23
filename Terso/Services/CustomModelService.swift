@@ -1,10 +1,11 @@
 import Foundation
 
-/// Pure parser for streaming OpenAI Chat Completions & Responses SSE payloads and structured translation sections.
+/// Pure parser for streaming OpenAI Chat Completions & Responses SSE payloads, errors, and structured sections.
 nonisolated enum CustomModelParser {
     enum SSEEvent: Equatable, Sendable {
         case delta(String)
         case done
+        case failure(String)
         case ignore
     }
 
@@ -27,6 +28,21 @@ nonisolated enum CustomModelParser {
             if type == "response.completed" {
                 return .done
             }
+            if type == "response.failed" {
+                if let resp = json["response"] as? [String: Any],
+                   let err = resp["error"] as? [String: Any] {
+                    let code = err["code"] as? String
+                    let msg = err["message"] as? String
+                    return .failure(formatOpenAIError(code: code, message: msg))
+                }
+                return .failure("模型响应失败")
+            }
+            if type == "error" {
+                let err = (json["error"] as? [String: Any]) ?? json
+                let code = err["code"] as? String
+                let msg = err["message"] as? String
+                return .failure(formatOpenAIError(code: code, message: msg))
+            }
             return .ignore
         }
 
@@ -43,6 +59,57 @@ nonisolated enum CustomModelParser {
             return content.isEmpty ? .ignore : .delta(content)
         }
         return .ignore
+    }
+
+    static func formatOpenAIError(code: String?, message: String?) -> String {
+        switch code {
+        case "subscription_sharing_user_not_eligible":
+            return "当前 ChatGPT 账号或套餐不支持共享额度"
+        case "subscription_sharing_usage_limit_exceeded":
+            return "ChatGPT 共享额度已达上限"
+        case "subscription_sharing_usage_unavailable":
+            return "ChatGPT 额度服务暂时不可用"
+        case "subscription_sharing_invalid_user":
+            return "ChatGPT 登录状态失效，请重新登录"
+        case "chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context":
+            return "未授权 ChatGPT 套餐调用权限"
+        case "subscription_sharing_unsupported_capability":
+            return "当前模型或参数暂不支持此调用"
+        default:
+            if let code, let message, !message.isEmpty {
+                return "\(code): \(message)"
+            }
+            return message ?? code ?? "请求失败"
+        }
+    }
+
+    /// Extracts human-readable error detail from non-2xx HTTP JSON responses (`error.*` or `detail`).
+    static func parseHTTPErrorBody(_ data: Data, statusCode: Int) -> (detail: String, isReasoningUnsupported: Bool) {
+        let rawText = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lower = rawText.lowercased()
+        let isReasoningUnsupported = statusCode == 400 && (
+            lower.contains("reasoning") || lower.contains("effort") || lower.contains("thinking") || lower.contains("unsupported_value")
+        )
+
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let err = json["error"] as? [String: Any] {
+                let code = err["code"] as? String
+                let msg = err["message"] as? String
+                let param = err["param"] as? String
+                var formatted = formatOpenAIError(code: code, message: msg)
+                if let param, !param.isEmpty, !formatted.contains(param) {
+                    formatted += " (\(param))"
+                }
+                return ("HTTP \(statusCode) · \(formatted)", isReasoningUnsupported)
+            }
+            if let detail = json["detail"] as? String, !detail.isEmpty {
+                return ("HTTP \(statusCode) · \(detail)", isReasoningUnsupported)
+            }
+        }
+        if !rawText.isEmpty {
+            return ("HTTP \(statusCode) · \(String(rawText.prefix(120)))", isReasoningUnsupported)
+        }
+        return ("HTTP \(statusCode) · \(mapHTTPStatus(statusCode).connectionTestMessage)", isReasoningUnsupported)
     }
 
     /// Parses accumulated model text containing optional `[PRON]` and `[NOTE]` section markers.
@@ -146,7 +213,8 @@ nonisolated enum CustomModelParser {
     }
 }
 
-/// Direct on-device client for OpenAI Chat Completions and OpenAI Responses API endpoints with SSE streaming.
+/// Direct on-device client for OpenAI Chat Completions and OpenAI Responses API endpoints with SSE streaming
+/// and graceful reasoning-effort negotiation.
 nonisolated struct CustomModelService: Sendable {
     private let session: URLSession
 
@@ -185,114 +253,33 @@ nonisolated struct CustomModelService: Sendable {
                     You are Terso, a concise and idiomatic translator. \(sourceClause) and translate into \(target.englishName) using natural, idiomatic phrasing. \(formatRules)
                     """
 
-                    var request: URLRequest
-                    switch credential.transport {
-                    case .openAIChatCompletions(let baseURL):
-                        guard let endpoint = CustomModelParser.chatCompletionsURL(from: baseURL) else {
-                            throw TranslationFailure.notFound
-                        }
-                        request = URLRequest(url: endpoint)
-                        let payload: [String: Any] = [
-                            "model": credential.textModel.trimmingCharacters(in: .whitespacesAndNewlines),
-                            "stream": true,
-                            "temperature": 0.3,
-                            "messages": [
-                                ["role": "system", "content": systemPrompt],
-                                ["role": "user", "content": text],
-                            ],
-                        ]
-                        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
-
-                    case .openAIResponsesAPI:
-                        guard let endpoint = URL(string: "https://api.openai.com/v1/responses") else {
-                            throw TranslationFailure.notFound
-                        }
-                        request = URLRequest(url: endpoint)
-                        let payload: [String: Any] = [
-                            "model": credential.textModel.trimmingCharacters(in: .whitespacesAndNewlines),
-                            "store": false,
-                            "stream": true,
-                            "instructions": systemPrompt,
-                            "input": [
-                                [
-                                    "role": "user",
-                                    "content": text,
-                                ],
-                            ],
-                        ]
-                        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+                    // Attempt with configured reasoning effort; if a model rejects `none`/`minimal` (HTTP 400),
+                    // smoothly retry with `.low` or omit reasoning so translation never breaks on parameter mismatch.
+                    var effortsToTry: [ReasoningEffort?] = [credential.reasoningEffort]
+                    if let fallback = credential.reasoningEffort.fallbackWhenRejected {
+                        effortsToTry.append(fallback)
                     }
+                    effortsToTry.append(nil)
 
-                    request.httpMethod = "POST"
-                    request.timeoutInterval = 35
-                    request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
-                    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-                    for (header, value) in credential.extraHeaders {
-                        request.setValue(value, forHTTPHeaderField: header)
-                    }
-
-                    let (bytes, response) = try await session.bytes(for: request)
-                    guard let http = response as? HTTPURLResponse else {
-                        throw TranslationFailure.networkTimeout
-                    }
-                    guard (200 ..< 300).contains(http.statusCode) else {
-                        throw CustomModelParser.mapHTTPStatus(http.statusCode)
-                    }
-
-                    let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
-                    var accumulated = ""
-                    var receivedAnyChunk = false
-
-                    if contentType.contains("application/json") {
-                        var rawBuffer = Data()
-                        for try await byte in bytes {
-                            try Task.checkCancellation()
-                            rawBuffer.append(byte)
-                        }
-                        if let json = try? JSONSerialization.jsonObject(with: rawBuffer) as? [String: Any] {
-                            let content: String?
-                            if let choices = json["choices"] as? [[String: Any]],
-                               let message = choices.first?["message"] as? [String: Any],
-                               let msgText = message["content"] as? String {
-                                content = msgText
-                            } else {
-                                content = CustomModelParser.extractResponsesAPIText(from: json)
-                            }
-                            if let content, !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                let parsed = CustomModelParser.parseSections(content, isStreaming: false)
-                                continuation.yield(parsed)
-                                continuation.finish()
-                                return
-                            }
-                        }
-                        throw TranslationFailure.incompatibleResponse
-                    }
-
-                    for try await line in bytes.lines {
+                    var lastFailure: TranslationFailure = .incompatibleResponse
+                    for effort in effortsToTry {
                         try Task.checkCancellation()
-                        switch CustomModelParser.parseSSELine(line) {
-                        case .delta(let chunk):
-                            receivedAnyChunk = true
-                            accumulated += chunk
-                            let parsed = CustomModelParser.parseSections(accumulated, isStreaming: true)
-                            continuation.yield(parsed)
-                        case .done:
-                            break
-                        case .ignore:
+                        do {
+                            try await performStreamRequest(
+                                systemPrompt: systemPrompt,
+                                userText: text,
+                                credential: credential,
+                                effortOverride: effort,
+                                continuation: continuation
+                            )
+                            continuation.finish()
+                            return
+                        } catch RetryWithDifferentEffort.unsupported(let detail) {
+                            lastFailure = .customMessage(detail)
                             continue
                         }
                     }
-
-                    guard receivedAnyChunk else {
-                        throw TranslationFailure.incompatibleResponse
-                    }
-                    let finalOutput = CustomModelParser.parseSections(accumulated, isStreaming: false)
-                    guard !finalOutput.translatedText.isEmpty else {
-                        throw TranslationFailure.incompatibleResponse
-                    }
-                    continuation.yield(finalOutput)
-                    continuation.finish()
+                    throw lastFailure
                 } catch is CancellationError {
                     continuation.finish()
                 } catch let failure as TranslationFailure {
@@ -304,7 +291,7 @@ nonisolated struct CustomModelService: Sendable {
                         continuation.finish(throwing: TranslationFailure.networkTimeout)
                     }
                 } catch {
-                    continuation.finish(throwing: TranslationFailure.incompatibleResponse)
+                    continuation.finish(throwing: TranslationFailure.customMessage(error.localizedDescription))
                 }
             }
 
@@ -314,60 +301,211 @@ nonisolated struct CustomModelService: Sendable {
         }
     }
 
-    func testConnection(profile: ModelProfile, apiKey: String) async -> ConnectionTestResult {
-        guard let endpoint = CustomModelParser.chatCompletionsURL(from: profile.baseURL) else {
-            return .failure(TranslationFailure.notFound.connectionTestMessage)
-        }
-        let trimmedModel = profile.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedModel.isEmpty else {
-            return .failure(TranslationFailure.notFound.connectionTestMessage)
-        }
-        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty else {
-            return .failure(TranslationFailure.unauthorized.connectionTestMessage)
+    private enum RetryWithDifferentEffort: Error {
+        case unsupported(String)
+    }
+
+    private func buildRequest(
+        systemPrompt: String,
+        userText: String,
+        credential: ResolvedAICredential,
+        effortOverride: ReasoningEffort?
+    ) throws -> URLRequest {
+        let trimmedKey = credential.bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        var request: URLRequest
+
+        switch credential.transport {
+        case .openAIChatCompletions(let baseURL):
+            guard let endpoint = CustomModelParser.chatCompletionsURL(from: baseURL) else {
+                throw TranslationFailure.notFound
+            }
+            request = URLRequest(url: endpoint)
+            var payload: [String: Any] = [
+                "model": credential.textModel.trimmingCharacters(in: .whitespacesAndNewlines),
+                "stream": true,
+                "messages": [
+                    ["role": "system", "content": systemPrompt],
+                    ["role": "user", "content": userText],
+                ],
+            ]
+            if let effort = effortOverride {
+                let lowerBase = baseURL.lowercased()
+                if lowerBase.contains("openrouter.ai") {
+                    if effort == .none {
+                        payload["reasoning"] = ["enabled": false]
+                    } else {
+                        payload["reasoning"] = ["effort": effort.rawValue]
+                    }
+                } else if lowerBase.contains("deepseek.com") {
+                    if effort == .none {
+                        payload["thinking"] = ["type": "disabled"]
+                    } else {
+                        payload["thinking"] = ["type": "enabled"]
+                        payload["reasoning_effort"] = effort.rawValue
+                    }
+                } else {
+                    payload["reasoning_effort"] = effort.rawValue
+                }
+            }
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        case .openAIResponsesAPI:
+            guard let endpoint = URL(string: "https://api.openai.com/v1/responses") else {
+                throw TranslationFailure.notFound
+            }
+            request = URLRequest(url: endpoint)
+            var payload: [String: Any] = [
+                "model": credential.textModel.trimmingCharacters(in: .whitespacesAndNewlines),
+                "store": false,
+                "stream": true,
+                "instructions": systemPrompt,
+                "input": [
+                    [
+                        "role": "user",
+                        "content": userText,
+                    ],
+                ],
+            ]
+            if let effort = effortOverride {
+                payload["reasoning"] = ["effort": effort.rawValue]
+            }
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         }
 
-        var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
-        request.timeoutInterval = 20
+        request.timeoutInterval = 35
         request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        for (header, value) in credential.extraHeaders {
+            request.setValue(value, forHTTPHeaderField: header)
+        }
+        return request
+    }
 
-        let body: [String: Any] = [
-            "model": trimmedModel,
-            "max_tokens": 8,
-            "messages": [
-                ["role": "user", "content": "Reply with OK"],
-            ],
-        ]
+    private func performStreamRequest(
+        systemPrompt: String,
+        userText: String,
+        credential: ResolvedAICredential,
+        effortOverride: ReasoningEffort?,
+        continuation: AsyncThrowingStream<TranslationOutput, Error>.Continuation
+    ) async throws {
+        let request = try buildRequest(
+            systemPrompt: systemPrompt,
+            userText: userText,
+            credential: credential,
+            effortOverride: effortOverride
+        )
 
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw TranslationFailure.networkTimeout
+        }
+        guard (200 ..< 300).contains(http.statusCode) else {
+            var errData = Data()
+            for try await byte in bytes {
+                errData.append(byte)
+                if errData.count >= 4096 { break }
+            }
+            let parsed = CustomModelParser.parseHTTPErrorBody(errData, statusCode: http.statusCode)
+            if parsed.isReasoningUnsupported, effortOverride != nil {
+                throw RetryWithDifferentEffort.unsupported(parsed.detail)
+            }
+            throw TranslationFailure.customMessage(parsed.detail)
+        }
+
+        let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+        var accumulated = ""
+        var receivedAnyChunk = false
+
+        if contentType.contains("application/json") {
+            var rawBuffer = Data()
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                rawBuffer.append(byte)
+            }
+            if let json = try? JSONSerialization.jsonObject(with: rawBuffer) as? [String: Any] {
+                let content: String?
+                if let choices = json["choices"] as? [[String: Any]],
+                   let message = choices.first?["message"] as? [String: Any],
+                   let msgText = message["content"] as? String {
+                    content = msgText
+                } else {
+                    content = CustomModelParser.extractResponsesAPIText(from: json)
+                }
+                if let content, !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    continuation.yield(CustomModelParser.parseSections(content, isStreaming: false))
+                    return
+                }
+            }
+            throw TranslationFailure.incompatibleResponse
+        }
+
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            switch CustomModelParser.parseSSELine(line) {
+            case .delta(let chunk):
+                receivedAnyChunk = true
+                accumulated += chunk
+                continuation.yield(CustomModelParser.parseSections(accumulated, isStreaming: true))
+            case .done:
+                break
+            case .failure(let message):
+                throw TranslationFailure.customMessage(message)
+            case .ignore:
+                continue
+            }
+        }
+
+        guard receivedAnyChunk else {
+            throw TranslationFailure.incompatibleResponse
+        }
+        let finalOutput = CustomModelParser.parseSections(accumulated, isStreaming: false)
+        guard !finalOutput.translatedText.isEmpty else {
+            throw TranslationFailure.incompatibleResponse
+        }
+        continuation.yield(finalOutput)
+    }
+
+    /// Real end-to-end connection test for ChatGPT OAuth, OpenRouter OAuth, or manual profiles.
+    func testCredential(_ credential: ResolvedAICredential) async -> ConnectionTestResult {
         let clock = ContinuousClock()
         let started = clock.now
         do {
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
-            let (data, response) = try await session.data(for: request)
+            let stream = streamTranslate(
+                text: "Hello",
+                source: .english,
+                target: .chineseSimplified,
+                includeUsageNote: false,
+                credential: credential
+            )
+            var gotText = false
+            for try await output in stream {
+                if !output.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    gotText = true
+                }
+            }
             let elapsed = clock.now - started
-            let milliseconds = max(1, Int(elapsed.components.seconds * 1000) + Int(elapsed.components.attoseconds / 1_000_000_000_000_000))
-
-            guard let http = response as? HTTPURLResponse else {
-                return .failure(TranslationFailure.networkTimeout.connectionTestMessage)
-            }
-            guard (200 ..< 300).contains(http.statusCode) else {
-                return .failure(CustomModelParser.mapHTTPStatus(http.statusCode).connectionTestMessage)
-            }
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let choices = json["choices"] as? [[String: Any]],
-                  let first = choices.first,
-                  let message = first["message"] as? [String: Any],
-                  message["content"] is String
-            else {
-                return .failure(TranslationFailure.incompatibleResponse.connectionTestMessage)
-            }
-            return .success(milliseconds: milliseconds)
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return .idle
+            let ms = max(1, Int(elapsed.components.seconds * 1000) + Int(elapsed.components.attoseconds / 1_000_000_000_000_000))
+            return gotText ? .success(milliseconds: ms) : .failure("返回内容为空")
+        } catch let failure as TranslationFailure {
+            return .failure(failure.connectionTestMessage)
         } catch {
-            return .failure(TranslationFailure.networkTimeout.connectionTestMessage)
+            return .failure(error.localizedDescription)
         }
+    }
+
+    func testConnection(profile: ModelProfile, apiKey: String) async -> ConnectionTestResult {
+        let credential = ResolvedAICredential(
+            channel: .manualProfile,
+            badgeLabel: profile.badgeText,
+            transport: .openAIChatCompletions(baseURL: profile.baseURL),
+            bearerToken: apiKey,
+            textModel: profile.modelName,
+            visionModel: profile.effectiveVisionModelName,
+            reasoningEffort: .low,
+            extraHeaders: [:]
+        )
+        return await testCredential(credential)
     }
 }

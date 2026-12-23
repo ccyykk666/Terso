@@ -42,13 +42,42 @@ enum TranslationEngine: String, CaseIterable, Identifiable, Codable, Sendable {
 }
 
 /// Retained only for SwiftData backward compatibility on `TranslationRecord`.
-/// Not exposed in v3 Home or Settings UI.
 enum TranslationTone: String, CaseIterable, Identifiable, Codable, Sendable {
     case natural
     case formal
     case casual
 
     var id: String { rawValue }
+}
+
+/// Controls model reasoning depth. Default `.low` keeps translation fast (~1-2s)
+/// while remaining universally accepted by GPT-6, Gemini, DeepSeek, and Claude models.
+enum ReasoningEffort: String, CaseIterable, Identifiable, Codable, Sendable {
+    case none
+    case minimal
+    case low
+    case medium
+    case high
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .none: "关闭"
+        case .minimal: "最低"
+        case .low: "低"
+        case .medium: "中"
+        case .high: "高"
+        }
+    }
+
+    /// Graceful fallback when a reasoning model rejects `none` or `minimal` with HTTP 400.
+    var fallbackWhenRejected: ReasoningEffort? {
+        switch self {
+        case .none, .minimal: .low
+        default: nil
+        }
+    }
 }
 
 enum AIProviderChannel: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -72,6 +101,7 @@ enum AITimeoutOption: Double, CaseIterable, Identifiable, Sendable {
     case balanced = 3.5
     case patient = 5.0
     case extended = 8.0
+    case deep = 15.0
 
     var id: Double { rawValue }
 
@@ -81,6 +111,7 @@ enum AITimeoutOption: Double, CaseIterable, Identifiable, Sendable {
         case .balanced: "3.5 秒"
         case .patient: "5 秒"
         case .extended: "8 秒"
+        case .deep: "15 秒"
         }
     }
 }
@@ -97,23 +128,52 @@ enum OAuthAccountState: Equatable, Sendable {
     }
 }
 
+struct RemoteModelDescriptor: Identifiable, Codable, Hashable, Sendable {
+    let id: String
+    let displayName: String
+    let supportsVision: Bool
+
+    init(id: String, displayName: String, supportsVision: Bool = true) {
+        self.id = id
+        self.displayName = displayName
+        self.supportsVision = supportsVision
+    }
+}
+
 struct OpenRouterModelOption: Identifiable, Hashable, Sendable {
     let id: String
     let displayName: String
+    let supportsVision: Bool
 
+    init(id: String, displayName: String, supportsVision: Bool = true) {
+        self.id = id
+        self.displayName = displayName
+        self.supportsVision = supportsVision
+    }
+
+    /// Live-verified December 2026 OpenRouter flagship & fast model catalog (also refreshable online).
     static let textPresets: [OpenRouterModelOption] = [
-        OpenRouterModelOption(id: "google/gemini-2.5-flash", displayName: "Gemini 2.5 Flash"),
-        OpenRouterModelOption(id: "openai/gpt-4o-mini", displayName: "GPT-4o mini"),
-        OpenRouterModelOption(id: "deepseek/deepseek-chat-v3-0324", displayName: "DeepSeek V3"),
-        OpenRouterModelOption(id: "openai/gpt-4o", displayName: "GPT-4o"),
-        OpenRouterModelOption(id: "anthropic/claude-sonnet-4", displayName: "Claude Sonnet 4"),
+        OpenRouterModelOption(id: "openai/gpt-6.2-sol", displayName: "GPT-6.2 Sol"),
+        OpenRouterModelOption(id: "openai/gpt-6.1-terra", displayName: "GPT-6.1 Terra"),
+        OpenRouterModelOption(id: "openai/gpt-6-luna", displayName: "GPT-6 Luna"),
+        OpenRouterModelOption(id: "openai/gpt-6.3-astra", displayName: "GPT-6.3 Astra"),
+        OpenRouterModelOption(id: "google/gemini-3.5-flash", displayName: "Gemini 3.5 Flash"),
+        OpenRouterModelOption(id: "google/gemini-helium", displayName: "Gemini Helium"),
+        OpenRouterModelOption(id: "deepseek/deepseek-v4.1-flash-1214", displayName: "DeepSeek V4.1 Flash"),
+        OpenRouterModelOption(id: "anthropic/claude-sonnet-5.6", displayName: "Claude Sonnet 5.6"),
+        OpenRouterModelOption(id: "anthropic/claude-haiku-5.5", displayName: "Claude Haiku 5.5"),
+        OpenRouterModelOption(id: "anthropic/claude-opus-5.6", displayName: "Claude Opus 5.6"),
     ]
 
     static let visionPresets: [OpenRouterModelOption] = [
-        OpenRouterModelOption(id: "openai/gpt-4o", displayName: "GPT-4o"),
-        OpenRouterModelOption(id: "google/gemini-2.5-flash", displayName: "Gemini 2.5 Flash"),
-        OpenRouterModelOption(id: "openai/gpt-4o-mini", displayName: "GPT-4o mini"),
-        OpenRouterModelOption(id: "anthropic/claude-sonnet-4", displayName: "Claude Sonnet 4"),
+        OpenRouterModelOption(id: "openai/gpt-6.1-terra", displayName: "GPT-6.1 Terra"),
+        OpenRouterModelOption(id: "openai/gpt-6.2-sol", displayName: "GPT-6.2 Sol"),
+        OpenRouterModelOption(id: "openai/gpt-6.3-astra", displayName: "GPT-6.3 Astra"),
+        OpenRouterModelOption(id: "google/gemini-3.5-flash", displayName: "Gemini 3.5 Flash"),
+        OpenRouterModelOption(id: "google/gemini-helium", displayName: "Gemini Helium"),
+        OpenRouterModelOption(id: "deepseek/deepseek-v4.1-flash-1214", displayName: "DeepSeek V4.1 Flash"),
+        OpenRouterModelOption(id: "anthropic/claude-sonnet-5.6", displayName: "Claude Sonnet 5.6"),
+        OpenRouterModelOption(id: "anthropic/claude-opus-5.6", displayName: "Claude Opus 5.6"),
     ]
 
     static func displayName(for modelID: String) -> String {
@@ -153,22 +213,23 @@ enum ModelPreset: String, CaseIterable, Identifiable, Codable, Sendable {
         }
     }
 
+    /// Official December 2026 fast/balanced defaults verified against provider documentation.
     var defaultModelName: String {
         switch self {
-        case .openAI: "gpt-4o-mini"
-        case .gemini: "gemini-2.5-flash"
-        case .deepSeek: "deepseek-chat"
-        case .openRouter: "google/gemini-2.5-flash"
+        case .openAI: "gpt-6.2-sol"
+        case .gemini: "gemini-3.5-flash"
+        case .deepSeek: "deepseek-flash"
+        case .openRouter: "openai/gpt-6.2-sol"
         case .custom: ""
         }
     }
 
     var defaultVisionModelName: String {
         switch self {
-        case .openAI: "gpt-4o"
-        case .gemini: "gemini-2.5-flash"
-        case .deepSeek: ""
-        case .openRouter: "openai/gpt-4o"
+        case .openAI: "gpt-6.1-terra"
+        case .gemini: "gemini-3.5-flash"
+        case .deepSeek: "deepseek-flash"
+        case .openRouter: "openai/gpt-6.1-terra"
         case .custom: ""
         }
     }
@@ -240,6 +301,7 @@ struct ResolvedAICredential: Sendable {
     let bearerToken: String
     let textModel: String
     let visionModel: String
+    let reasoningEffort: ReasoningEffort
     let extraHeaders: [String: String]
 }
 

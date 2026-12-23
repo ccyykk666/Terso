@@ -28,6 +28,9 @@ final class AppState {
     var appleTimeoutSeconds: Double {
         didSet { defaults.set(appleTimeoutSeconds, forKey: Keys.appleTimeoutSeconds) }
     }
+    var reasoningEffort: ReasoningEffort {
+        didSet { defaults.set(reasoningEffort.rawValue, forKey: Keys.reasoningEffort) }
+    }
     var includeUsageNote: Bool {
         didSet { defaults.set(includeUsageNote, forKey: Keys.includeUsageNote) }
     }
@@ -50,6 +53,15 @@ final class AppState {
         }
     }
     var chatGPTAvailableModels: [ChatGPTModelOption] = []
+    var isRefreshingChatGPTModels: Bool = false
+    var chatGPTMissingPlanScope: Bool = false
+    var chatGPTConnectionTest: ConnectionTestResult = .idle
+
+    var openRouterCatalog: [RemoteModelDescriptor] = []
+    var isRefreshingOpenRouterModels: Bool = false
+    var openRouterConnectionTest: ConnectionTestResult = .idle
+
+    var lastAIErrorSummary: String?
     var preferredTargetCurrencyCode: String? {
         didSet {
             if let code = preferredTargetCurrencyCode {
@@ -148,6 +160,7 @@ final class AppState {
     let keychain: KeychainStore
     let oauthService: OAuthAuthService
     let customModelService: CustomModelService
+    let modelCatalogService: ModelCatalogService
     let menuAnalysisService: MenuAnalysisService
     let exchangeRateService: ExchangeRateService
     let appleIntelligenceService = AppleIntelligenceService()
@@ -165,6 +178,7 @@ final class AppState {
         static let preferredAIChannel = "terso.v3.preferredAIChannel"
         static let aiTimeoutSeconds = "terso.v3.aiTimeoutSeconds"
         static let appleTimeoutSeconds = "terso.v3.appleTimeoutSeconds"
+        static let reasoningEffort = "terso.v3.reasoningEffort"
         static let includeUsageNote = "terso.includeUsageNote"
         static let autoSwitchKeyboard = "terso.autoSwitchKeyboard"
         static let openRouterTextModel = "terso.v3.openRouterTextModel"
@@ -181,6 +195,7 @@ final class AppState {
         defaults: UserDefaults = .standard,
         keychain: KeychainStore = KeychainStore(),
         customModelService: CustomModelService = CustomModelService(),
+        modelCatalogService: ModelCatalogService = ModelCatalogService(),
         menuAnalysisService: MenuAnalysisService = MenuAnalysisService(),
         exchangeRateService: ExchangeRateService = ExchangeRateService()
     ) {
@@ -188,6 +203,7 @@ final class AppState {
         self.keychain = keychain
         self.oauthService = OAuthAuthService(keychain: keychain, defaults: defaults)
         self.customModelService = customModelService
+        self.modelCatalogService = modelCatalogService
         self.menuAnalysisService = menuAnalysisService
         self.exchangeRateService = exchangeRateService
 
@@ -197,6 +213,8 @@ final class AppState {
         self.aiTimeoutSeconds = savedAITimeout > 0 ? savedAITimeout : 3.5
         let savedAppleTimeout = defaults.double(forKey: Keys.appleTimeoutSeconds)
         self.appleTimeoutSeconds = savedAppleTimeout > 0 ? savedAppleTimeout : 2.5
+        self.reasoningEffort = defaults.string(forKey: Keys.reasoningEffort)
+            .flatMap(ReasoningEffort.init(rawValue:)) ?? .low
 
         self.includeUsageNote = defaults.object(forKey: Keys.includeUsageNote) as? Bool ?? true
         self.autoSwitchKeyboard = defaults.object(forKey: Keys.autoSwitchKeyboard) as? Bool ?? true
@@ -308,8 +326,10 @@ final class AppState {
             } else {
                 isExpired = false
             }
+            chatGPTMissingPlanScope = !tokens.hasPlanUsageScope
             chatGPTState = isExpired ? .expired : .connected(subtitle: tokens.email ?? "已登录")
         } else {
+            chatGPTMissingPlanScope = false
             chatGPTState = .disconnected
         }
 
@@ -320,18 +340,17 @@ final class AppState {
         }
     }
 
-    func signInWithChatGPT(anchor: UIWindow?) async throws {
+    func signInWithChatGPT(anchor: UIWindow?, forceConsent: Bool = false) async throws {
         chatGPTState = .authenticating
+        chatGPTConnectionTest = .idle
         do {
-            let tokens = try await oauthService.signInWithChatGPT(anchor: anchor)
+            let tokens = try await oauthService.signInWithChatGPT(anchor: anchor, forceConsent: forceConsent)
+            chatGPTMissingPlanScope = !tokens.hasPlanUsageScope
             chatGPTState = .connected(subtitle: tokens.email ?? "已登录")
             preferredAIChannel = .chatGPT
-            let models = await oauthService.fetchChatGPTModels(accessToken: tokens.accessToken)
-            chatGPTAvailableModels = models
-            if let first = models.first, chatGPTModelSlug == nil || !models.contains(where: { $0.slug == chatGPTModelSlug }) {
-                chatGPTModelSlug = first.slug
-            }
-            showToast("ChatGPT 已登录")
+            lastAIErrorSummary = nil
+            await refreshChatGPTModels()
+            showToast(chatGPTMissingPlanScope ? "已登录，但未授权套餐共享" : "ChatGPT 已登录")
         } catch let error as OAuthError {
             reloadOAuthStates()
             throw error
@@ -345,17 +364,58 @@ final class AppState {
         oauthService.signOutChatGPT()
         chatGPTAvailableModels = []
         chatGPTModelSlug = nil
+        chatGPTMissingPlanScope = false
+        chatGPTConnectionTest = .idle
         reloadOAuthStates()
+    }
+
+    func refreshChatGPTModels() async {
+        guard !isRefreshingChatGPTModels else { return }
+        guard let token = await oauthService.validChatGPTAccessToken() else { return }
+        isRefreshingChatGPTModels = true
+        let models = await oauthService.fetchChatGPTModels(accessToken: token)
+        isRefreshingChatGPTModels = false
+        if !models.isEmpty {
+            chatGPTAvailableModels = models
+            if chatGPTModelSlug == nil || !models.contains(where: { $0.slug == chatGPTModelSlug }) {
+                chatGPTModelSlug = models.first?.slug
+            }
+        }
+    }
+
+    func testChatGPTConnection() {
+        guard chatGPTConnectionTest != .testing else { return }
+        chatGPTConnectionTest = .testing
+        Task {
+            if chatGPTMissingPlanScope {
+                self.chatGPTConnectionTest = .failure("未开启 ChatGPT 套餐共享权限，请重新授权")
+                return
+            }
+            guard let credential = await self.resolveCredential(for: .chatGPT) else {
+                self.chatGPTConnectionTest = .failure("登录状态已失效，请重新登录 ChatGPT")
+                return
+            }
+            let result = await self.customModelService.testCredential(credential)
+            self.chatGPTConnectionTest = result
+            if case .failure(let msg) = result {
+                self.lastAIErrorSummary = "ChatGPT: \(msg)"
+            } else if case .success = result {
+                self.lastAIErrorSummary = nil
+            }
+        }
     }
 
     func signInWithOpenRouter(anchor: UIWindow?) async throws {
         openRouterState = .authenticating
+        openRouterConnectionTest = .idle
         do {
             _ = try await oauthService.signInWithOpenRouter(anchor: anchor)
             openRouterState = .connected(subtitle: "已登录")
             if !chatGPTState.isConnected {
                 preferredAIChannel = .openRouter
             }
+            lastAIErrorSummary = nil
+            await refreshOpenRouterModels()
             showToast("OpenRouter 已登录")
         } catch let error as OAuthError {
             reloadOAuthStates()
@@ -368,7 +428,110 @@ final class AppState {
 
     func signOutOpenRouter() {
         oauthService.signOutOpenRouter()
+        openRouterConnectionTest = .idle
         reloadOAuthStates()
+    }
+
+    func refreshOpenRouterModels() async {
+        guard !isRefreshingOpenRouterModels else { return }
+        isRefreshingOpenRouterModels = true
+        let fetched = await modelCatalogService.fetchOpenRouterModels()
+        isRefreshingOpenRouterModels = false
+        if !fetched.isEmpty {
+            openRouterCatalog = fetched
+        }
+    }
+
+    func testOpenRouterConnection() {
+        guard openRouterConnectionTest != .testing else { return }
+        openRouterConnectionTest = .testing
+        Task {
+            guard let credential = await self.resolveCredential(for: .openRouter) else {
+                self.openRouterConnectionTest = .failure("未登录 OpenRouter")
+                return
+            }
+            let result = await self.customModelService.testCredential(credential)
+            self.openRouterConnectionTest = result
+            if case .failure(let msg) = result {
+                self.lastAIErrorSummary = "OpenRouter: \(msg)"
+            } else if case .success = result {
+                self.lastAIErrorSummary = nil
+            }
+        }
+    }
+
+    func resolveCredential(for channel: AIProviderChannel) async -> ResolvedAICredential? {
+        switch channel {
+        case .chatGPT:
+            if let tokens = oauthService.loadChatGPTTokens(), !tokens.hasPlanUsageScope {
+                chatGPTMissingPlanScope = true
+                lastAIErrorSummary = "ChatGPT 未开启套餐共享权限"
+                return nil
+            }
+            if let token = await oauthService.validChatGPTAccessToken() {
+                var modelSlug = chatGPTModelSlug
+                if modelSlug == nil || chatGPTAvailableModels.isEmpty {
+                    let models = await oauthService.fetchChatGPTModels(accessToken: token)
+                    if !models.isEmpty {
+                        chatGPTAvailableModels = models
+                        if modelSlug == nil || !models.contains(where: { $0.slug == modelSlug }) {
+                            modelSlug = models.first?.slug
+                            chatGPTModelSlug = modelSlug
+                        }
+                    }
+                }
+                let resolvedModel = modelSlug ?? "gpt-6.2-sol"
+                return ResolvedAICredential(
+                    channel: .chatGPT,
+                    badgeLabel: "ChatGPT",
+                    transport: .openAIResponsesAPI,
+                    bearerToken: token,
+                    textModel: resolvedModel,
+                    visionModel: resolvedModel,
+                    reasoningEffort: reasoningEffort,
+                    extraHeaders: [:]
+                )
+            } else if oauthService.loadChatGPTTokens() != nil {
+                chatGPTState = .expired
+                lastAIErrorSummary = "ChatGPT 登录已过期"
+            }
+            return nil
+
+        case .openRouter:
+            if let key = oauthService.loadOpenRouterKey(), !key.isEmpty {
+                return ResolvedAICredential(
+                    channel: .openRouter,
+                    badgeLabel: "OpenRouter",
+                    transport: .openAIChatCompletions(baseURL: "https://openrouter.ai/api/v1"),
+                    bearerToken: key,
+                    textModel: openRouterTextModel,
+                    visionModel: openRouterVisionModel,
+                    reasoningEffort: reasoningEffort,
+                    extraHeaders: [
+                        "HTTP-Referer": "https://terso.airhost.site",
+                        "X-Title": "Terso",
+                    ]
+                )
+            }
+            return nil
+
+        case .manualProfile:
+            if let profile = activeModelProfile,
+               let key = keychain.loadKey(for: profile.id),
+               !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return ResolvedAICredential(
+                    channel: .manualProfile,
+                    badgeLabel: profile.badgeText,
+                    transport: .openAIChatCompletions(baseURL: profile.baseURL),
+                    bearerToken: key,
+                    textModel: profile.modelName,
+                    visionModel: profile.effectiveVisionModelName,
+                    reasoningEffort: reasoningEffort,
+                    extraHeaders: [:]
+                )
+            }
+            return nil
+        }
     }
 
     /// Resolves the highest-priority ready cloud AI credential according to user preference.
@@ -382,62 +545,8 @@ final class AppState {
         }()
 
         for channel in ordered {
-            switch channel {
-            case .chatGPT:
-                if let token = await oauthService.validChatGPTAccessToken() {
-                    var modelSlug = chatGPTModelSlug
-                    if modelSlug == nil || chatGPTAvailableModels.isEmpty {
-                        let models = await oauthService.fetchChatGPTModels(accessToken: token)
-                        if !models.isEmpty {
-                            chatGPTAvailableModels = models
-                            if modelSlug == nil || !models.contains(where: { $0.slug == modelSlug }) {
-                                modelSlug = models.first?.slug
-                                chatGPTModelSlug = modelSlug
-                            }
-                        }
-                    }
-                    let resolvedModel = modelSlug ?? "gpt-4o-mini"
-                    return ResolvedAICredential(
-                        channel: .chatGPT,
-                        badgeLabel: "ChatGPT",
-                        transport: .openAIResponsesAPI,
-                        bearerToken: token,
-                        textModel: resolvedModel,
-                        visionModel: resolvedModel,
-                        extraHeaders: [:]
-                    )
-                } else if oauthService.loadChatGPTTokens() != nil {
-                    chatGPTState = .expired
-                }
-            case .openRouter:
-                if let key = oauthService.loadOpenRouterKey(), !key.isEmpty {
-                    return ResolvedAICredential(
-                        channel: .openRouter,
-                        badgeLabel: "OpenRouter",
-                        transport: .openAIChatCompletions(baseURL: "https://openrouter.ai/api/v1"),
-                        bearerToken: key,
-                        textModel: openRouterTextModel,
-                        visionModel: openRouterVisionModel,
-                        extraHeaders: [
-                            "HTTP-Referer": "https://terso.airhost.site",
-                            "X-Title": "Terso",
-                        ]
-                    )
-                }
-            case .manualProfile:
-                if let profile = activeModelProfile,
-                   let key = keychain.loadKey(for: profile.id),
-                   !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return ResolvedAICredential(
-                        channel: .manualProfile,
-                        badgeLabel: profile.badgeText,
-                        transport: .openAIChatCompletions(baseURL: profile.baseURL),
-                        bearerToken: key,
-                        textModel: profile.modelName,
-                        visionModel: profile.effectiveVisionModelName,
-                        extraHeaders: [:]
-                    )
-                }
+            if let resolved = await resolveCredential(for: channel) {
+                return resolved
             }
         }
         return nil
@@ -810,10 +919,12 @@ final class AppState {
             return latestOutput
         }
 
+        var timedOut = false
         let watchdogTask = Task {
             try? await Task.sleep(for: .milliseconds(Int(timeoutSeconds * 1000)))
             let shouldTimeout = await MainActor.run { !receivedFirstChunk && !Task.isCancelled }
             if shouldTimeout {
+                await MainActor.run { timedOut = true }
                 streamTask.cancel()
             }
         }
@@ -826,6 +937,9 @@ final class AppState {
                 isTranslating = false
                 lastUsedEngine = engine
                 lastUsedEngineLabel = engineLabel
+                if engine == .customModel {
+                    lastAIErrorSummary = nil
+                }
                 persistRecord(
                     sourceText: sourceText,
                     output: finalOutput,
@@ -836,11 +950,20 @@ final class AppState {
                 )
                 return true
             }
+            if engine == .customModel {
+                lastAIErrorSummary = timedOut ? "\(engineLabel) 超时（>\(String(format: "%.1f", timeoutSeconds)) 秒）" : "\(engineLabel) 返回为空"
+            }
             return false
         } catch {
             watchdogTask.cancel()
-            // If we already streamed partial content, keep what we have instead of blanking the UI;
-            // otherwise silently fall through to the next engine in the cascade.
+            if engine == .customModel {
+                if timedOut {
+                    lastAIErrorSummary = "\(engineLabel) 超时（>\(String(format: "%.1f", timeoutSeconds)) 秒）"
+                } else {
+                    let detail = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                    lastAIErrorSummary = "\(engineLabel): \(detail)"
+                }
+            }
             if let partial = latestOutput, !partial.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 if activeRequestID == requestID {
                     isTranslating = false
