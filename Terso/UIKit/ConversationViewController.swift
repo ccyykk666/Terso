@@ -15,6 +15,7 @@ final class ConversationViewController: UIViewController {
 
     private let topPane = SpeakerPane(side: .top)
     private let bottomPane = SpeakerPane(side: .bottom)
+    private var hasAppliedInitialTransform = false
 
     init(appState: AppState) {
         self.appState = appState
@@ -156,7 +157,10 @@ final class ConversationViewController: UIViewController {
         let targetTransform: CGAffineTransform = appState.isTopFlipped
             ? CGAffineTransform(rotationAngle: .pi)
             : .identity
-        if topPane.transform != targetTransform {
+        if !hasAppliedInitialTransform {
+            hasAppliedInitialTransform = true
+            topPane.transform = targetTransform
+        } else if topPane.transform != targetTransform {
             if UIAccessibility.isReduceMotionEnabled {
                 UIView.transition(with: topPane, duration: 0.2, options: .transitionCrossDissolve) {
                     self.topPane.transform = targetTransform
@@ -206,7 +210,7 @@ final class ConversationViewController: UIViewController {
 
     @objc private func flipTapped() {
         view.endEditing(true)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        TersoHaptics.medium()
         appState.isTopFlipped.toggle()
     }
 
@@ -221,6 +225,7 @@ final class ConversationViewController: UIViewController {
     @objc private func clearTapped() {
         let alert = UIAlertController(title: "清空对话？", message: nil, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "清空", style: .destructive) { [weak self] _ in
+            TersoHaptics.warning()
             self?.appState.clearConversation()
             self?.topPane.clearInput()
             self?.bottomPane.clearInput()

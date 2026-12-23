@@ -37,8 +37,9 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
 
     private let topBar = UIView()
     private let closeButton = UIButton(type: .system)
-    private let compareButton = UIButton(type: .system)
     private let shareButton = UIButton(type: .system)
+    private let bottomActionBar = UIStackView()
+    private let compareButton = UIButton(type: .system)
     private let analyzeFloatingButton = UIButton(type: .system)
 
     private var ocrBlocks: [CameraTextBlock] = []
@@ -248,12 +249,6 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         closeButton.translatesAutoresizingMaskIntoConstraints = false
         topBar.addSubview(closeButton)
 
-        updateCompareButtonAppearance()
-        compareButton.accessibilityLabel = "切换原图与译文"
-        compareButton.addTarget(self, action: #selector(compareToggleTapped), for: .touchUpInside)
-        compareButton.translatesAutoresizingMaskIntoConstraints = false
-        topBar.addSubview(compareButton)
-
         shareButton.configuration = makeNativeGlassCircleConfig(symbol: "square.and.arrow.up")
         shareButton.accessibilityLabel = "分享"
         shareButton.addTarget(self, action: #selector(shareTapped), for: .touchUpInside)
@@ -271,10 +266,6 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             closeButton.widthAnchor.constraint(equalToConstant: 44),
             closeButton.heightAnchor.constraint(equalToConstant: 44),
 
-            compareButton.centerXAnchor.constraint(equalTo: topBar.centerXAnchor),
-            compareButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            compareButton.heightAnchor.constraint(equalToConstant: 40),
-
             shareButton.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
             shareButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
             shareButton.widthAnchor.constraint(equalToConstant: 44),
@@ -283,6 +274,11 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     }
 
     private func setupFloatingAnalyzeButton() {
+        updateCompareButtonAppearance()
+        compareButton.accessibilityLabel = "切换原图与译文"
+        compareButton.addTarget(self, action: #selector(compareToggleTapped), for: .touchUpInside)
+        compareButton.translatesAutoresizingMaskIntoConstraints = false
+
         var config = UIButton.Configuration.prominentGlass()
         config.cornerStyle = .capsule
         config.image = UIImage(systemName: "sparkles")
@@ -299,12 +295,19 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         analyzeFloatingButton.accessibilityIdentifier = "terso.cameraAnalyzeMenuButton"
         analyzeFloatingButton.addTarget(self, action: #selector(analyzeMenuTapped), for: .touchUpInside)
         analyzeFloatingButton.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(analyzeFloatingButton)
+
+        bottomActionBar.axis = .horizontal
+        bottomActionBar.alignment = .fill
+        bottomActionBar.spacing = 12
+        bottomActionBar.addArrangedSubview(compareButton)
+        bottomActionBar.addArrangedSubview(analyzeFloatingButton)
+        bottomActionBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(bottomActionBar)
 
         NSLayoutConstraint.activate([
-            analyzeFloatingButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            analyzeFloatingButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20),
-            analyzeFloatingButton.heightAnchor.constraint(equalToConstant: 50),
+            bottomActionBar.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            bottomActionBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20),
+            bottomActionBar.heightAnchor.constraint(equalToConstant: 50),
         ])
     }
 
@@ -320,15 +323,15 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         var config = active ? UIButton.Configuration.prominentGlass() : UIButton.Configuration.glass()
         config.cornerStyle = .capsule
         config.image = UIImage(systemName: active ? "eye.fill" : "eye")
-        config.imagePadding = 6
+        config.imagePadding = 7
         config.title = active ? "译文" : "原图"
         if active {
             config.baseBackgroundColor = TersoTheme.uiAccent
         }
-        config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16)
+        config.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 18, bottom: 12, trailing: 18)
         config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var out = incoming
-            out.font = .systemFont(ofSize: 15, weight: .semibold)
+            out.font = .systemFont(ofSize: 16, weight: .semibold)
             return out
         }
         compareButton.configuration = config
@@ -638,7 +641,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     @objc private func handlePhotoLongPress(_ recognizer: UILongPressGestureRecognizer) {
         switch recognizer.state {
         case .began:
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            TersoHaptics.light()
             isLongPressingOriginal = true
             updateOverlayVisibility(animated: true)
         case .ended, .cancelled, .failed:
@@ -653,14 +656,14 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
 
     @objc private func analyzeMenuTapped() {
         guard !isSheetPresented else { return }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        TersoHaptics.medium()
         isSheetPresented = true
 
         UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0.0 : 0.20) {
-            self.analyzeFloatingButton.alpha = 0
-            self.analyzeFloatingButton.transform = CGAffineTransform(translationX: 0, y: 18)
+            self.bottomActionBar.alpha = 0
+            self.bottomActionBar.transform = CGAffineTransform(translationX: 0, y: 18)
         } completion: { _ in
-            self.analyzeFloatingButton.isHidden = true
+            self.bottomActionBar.isHidden = true
         }
 
         // Smoothly lift the photo upward to make room for the rising native sheet.
@@ -717,16 +720,16 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         sheetVC = nil
         clearDishHighlight()
 
-        analyzeFloatingButton.isHidden = false
-        analyzeFloatingButton.alpha = 0
-        analyzeFloatingButton.transform = CGAffineTransform(translationX: 0, y: 18)
+        bottomActionBar.isHidden = false
+        bottomActionBar.alpha = 0
+        bottomActionBar.transform = CGAffineTransform(translationX: 0, y: 18)
         if UIAccessibility.isReduceMotionEnabled {
-            analyzeFloatingButton.alpha = 1
-            analyzeFloatingButton.transform = .identity
+            bottomActionBar.alpha = 1
+            bottomActionBar.transform = .identity
         } else {
             UIView.animate(springDuration: 0.36, bounce: 0.16) {
-                self.analyzeFloatingButton.alpha = 1
-                self.analyzeFloatingButton.transform = .identity
+                self.bottomActionBar.alpha = 1
+                self.bottomActionBar.transform = .identity
             }
         }
 
@@ -743,7 +746,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     }
 
     @objc private func compareToggleTapped() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        TersoHaptics.light()
         isShowingOriginalToggle.toggle()
         updateCompareButtonAppearance()
         updateOverlayVisibility(animated: true)
@@ -937,6 +940,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
                     customPrompt: customMenuPrompt,
                     ocrHints: ocrHints,
                     credentials: credentials,
+                    engineOrder: self.appState.engineOrder,
                     debugFixtureEnabled: fixtureOn
                 )
                 guard !Task.isCancelled else { return }
@@ -1008,6 +1012,7 @@ private struct MenuAnalysisSheetView: View {
                         if !combined.isEmpty {
                             ToolbarItemGroup(placement: .topBarTrailing) {
                                 Button("复制", systemImage: "doc.on.doc") {
+                                    TersoHaptics.light()
                                     UIPasteboard.general.string = combined
                                     appState.showToast("已复制")
                                 }
@@ -1193,6 +1198,7 @@ private struct MenuAnalysisSheetView: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
+            TersoHaptics.selection()
             onSelectDish(dish)
         }
     }

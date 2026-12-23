@@ -508,6 +508,7 @@ private struct TranslateHomeCanvas: View {
                 .padding(.horizontal, 16)
 
             Button {
+                TersoHaptics.light()
                 withAnimation(reduceMotion ? .easeInOut(duration: 0.18) : .spring(duration: 0.36, bounce: 0.22)) {
                     swapRotation += 180
                 }
@@ -650,6 +651,7 @@ private struct TranslateHomeCanvas: View {
             .accessibilityLabel(speaking ? "停止" : "朗读")
 
             Button {
+                TersoHaptics.light()
                 appState.copyTranslation()
                 withAnimation(springMotion) {
                     justCopied = true
@@ -671,6 +673,7 @@ private struct TranslateHomeCanvas: View {
             .accessibilityLabel("复制")
 
             Button {
+                TersoHaptics.light()
                 withAnimation(springMotion) {
                     appState.toggleFavoriteCurrent()
                 }

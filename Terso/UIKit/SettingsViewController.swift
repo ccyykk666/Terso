@@ -345,23 +345,33 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
     private func configureAccountCell(_ cell: UITableViewCell, row: AccountRow) {
         switch row {
         case .chatGPT:
-            var config = cell.defaultContentConfiguration()
             let logo = makeUniformSettingsTile(assetName: "OpenAILogo", systemName: "sparkles", glyphSize: 16, traits: traitCollection)
-            applyLeadingIcon(&config, image: logo, tintColor: .label, cell: cell)
             cell.selectionStyle = .default
             cell.accessibilityIdentifier = "terso.chatGPTAuthRow"
 
             switch appState.chatGPTState {
             case .disconnected:
+                var config = UIListContentConfiguration.valueCell()
+                applyLeadingIcon(&config, image: logo, tintColor: .label, cell: cell)
                 config.text = "ChatGPT"
-                cell.accessoryView = makeActionLabel("登录")
+                config.secondaryText = "未登录"
+                config.secondaryTextProperties.numberOfLines = 1
+                cell.contentConfiguration = config
+                cell.accessoryType = .disclosureIndicator
             case .authenticating:
-                config.text = "正在登录…"
+                var config = UIListContentConfiguration.valueCell()
+                applyLeadingIcon(&config, image: logo, tintColor: .label, cell: cell)
+                config.text = "ChatGPT"
+                config.secondaryText = "登录中…"
+                config.secondaryTextProperties.numberOfLines = 1
+                cell.contentConfiguration = config
                 let spinner = UIActivityIndicatorView(style: .medium)
                 spinner.startAnimating()
                 cell.accessoryView = spinner
                 cell.selectionStyle = .none
             case .connected(let subtitle):
+                var config = cell.defaultContentConfiguration()
+                applyLeadingIcon(&config, image: logo, tintColor: .label, cell: cell)
                 config.text = "ChatGPT"
                 if appState.chatGPTMissingPlanScope {
                     config.secondaryText = "未开启套餐共享"
@@ -370,14 +380,18 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
                     config.secondaryText = "● \(subtitle ?? "已登录")"
                     config.secondaryTextProperties.color = TersoTheme.uiTagPositiveText
                 }
+                cell.contentConfiguration = config
                 cell.accessoryType = .disclosureIndicator
             case .expired:
+                var config = UIListContentConfiguration.valueCell()
+                applyLeadingIcon(&config, image: logo, tintColor: .label, cell: cell)
                 config.text = "ChatGPT"
                 config.secondaryText = "已过期"
                 config.secondaryTextProperties.color = TersoTheme.uiWarning
-                cell.accessoryView = makeActionLabel("登录")
+                config.secondaryTextProperties.numberOfLines = 1
+                cell.contentConfiguration = config
+                cell.accessoryType = .disclosureIndicator
             }
-            cell.contentConfiguration = config
 
         case .chatGPTReconsent:
             var config = cell.defaultContentConfiguration()
@@ -389,34 +403,48 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
             cell.selectionStyle = .default
 
         case .openRouter:
-            var config = cell.defaultContentConfiguration()
             let logo = makeUniformSettingsTile(assetName: "OpenRouterLogo", systemName: "arrow.triangle.branch", glyphSize: 15.5, traits: traitCollection)
-            applyLeadingIcon(&config, image: logo, tintColor: .label, cell: cell)
             cell.selectionStyle = .default
             cell.accessibilityIdentifier = "terso.openRouterAuthRow"
 
             switch appState.openRouterState {
             case .disconnected:
+                var config = UIListContentConfiguration.valueCell()
+                applyLeadingIcon(&config, image: logo, tintColor: .label, cell: cell)
                 config.text = "OpenRouter"
-                cell.accessoryView = makeActionLabel("登录")
+                config.secondaryText = "未登录"
+                config.secondaryTextProperties.numberOfLines = 1
+                cell.contentConfiguration = config
+                cell.accessoryType = .disclosureIndicator
             case .authenticating:
-                config.text = "正在登录…"
+                var config = UIListContentConfiguration.valueCell()
+                applyLeadingIcon(&config, image: logo, tintColor: .label, cell: cell)
+                config.text = "OpenRouter"
+                config.secondaryText = "登录中…"
+                config.secondaryTextProperties.numberOfLines = 1
+                cell.contentConfiguration = config
                 let spinner = UIActivityIndicatorView(style: .medium)
                 spinner.startAnimating()
                 cell.accessoryView = spinner
                 cell.selectionStyle = .none
             case .connected(let subtitle):
+                var config = cell.defaultContentConfiguration()
+                applyLeadingIcon(&config, image: logo, tintColor: .label, cell: cell)
                 config.text = "OpenRouter"
                 config.secondaryText = "● \(subtitle ?? "已登录")"
                 config.secondaryTextProperties.color = TersoTheme.uiTagPositiveText
+                cell.contentConfiguration = config
                 cell.accessoryType = .disclosureIndicator
             case .expired:
+                var config = UIListContentConfiguration.valueCell()
+                applyLeadingIcon(&config, image: logo, tintColor: .label, cell: cell)
                 config.text = "OpenRouter"
                 config.secondaryText = "已过期"
                 config.secondaryTextProperties.color = TersoTheme.uiWarning
-                cell.accessoryView = makeActionLabel("登录")
+                config.secondaryTextProperties.numberOfLines = 1
+                cell.contentConfiguration = config
+                cell.accessoryType = .disclosureIndicator
             }
-            cell.contentConfiguration = config
 
         case .manualAPIKeys:
             var config = UIListContentConfiguration.valueCell()
@@ -430,15 +458,6 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
             cell.selectionStyle = .default
             cell.accessibilityIdentifier = "terso.manualAPIKeysRow"
         }
-    }
-
-    private func makeActionLabel(_ text: String) -> UILabel {
-        let label = UILabel()
-        label.text = text
-        label.font = .systemFont(ofSize: 15, weight: .semibold)
-        label.textColor = TersoTheme.uiAccent
-        label.sizeToFit()
-        return label
     }
 
     private func configureEngineCell(_ cell: UITableViewCell, row: EngineRow) {
@@ -728,6 +747,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
     private func confirmClearHistory() {
         let alert = UIAlertController(title: "清空未收藏历史？", message: nil, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "清空", style: .destructive) { [weak self] _ in
+            TersoHaptics.warning()
             self?.appState.clearUnfavoritedHistory()
         })
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
@@ -1474,6 +1494,11 @@ final class ModelConfigEditorViewController: UITableViewController {
             guard let self else { return }
             let result = await self.appState.customModelService.testConnection(profile: candidate, apiKey: self.apiKey)
             self.testResult = result
+            switch result {
+            case .success: TersoHaptics.success()
+            case .failure: TersoHaptics.error()
+            default: break
+            }
             self.tableView.reloadSections(IndexSet(integer: 1), with: .none)
         }
     }
@@ -1647,6 +1672,7 @@ final class ModelConfigEditorViewController: UITableViewController {
                 runConnectionTest()
             }
         } else if let editingProfile, indexPath.section == numberOfSections(in: tableView) - 1 {
+            TersoHaptics.warning()
             appState.deleteModelProfile(editingProfile)
             navigationController?.popViewController(animated: true)
         }
@@ -1725,7 +1751,7 @@ final class EngineOrderViewController: UITableViewController {
     }
 
     @objc private func resetTapped() {
-        UISelectionFeedbackGenerator().selectionChanged()
+        TersoHaptics.selection()
         appState.resetEngineOrder()
         tableView.reloadSections(IndexSet(integer: 0), with: UIAccessibility.isReduceMotionEnabled ? .none : .automatic)
     }
@@ -1776,7 +1802,7 @@ final class EngineOrderViewController: UITableViewController {
     }
 
     override func tableView(_ tableView: UITableView, moveRowAt sourceIndexPath: IndexPath, to destinationIndexPath: IndexPath) {
-        UISelectionFeedbackGenerator().selectionChanged()
+        TersoHaptics.selection()
         appState.moveEngine(from: sourceIndexPath.row, to: destinationIndexPath.row)
         DispatchQueue.main.async { [weak self] in
             self?.tableView.reloadData()
