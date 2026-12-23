@@ -220,6 +220,9 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
 
     func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
         if let tab = TersoTab(rawValue: selectedIndex) {
+            if appState.selectedTab != tab {
+                TersoHaptics.selection()
+            }
             appState.selectedTab = tab
         }
     }

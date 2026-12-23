@@ -187,6 +187,7 @@ nonisolated struct MenuAnalysisService: Sendable {
         customPrompt: String? = nil,
         ocrHints: [CameraTextBlock] = [],
         credentials: [ResolvedAICredential],
+        engineOrder: [TranslationEngine] = TranslationEngine.defaultOrder,
         debugFixtureEnabled: Bool
     ) async throws -> MenuAnalysisResult {
         #if DEBUG
@@ -196,15 +197,7 @@ nonisolated struct MenuAnalysisService: Sendable {
         }
         #endif
 
-        guard !credentials.isEmpty else {
-            throw MenuAnalysisFailure.missingAICredential
-        }
-
         let normalized = image.tersoNormalizedUpright(maxDimension: 1500)
-        guard let jpegData = normalized.jpegData(compressionQuality: 0.78) else {
-            throw MenuAnalysisFailure.requestFailed("图片处理失败")
-        }
-
         let basePrompt = Self.buildMenuPrompt(targetLanguage: targetLanguage, ocrHints: ocrHints)
         let prompt: String
         if let custom = customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
@@ -221,27 +214,192 @@ nonisolated struct MenuAnalysisService: Sendable {
             prompt = basePrompt
         }
 
-        var lastFailure: MenuAnalysisFailure = .requestFailed("菜单解析失败")
-        for credential in credentials {
+        // Respect the user's relative priority between Cloud AI and on-device Apple Intelligence.
+        enum MenuEngineStage {
+            case cloudAI
+            case appleIntelligence
+        }
+        var stages: [MenuEngineStage] = []
+        for engine in engineOrder {
+            switch engine {
+            case .customModel where !stages.contains(.cloudAI):
+                stages.append(.cloudAI)
+            case .appleIntelligence where !stages.contains(.appleIntelligence):
+                stages.append(.appleIntelligence)
+            default:
+                break
+            }
+        }
+        if !stages.contains(.cloudAI) { stages.append(.cloudAI) }
+        if !stages.contains(.appleIntelligence) { stages.append(.appleIntelligence) }
+
+        var lastFailure: MenuAnalysisFailure?
+
+        for stage in stages {
             try Task.checkCancellation()
-            do {
-                let rawText = try await callCloudVision(
-                    jpegData: jpegData,
-                    prompt: prompt,
-                    credential: credential
-                )
-                if let parsed = MenuAnalysisParser.parse(rawText: rawText, engineLabel: credential.badgeLabel) {
-                    return parsed
+            switch stage {
+            case .cloudAI:
+                guard !credentials.isEmpty else { continue }
+                guard let jpegData = normalized.jpegData(compressionQuality: 0.78) else {
+                    lastFailure = .requestFailed("图片处理失败")
+                    continue
                 }
-                lastFailure = .requestFailed("\(credential.badgeLabel) 返回格式不兼容")
-            } catch let failure as MenuAnalysisFailure {
-                lastFailure = failure
-            } catch {
-                lastFailure = .requestFailed(error.localizedDescription)
+                for credential in credentials {
+                    try Task.checkCancellation()
+                    do {
+                        let rawText = try await callCloudVision(
+                            jpegData: jpegData,
+                            prompt: prompt,
+                            credential: credential
+                        )
+                        if let parsed = MenuAnalysisParser.parse(rawText: rawText, engineLabel: credential.badgeLabel) {
+                            return parsed
+                        }
+                        lastFailure = .requestFailed("\(credential.badgeLabel) 返回格式不兼容")
+                    } catch let failure as MenuAnalysisFailure {
+                        lastFailure = failure
+                    } catch {
+                        lastFailure = .requestFailed(error.localizedDescription)
+                    }
+                }
+
+            case .appleIntelligence:
+                guard !ocrHints.isEmpty else { continue }
+                if let onDeviceResult = try await analyzeWithOnDeviceAppleIntelligence(
+                    ocrHints: ocrHints,
+                    targetLanguage: targetLanguage
+                ) {
+                    return onDeviceResult
+                }
             }
         }
 
-        throw lastFailure
+        if let lastFailure {
+            throw lastFailure
+        }
+        throw credentials.isEmpty ? MenuAnalysisFailure.missingAICredential : MenuAnalysisFailure.requestFailed("菜单解析失败")
+    }
+
+    /// Safe on-device Apple Intelligence fallback using ONLY `SystemLanguageModel.default`
+    /// grounded strictly on verified Vision OCR lines (never instantiates PCC and never invents dishes).
+    private func analyzeWithOnDeviceAppleIntelligence(
+        ocrHints: [CameraTextBlock],
+        targetLanguage: TranslationLanguage
+    ) async throws -> MenuAnalysisResult? {
+        let model = SystemLanguageModel.default
+        guard case .available = model.availability else { return nil }
+
+        let compactLines = Self.buildCompactOCRMenuLines(from: ocrHints)
+        guard !compactLines.isEmpty else { return nil }
+
+        let instructions = """
+        You are a strict menu organizer. Convert ONLY the provided OCR lines into a single valid JSON object.
+        Never invent dishes or prices not present in the OCR lines.
+        Translate every dish name naturally into \(targetLanguage.displayName) (\(targetLanguage.englishName)).
+        Output ONLY raw JSON, no markdown fences, no commentary.
+        """
+
+        let prompt = """
+        OCR lines from a photo:
+        \(compactLines)
+
+        Return ONLY valid JSON matching:
+        {"isMenu":true,"detectedLanguageCode":"vi-VN","detectedCurrencyCode":"VND","dishes":[{"translatedName":"\(targetLanguage.englishName) dish name","originalName":"exact OCR dish name","originalPrice":40000,"originalCurrency":"VND"}],"fallbackParagraphs":[]}
+        Rules:
+        - Include ONLY real food/drink items present in the OCR lines above (skip headers like Menu, page numbers, watermarks, standalone prices).
+        - `originalName` must be copied verbatim from the OCR dish text.
+        - `translatedName` MUST be translated into \(targetLanguage.englishName).
+        - Parse the numeric price shown beside the dish (e.g. 40.000VND -> 40000 with "VND"; range 50.000-60.000 -> 50000). Use null if no price.
+        - If these lines are clearly NOT a menu, set "isMenu":false, "dishes":[], and put translated paragraphs in "fallbackParagraphs".
+        """
+
+        do {
+            let session = LanguageModelSession(model: model, instructions: instructions)
+            var latest = ""
+            let stream = session.streamResponse(to: prompt)
+            for try await snapshot in stream {
+                try Task.checkCancellation()
+                latest = snapshot.content
+            }
+            guard let parsed = MenuAnalysisParser.parse(rawText: latest, engineLabel: "Apple 智能") else {
+                return nil
+            }
+            if parsed.isMenu && parsed.dishes.isEmpty {
+                return nil
+            }
+            return parsed
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return nil
+        }
+    }
+
+    /// Groups OCR blocks into compact column-ordered dish + same-row price lines so on-device
+    /// Apple Intelligence stays well inside its context window with accurate price alignment.
+    private static func buildCompactOCRMenuLines(from blocks: [CameraTextBlock]) -> String {
+        let cleaned = blocks.filter { !$0.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !cleaned.isEmpty else { return "" }
+
+        let priceBlocks = cleaned.filter { isLikelyPriceLine($0.sourceText) }
+        let textBlocks = cleaned.filter { !isLikelyPriceLine($0.sourceText) }
+
+        // Detect two-column menus: split blocks into left/right halves if both halves have >= 4 lines.
+        let leftHalf = textBlocks.filter { $0.normalizedRect.midX < 0.48 }
+        let rightHalf = textBlocks.filter { $0.normalizedRect.midX >= 0.48 }
+        let orderedText: [CameraTextBlock]
+        if leftHalf.count >= 4 && rightHalf.count >= 4 {
+            orderedText = leftHalf.sorted { $0.normalizedRect.midY < $1.normalizedRect.midY }
+                + rightHalf.sorted { $0.normalizedRect.midY < $1.normalizedRect.midY }
+        } else {
+            orderedText = textBlocks.sorted {
+                if abs($0.normalizedRect.midY - $1.normalizedRect.midY) > 0.025 {
+                    return $0.normalizedRect.midY < $1.normalizedRect.midY
+                }
+                return $0.normalizedRect.minX < $1.normalizedRect.minX
+            }
+        }
+
+        var lines: [String] = []
+        var totalChars = 0
+        for block in orderedText.prefix(42) {
+            let dishText = block.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !dishText.isEmpty else { continue }
+            let inLeftCol = block.normalizedRect.midX < 0.48
+            let matchedPrice = priceBlocks
+                .filter { price in
+                    let sameRow = abs(price.normalizedRect.midY - block.normalizedRect.midY) < 0.036
+                    let toRight = price.normalizedRect.minX >= block.normalizedRect.minX
+                    let sameColumnBand = inLeftCol ? (price.normalizedRect.midX < 0.56) : (price.normalizedRect.midX >= 0.48)
+                    return sameRow && toRight && sameColumnBand
+                }
+                .min(by: { abs($0.normalizedRect.midY - block.normalizedRect.midY) < abs($1.normalizedRect.midY - block.normalizedRect.midY) })
+
+            let line: String
+            if let matchedPrice {
+                line = "- \(dishText) | \(matchedPrice.sourceText.trimmingCharacters(in: .whitespacesAndNewlines))"
+            } else {
+                line = "- \(dishText)"
+            }
+            if totalChars + line.count > 1400 { break }
+            lines.append(line)
+            totalChars += line.count + 1
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func isLikelyPriceLine(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 26 else { return false }
+        let digitCount = trimmed.filter(\.isNumber).count
+        guard digitCount >= 1 else { return false }
+        let stripped = trimmed.replacingOccurrences(
+            of: #"(?i)\b(vnd|usd|eur|jpy|krw|cny|rmb|hkd|twd|sgd|thb|gbp|aud|cad|myr|idr|php|ntd|k|đ|d)\b"#,
+            with: "",
+            options: .regularExpression
+        )
+        let remainingLetters = stripped.unicodeScalars.filter { CharacterSet.letters.contains($0) }
+        return remainingLetters.isEmpty
     }
 
     private func callCloudVision(

@@ -554,8 +554,10 @@ final class AppState {
             self.manualConnectionTest = result
             if case .failure(let msg) = result {
                 self.lastAIErrorSummary = "\(credential.badgeLabel): \(msg)"
+                TersoHaptics.error()
             } else if case .success = result {
                 self.lastAIErrorSummary = nil
+                TersoHaptics.success()
             }
         }
     }
@@ -776,8 +778,10 @@ final class AppState {
             self.chatGPTConnectionTest = result
             if case .failure(let msg) = result {
                 self.lastAIErrorSummary = "ChatGPT: \(msg)"
+                TersoHaptics.error()
             } else if case .success = result {
                 self.lastAIErrorSummary = nil
+                TersoHaptics.success()
             }
         }
     }
@@ -832,8 +836,10 @@ final class AppState {
             self.openRouterConnectionTest = result
             if case .failure(let msg) = result {
                 self.lastAIErrorSummary = "OpenRouter: \(msg)"
+                TersoHaptics.error()
             } else if case .success = result {
                 self.lastAIErrorSummary = nil
+                TersoHaptics.success()
             }
         }
     }
