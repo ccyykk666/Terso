@@ -7,6 +7,11 @@ import UIKit
 @Observable
 @MainActor
 final class AppState {
+    enum InputSide: Equatable, Sendable {
+        case source
+        case target
+    }
+
     // MARK: - Navigation & Sheets
     var selectedTab: TersoTab = .translate
     var isSettingsPresented = false
@@ -14,18 +19,35 @@ final class AppState {
     var isFullScreenPresented = false
 
     // MARK: - Preferences (UserDefaults, non-secret)
-    var defaultEngine: TranslationEngine {
-        didSet { defaults.set(defaultEngine.rawValue, forKey: Keys.defaultEngine) }
+    var preferredAIChannel: AIProviderChannel {
+        didSet { defaults.set(preferredAIChannel.rawValue, forKey: Keys.preferredAIChannel) }
     }
-    var selectedEngine: TranslationEngine
-    var selectedTone: TranslationTone {
-        didSet { defaults.set(selectedTone.rawValue, forKey: Keys.defaultTone) }
+    var aiTimeoutSeconds: Double {
+        didSet { defaults.set(aiTimeoutSeconds, forKey: Keys.aiTimeoutSeconds) }
+    }
+    var appleTimeoutSeconds: Double {
+        didSet { defaults.set(appleTimeoutSeconds, forKey: Keys.appleTimeoutSeconds) }
     }
     var includeUsageNote: Bool {
         didSet { defaults.set(includeUsageNote, forKey: Keys.includeUsageNote) }
     }
     var autoSwitchKeyboard: Bool {
         didSet { defaults.set(autoSwitchKeyboard, forKey: Keys.autoSwitchKeyboard) }
+    }
+    var openRouterTextModel: String {
+        didSet { defaults.set(openRouterTextModel, forKey: Keys.openRouterTextModel) }
+    }
+    var openRouterVisionModel: String {
+        didSet { defaults.set(openRouterVisionModel, forKey: Keys.openRouterVisionModel) }
+    }
+    var preferredTargetCurrencyCode: String? {
+        didSet {
+            if let code = preferredTargetCurrencyCode {
+                defaults.set(code, forKey: Keys.preferredTargetCurrencyCode)
+            } else {
+                defaults.removeObject(forKey: Keys.preferredTargetCurrencyCode)
+            }
+        }
     }
     #if DEBUG
     var debugFixtureEnabled: Bool {
@@ -38,11 +60,25 @@ final class AppState {
     }
     #endif
 
+    // MARK: - OAuth Account States
+    var chatGPTState: OAuthAccountState = .disconnected
+    var openRouterState: OAuthAccountState = .disconnected
+
+    // MARK: - Exchange Rates (Cached daily in UserDefaults)
+    var exchangeRates: ExchangeRateSnapshot?
+    var isRefreshingRates: Bool = false
+    var isUsingOfflineRates: Bool = false
+
     // MARK: - Language State (Tab 1)
-    var sourceLanguage: TranslationLanguage = .chineseSimplified
-    var targetLanguage: TranslationLanguage = .japanese
+    var sourceLanguage: TranslationLanguage = .japanese
+    var targetLanguage: TranslationLanguage = .chineseSimplified
     var detectedSourceLanguage: TranslationLanguage?
     var activeKeyboardPrimaryLanguage: String?
+    var activeInputSide: InputSide = .source
+
+    // MARK: - Camera Language State (Tab 2)
+    var cameraSourceLanguage: TranslationLanguage = .autoDetect
+    var cameraTargetLanguage: TranslationLanguage = .chineseSimplified
 
     // MARK: - Translation Canvas State (Tab 1)
     var sourceText: String = ""
@@ -53,22 +89,29 @@ final class AppState {
     var isUsageNoteExpanded: Bool = false
     var isTranslating: Bool = false
     var isUsingDebugFixtureOutput: Bool = false
+    var lastUsedEngine: TranslationEngine = .systemTranslation
+    var lastUsedEngineLabel: String?
     var currentFailure: TranslationFailure?
     var activeRecordID: UUID?
     var isCurrentFavorite: Bool = false
     var toastMessage: String?
-    var isOCRRecognizing: Bool = false
     var phrasebookVersion: Int = 0
     var keyboardToastText: String?
     private var keyboardToastTask: Task<Void, Never>?
 
-    // System Translation bridge configuration (Apple Translation framework)
+    // MARK: - System Translation Bridge (Apple Translation framework)
     var systemTranslationConfiguration: TranslationSession.Configuration?
     private var pendingSystemRequestID: UUID?
     private var pendingSystemText: String?
     private var pendingSystemConversationTurnID: UUID?
+    private var pendingSystemDirection: InputSide = .source
 
-    // MARK: - Conversation State (Tab 2)
+    // Batch camera system translation bridge (zero cloud quota)
+    var cameraSystemTranslationConfiguration: TranslationSession.Configuration?
+    private var pendingCameraBatchTexts: [String]?
+    private var pendingCameraBatchContinuation: CheckedContinuation<[String]?, Never>?
+
+    // MARK: - Conversation State (Tab 3)
     var topLanguage: TranslationLanguage = .japanese
     var bottomLanguage: TranslationLanguage = .chineseSimplified
     var isTopFlipped: Bool = true
@@ -93,7 +136,10 @@ final class AppState {
 
     // MARK: - Services
     let keychain: KeychainStore
+    let oauthService: OAuthAuthService
     let customModelService: CustomModelService
+    let menuAnalysisService: MenuAnalysisService
+    let exchangeRateService: ExchangeRateService
     let appleIntelligenceService = AppleIntelligenceService()
     let speechSynthesizer = SpeechSynthesizerManager()
     let speechRecognizer = SpeechRecognizerManager()
@@ -106,10 +152,15 @@ final class AppState {
     var modelContext: ModelContext?
 
     private enum Keys {
-        static let defaultEngine = "terso.defaultEngine"
-        static let defaultTone = "terso.defaultTone"
+        static let preferredAIChannel = "terso.v3.preferredAIChannel"
+        static let aiTimeoutSeconds = "terso.v3.aiTimeoutSeconds"
+        static let appleTimeoutSeconds = "terso.v3.appleTimeoutSeconds"
         static let includeUsageNote = "terso.includeUsageNote"
         static let autoSwitchKeyboard = "terso.autoSwitchKeyboard"
+        static let openRouterTextModel = "terso.v3.openRouterTextModel"
+        static let openRouterVisionModel = "terso.v3.openRouterVisionModel"
+        static let preferredTargetCurrencyCode = "terso.v3.preferredTargetCurrencyCode"
+        static let cachedExchangeRates = "terso.v3.cachedExchangeRates"
         static let profiles = "terso.modelProfiles"
         static let activeProfileID = "terso.activeProfileID"
         static let debugFixtureEnabled = "terso.debugFixtureEnabled"
@@ -118,21 +169,31 @@ final class AppState {
     init(
         defaults: UserDefaults = .standard,
         keychain: KeychainStore = KeychainStore(),
-        customModelService: CustomModelService = CustomModelService()
+        customModelService: CustomModelService = CustomModelService(),
+        menuAnalysisService: MenuAnalysisService = MenuAnalysisService(),
+        exchangeRateService: ExchangeRateService = ExchangeRateService()
     ) {
         self.defaults = defaults
         self.keychain = keychain
+        self.oauthService = OAuthAuthService(keychain: keychain, defaults: defaults)
         self.customModelService = customModelService
+        self.menuAnalysisService = menuAnalysisService
+        self.exchangeRateService = exchangeRateService
 
-        let savedEngine = defaults.string(forKey: Keys.defaultEngine)
-            .flatMap(TranslationEngine.init(rawValue:)) ?? .customModel
-        self.defaultEngine = savedEngine
-        self.selectedEngine = savedEngine
+        self.preferredAIChannel = defaults.string(forKey: Keys.preferredAIChannel)
+            .flatMap(AIProviderChannel.init(rawValue:)) ?? .chatGPT
+        let savedAITimeout = defaults.double(forKey: Keys.aiTimeoutSeconds)
+        self.aiTimeoutSeconds = savedAITimeout > 0 ? savedAITimeout : 3.5
+        let savedAppleTimeout = defaults.double(forKey: Keys.appleTimeoutSeconds)
+        self.appleTimeoutSeconds = savedAppleTimeout > 0 ? savedAppleTimeout : 2.5
 
-        self.selectedTone = defaults.string(forKey: Keys.defaultTone)
-            .flatMap(TranslationTone.init(rawValue:)) ?? .natural
         self.includeUsageNote = defaults.object(forKey: Keys.includeUsageNote) as? Bool ?? true
         self.autoSwitchKeyboard = defaults.object(forKey: Keys.autoSwitchKeyboard) as? Bool ?? true
+        self.openRouterTextModel = defaults.string(forKey: Keys.openRouterTextModel)
+            ?? OpenRouterModelOption.textPresets[0].id
+        self.openRouterVisionModel = defaults.string(forKey: Keys.openRouterVisionModel)
+            ?? OpenRouterModelOption.visionPresets[0].id
+        self.preferredTargetCurrencyCode = defaults.string(forKey: Keys.preferredTargetCurrencyCode)
 
         #if DEBUG
         self.debugFixtureEnabled = defaults.object(forKey: Keys.debugFixtureEnabled) as? Bool ?? false
@@ -150,6 +211,12 @@ final class AppState {
             self.activeModelProfileID = self.modelProfiles.first?.id
         }
 
+        if let ratesData = defaults.data(forKey: Keys.cachedExchangeRates),
+           let snapshot = try? JSONDecoder().decode(ExchangeRateSnapshot.self, from: ratesData) {
+            self.exchangeRates = snapshot
+        }
+
+        reloadOAuthStates()
         refreshAppleIntelligenceAvailability()
     }
 
@@ -160,6 +227,18 @@ final class AppState {
             return match
         }
         return modelProfiles.first
+    }
+
+    var availableAIChannels: [AIProviderChannel] {
+        var channels: [AIProviderChannel] = []
+        if chatGPTState.isConnected { channels.append(.chatGPT) }
+        if openRouterState.isConnected { channels.append(.openRouter) }
+        if let profile = activeModelProfile,
+           let key = keychain.loadKey(for: profile.id),
+           !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            channels.append(.manualProfile)
+        }
+        return channels
     }
 
     var effectiveSourceLanguage: TranslationLanguage {
@@ -177,6 +256,11 @@ final class AppState {
         return sourceLanguage.locale
     }
 
+    var effectiveTargetKeyboardLocale: Locale? {
+        guard autoSwitchKeyboard else { return nil }
+        return targetLanguage.locale
+    }
+
     var sourceHeaderTitle: String {
         if sourceLanguage.isAutoDetect {
             if let detected = detectedSourceLanguage {
@@ -189,60 +273,165 @@ final class AppState {
 
     var keyboardBadgeText: String? {
         guard autoSwitchKeyboard else { return nil }
+        if activeInputSide == .target {
+            return targetLanguage.keyboardBadgeText
+        }
         if sourceLanguage.isAutoDetect {
             return detectedSourceLanguage?.keyboardBadgeText
         }
         return sourceLanguage.keyboardBadgeText
     }
 
-    var engineStatusBadgeText: String? {
-        switch selectedEngine {
-        case .appleIntelligence:
-            #if DEBUG
-            if debugFixtureEnabled { return "端侧" }
-            #endif
-            return appleIntelligenceAvailability.canvasBadgeText
-        case .systemTranslation:
-            return nil
-        case .customModel:
-            if let profile = activeModelProfile {
-                return profile.badgeText
+    func effectiveTargetCurrencyCode(for language: TranslationLanguage) -> String {
+        preferredTargetCurrencyCode ?? language.defaultCurrencyCode
+    }
+
+    // MARK: - OAuth Account Lifecycle
+
+    func reloadOAuthStates() {
+        if let tokens = oauthService.loadChatGPTTokens() {
+            let isExpired: Bool
+            if let exp = tokens.expiresAt, exp < Date(), tokens.refreshToken == nil {
+                isExpired = true
+            } else {
+                isExpired = false
             }
-            return "未配置"
+            chatGPTState = isExpired ? .expired : .connected(subtitle: tokens.email ?? "已登录")
+        } else {
+            chatGPTState = .disconnected
+        }
+
+        if let key = oauthService.loadOpenRouterKey(), !key.isEmpty {
+            openRouterState = .connected(subtitle: "已登录")
+        } else {
+            openRouterState = .disconnected
         }
     }
 
-    func engineUIDotColor(for engine: TranslationEngine) -> UIColor {
-        switch engine {
-        case .appleIntelligence:
-            #if DEBUG
-            if debugFixtureEnabled { return TersoTheme.uiEngineAppleAI }
-            #endif
-            return appleIntelligenceAvailability.isAvailable ? TersoTheme.uiEngineAppleAI : .tertiaryLabel
-        case .systemTranslation:
-            return TersoTheme.uiEngineSystem
-        case .customModel:
-            if currentFailure != nil && selectedEngine == .customModel && activeModelProfile != nil {
-                return TersoTheme.uiDanger
-            }
-            return activeModelProfile != nil ? TersoTheme.uiEngineCustom : TersoTheme.uiWarning
+    func signInWithChatGPT(anchor: UIWindow?) async throws {
+        chatGPTState = .authenticating
+        do {
+            let tokens = try await oauthService.signInWithChatGPT(anchor: anchor)
+            chatGPTState = .connected(subtitle: tokens.email ?? "已登录")
+            preferredAIChannel = .chatGPT
+            showToast("ChatGPT 已登录")
+        } catch let error as OAuthError {
+            reloadOAuthStates()
+            throw error
+        } catch {
+            reloadOAuthStates()
+            throw OAuthError.networkOrExpired(error.localizedDescription)
         }
     }
 
-    func engineDotColor(for engine: TranslationEngine) -> Color {
-        switch engine {
-        case .appleIntelligence:
-            #if DEBUG
-            if debugFixtureEnabled { return TersoTheme.engineAppleAI }
-            #endif
-            return appleIntelligenceAvailability.isAvailable ? TersoTheme.engineAppleAI : Color(.tertiaryLabel)
-        case .systemTranslation:
-            return TersoTheme.engineSystem
-        case .customModel:
-            if currentFailure != nil && selectedEngine == .customModel && activeModelProfile != nil {
-                return TersoTheme.danger
+    func signOutChatGPT() {
+        oauthService.signOutChatGPT()
+        reloadOAuthStates()
+    }
+
+    func signInWithOpenRouter(anchor: UIWindow?) async throws {
+        openRouterState = .authenticating
+        do {
+            _ = try await oauthService.signInWithOpenRouter(anchor: anchor)
+            openRouterState = .connected(subtitle: "已登录")
+            if !chatGPTState.isConnected {
+                preferredAIChannel = .openRouter
             }
-            return activeModelProfile != nil ? TersoTheme.engineCustom : TersoTheme.warning
+            showToast("OpenRouter 已登录")
+        } catch let error as OAuthError {
+            reloadOAuthStates()
+            throw error
+        } catch {
+            reloadOAuthStates()
+            throw OAuthError.networkOrExpired(error.localizedDescription)
+        }
+    }
+
+    func signOutOpenRouter() {
+        oauthService.signOutOpenRouter()
+        reloadOAuthStates()
+    }
+
+    /// Resolves the highest-priority ready cloud AI credential according to user preference.
+    func resolveActiveAICredential() async -> ResolvedAICredential? {
+        let ordered: [AIProviderChannel] = {
+            var list = [preferredAIChannel]
+            for ch in AIProviderChannel.allCases where !list.contains(ch) {
+                list.append(ch)
+            }
+            return list
+        }()
+
+        for channel in ordered {
+            switch channel {
+            case .chatGPT:
+                if let token = await oauthService.validChatGPTAccessToken() {
+                    return ResolvedAICredential(
+                        channel: .chatGPT,
+                        badgeLabel: "ChatGPT",
+                        transport: .openAIResponsesAPI,
+                        bearerToken: token,
+                        textModel: "gpt-4o-mini",
+                        visionModel: "gpt-4o",
+                        extraHeaders: [:]
+                    )
+                } else if oauthService.loadChatGPTTokens() != nil {
+                    chatGPTState = .expired
+                }
+            case .openRouter:
+                if let key = oauthService.loadOpenRouterKey(), !key.isEmpty {
+                    return ResolvedAICredential(
+                        channel: .openRouter,
+                        badgeLabel: "OpenRouter",
+                        transport: .openAIChatCompletions(baseURL: "https://openrouter.ai/api/v1"),
+                        bearerToken: key,
+                        textModel: openRouterTextModel,
+                        visionModel: openRouterVisionModel,
+                        extraHeaders: [
+                            "HTTP-Referer": "https://terso.airhost.site",
+                            "X-Title": "Terso",
+                        ]
+                    )
+                }
+            case .manualProfile:
+                if let profile = activeModelProfile,
+                   let key = keychain.loadKey(for: profile.id),
+                   !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return ResolvedAICredential(
+                        channel: .manualProfile,
+                        badgeLabel: profile.badgeText,
+                        transport: .openAIChatCompletions(baseURL: profile.baseURL),
+                        bearerToken: key,
+                        textModel: profile.modelName,
+                        visionModel: profile.effectiveVisionModelName,
+                        extraHeaders: [:]
+                    )
+                }
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Exchange Rates
+
+    func refreshExchangeRatesIfNeeded(force: Bool = false) {
+        if !force, let cached = exchangeRates, Date().timeIntervalSince(cached.updatedAt) < 12 * 3600 {
+            return
+        }
+        guard !isRefreshingRates else { return }
+        isRefreshingRates = true
+        Task {
+            let fresh = await exchangeRateService.fetchLatestRates()
+            self.isRefreshingRates = false
+            if let fresh {
+                self.exchangeRates = fresh
+                self.isUsingOfflineRates = false
+                if let encoded = try? JSONEncoder().encode(fresh) {
+                    self.defaults.set(encoded, forKey: Keys.cachedExchangeRates)
+                }
+            } else if self.exchangeRates != nil {
+                self.isUsingOfflineRates = true
+            }
         }
     }
 
@@ -262,6 +451,7 @@ final class AppState {
         if !language.isAutoDetect {
             detectedSourceLanguage = nil
         }
+        activeInputSide = .source
         flashKeyboardBadgeIfNeeded()
         if !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             triggerTranslation(immediate: true)
@@ -271,11 +461,17 @@ final class AppState {
     func selectTargetLanguage(_ language: TranslationLanguage) {
         if !sourceLanguage.isAutoDetect && language == sourceLanguage {
             sourceLanguage = targetLanguage
-            flashKeyboardBadgeIfNeeded()
         }
         targetLanguage = language
-        if !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            triggerTranslation(immediate: true)
+        flashKeyboardBadgeIfNeeded()
+        if activeInputSide == .source {
+            if !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                triggerTranslation(immediate: true)
+            }
+        } else {
+            if !translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                triggerTranslation(immediate: true)
+            }
         }
     }
 
@@ -285,15 +481,27 @@ final class AppState {
         sourceLanguage = currentTarget
         targetLanguage = currentSource
         detectedSourceLanguage = nil
-        flashKeyboardBadgeIfNeeded()
 
-        if !translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            sourceText = translatedText
-            translatedText = ""
+        let oldSource = sourceText
+        let oldTranslated = translatedText
+        if !oldTranslated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sourceText = oldTranslated
+            translatedText = oldSource
+            activeInputSide = .source
             pronunciation = nil
             usageNote = nil
+            flashKeyboardBadgeIfNeeded()
             triggerTranslation(immediate: true)
+        } else {
+            flashKeyboardBadgeIfNeeded()
         }
+    }
+
+    func swapCameraLanguages() {
+        let currentSource = cameraSourceLanguage.isAutoDetect ? .english : cameraSourceLanguage
+        let currentTarget = cameraTargetLanguage
+        cameraSourceLanguage = currentTarget
+        cameraTargetLanguage = currentSource
     }
 
     func flashKeyboardBadgeIfNeeded() {
@@ -304,57 +512,65 @@ final class AppState {
         }
         keyboardToastText = badge
         keyboardToastTask = Task {
-            try? await Task.sleep(for: .seconds(2.2))
+            try? await Task.sleep(for: .seconds(2.0))
             if !Task.isCancelled {
                 keyboardToastText = nil
             }
         }
     }
 
-    // MARK: - Engine & Tone Switching
-
-    func selectEngine(_ engine: TranslationEngine) {
-        guard selectedEngine != engine else { return }
-        cancelActiveTranslation(silent: true)
-        selectedEngine = engine
-        currentFailure = nil
-        if !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            triggerTranslation(immediate: true)
-        }
-    }
-
-    func selectTone(_ tone: TranslationTone) {
-        guard selectedTone != tone else { return }
-        selectedTone = tone
-        if selectedEngine == .customModel, !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            triggerTranslation(immediate: true)
-        }
-    }
+    // MARK: - Bidirectional Text Input
 
     func handleSourceTextChanged(_ newText: String) {
+        activeInputSide = .source
         sourceText = newText
         let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            cancelActiveTranslation(silent: true)
-            translatedText = ""
-            pronunciation = nil
-            usageNote = nil
-            currentFailure = nil
-            detectedSourceLanguage = nil
-            activeRecordID = nil
-            isCurrentFavorite = false
-            isUsingDebugFixtureOutput = false
+            resetTranslationResult()
             return
         }
-
         if sourceLanguage.isAutoDetect {
             detectedSourceLanguage = TranslationLanguage.detect(in: trimmed)
         }
         triggerTranslation(immediate: false)
     }
 
+    func handleTargetTextChanged(_ newText: String) {
+        activeInputSide = .target
+        translatedText = newText
+        let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            cancelActiveTranslation(silent: true)
+            sourceText = ""
+            pronunciation = nil
+            usageNote = nil
+            currentFailure = nil
+            lastUsedEngineLabel = nil
+            activeRecordID = nil
+            isCurrentFavorite = false
+            isUsingDebugFixtureOutput = false
+            return
+        }
+        triggerTranslation(immediate: false)
+    }
+
+    private func resetTranslationResult() {
+        cancelActiveTranslation(silent: true)
+        translatedText = ""
+        pronunciation = nil
+        usageNote = nil
+        isUsageNoteExpanded = false
+        currentFailure = nil
+        lastUsedEngineLabel = nil
+        detectedSourceLanguage = nil
+        activeRecordID = nil
+        isCurrentFavorite = false
+        isUsingDebugFixtureOutput = false
+    }
+
     func clearSource() {
-        handleSourceTextChanged("")
+        sourceText = ""
+        resetTranslationResult()
     }
 
     func pasteFromClipboard() {
@@ -369,11 +585,19 @@ final class AppState {
     }
 
     func copyTranslation() {
-        let text = translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = activeOutputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         UIPasteboard.general.string = text
         showToast("已复制")
         AccessibilityNotification.Announcement("已复制").post()
+    }
+
+    var activeOutputText: String {
+        activeInputSide == .source ? translatedText : sourceText
+    }
+
+    var activeOutputLanguage: TranslationLanguage {
+        activeInputSide == .source ? targetLanguage : effectiveSourceLanguage
     }
 
     func showToast(_ message: String) {
@@ -387,7 +611,7 @@ final class AppState {
         }
     }
 
-    // MARK: - Translation Execution & Cancellation
+    // MARK: - 3-Engine Auto-Routing Cascade (AI -> Apple Intelligence -> System Translation)
 
     func cancelActiveTranslation(silent: Bool = true) {
         debounceTask?.cancel()
@@ -398,13 +622,12 @@ final class AppState {
         pendingSystemText = nil
         activeRequestID = UUID()
         isTranslating = false
-        if silent {
-            // Never show an error alert on user cancellation or superseding input.
-        }
     }
 
     func triggerTranslation(immediate: Bool) {
-        let text = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let direction = activeInputSide
+        let raw = direction == .source ? sourceText : translatedText
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
 
         debounceTask?.cancel()
@@ -414,91 +637,64 @@ final class AppState {
         activeRequestID = requestID
 
         if immediate {
-            startTranslation(text: text, requestID: requestID)
+            startAutoRoutedTranslation(text: text, direction: direction, requestID: requestID)
         } else {
             debounceTask = Task {
                 try? await Task.sleep(for: .milliseconds(450))
                 guard !Task.isCancelled, self.activeRequestID == requestID else { return }
-                self.startTranslation(text: text, requestID: requestID)
+                self.startAutoRoutedTranslation(text: text, direction: direction, requestID: requestID)
             }
         }
     }
 
-    private func startTranslation(text: String, requestID: UUID) {
+    private func startAutoRoutedTranslation(text: String, direction: InputSide, requestID: UUID) {
         currentFailure = nil
         isTranslating = true
         isUsingDebugFixtureOutput = false
-
-        switch selectedEngine {
-        case .customModel:
-            guard let profile = activeModelProfile else {
-                isTranslating = false
-                translatedText = ""
-                pronunciation = nil
-                usageNote = nil
-                currentFailure = .unconfiguredCustomModel
-                return
-            }
-            let apiKey = keychain.loadKey(for: profile.id) ?? ""
-            guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                isTranslating = false
-                currentFailure = .unauthorized
-                return
-            }
-
+        pronunciation = nil
+        usageNote = nil
+        isUsageNoteExpanded = false
+        lastUsedEngineLabel = nil
+        if direction == .source {
             translatedText = ""
-            pronunciation = nil
-            usageNote = nil
+        } else {
+            sourceText = ""
+        }
 
-            let src = sourceLanguage
-            let dst = targetLanguage
-            let tone = selectedTone
-            let includeNote = includeUsageNote
+        let src = direction == .source ? sourceLanguage : targetLanguage
+        let dst = direction == .source ? targetLanguage : effectiveSourceLanguage
+        let includeNote = includeUsageNote
+        let aiTimeout = aiTimeoutSeconds
+        let appleTimeout = appleTimeoutSeconds
 
-            activeTranslationTask = Task {
-                do {
-                    let stream = customModelService.streamTranslate(
-                        text: text,
-                        source: src,
-                        target: dst,
-                        tone: tone,
-                        includeUsageNote: includeNote,
-                        profile: profile,
-                        apiKey: apiKey
-                    )
-                    var latest: TranslationOutput?
-                    for try await partial in stream {
-                        guard self.activeRequestID == requestID, !Task.isCancelled else { return }
-                        latest = partial
-                        self.translatedText = partial.translatedText
-                        self.pronunciation = partial.pronunciation
-                        self.usageNote = partial.usageNote
-                    }
-                    guard self.activeRequestID == requestID, !Task.isCancelled else { return }
-                    self.isTranslating = false
-                    if let latest, !latest.translatedText.isEmpty {
-                        self.persistRecord(
-                            sourceText: text,
-                            output: latest,
-                            source: self.effectiveSourceLanguage,
+        activeTranslationTask = Task {
+            // Stage 1: Cloud AI (ChatGPT OAuth -> OpenRouter OAuth -> Manual Profile) with first-chunk timeout
+            if let credential = await resolveActiveAICredential() {
+                let succeeded = await runStreamWithFirstChunkTimeout(
+                    timeoutSeconds: aiTimeout,
+                    requestID: requestID,
+                    direction: direction,
+                    engine: .customModel,
+                    engineLabel: credential.badgeLabel,
+                    source: src,
+                    target: dst,
+                    sourceText: text,
+                    streamProvider: {
+                        self.customModelService.streamTranslate(
+                            text: text,
+                            source: src,
                             target: dst,
-                            engine: .customModel,
-                            engineDetail: profile.badgeText,
-                            tone: tone
+                            includeUsageNote: includeNote,
+                            credential: credential
                         )
                     }
-                } catch let failure as TranslationFailure {
-                    guard self.activeRequestID == requestID, !Task.isCancelled else { return }
-                    self.isTranslating = false
-                    self.currentFailure = failure
-                } catch {
-                    guard self.activeRequestID == requestID, !Task.isCancelled else { return }
-                    self.isTranslating = false
-                    self.currentFailure = .incompatibleResponse
+                )
+                if succeeded || Task.isCancelled || self.activeRequestID != requestID {
+                    return
                 }
             }
 
-        case .appleIntelligence:
+            // Stage 2: Apple Intelligence (Foundation Models) with first-chunk timeout
             refreshAppleIntelligenceAvailability()
             #if DEBUG
             let fixtureOn = debugFixtureEnabled
@@ -506,126 +702,145 @@ final class AppState {
             let fixtureOn = false
             #endif
 
-            if !fixtureOn && !appleIntelligenceAvailability.isAvailable {
-                isTranslating = false
-                translatedText = ""
-                pronunciation = nil
-                usageNote = nil
-                currentFailure = .appleIntelligenceUnavailable(appleIntelligenceAvailability)
-                return
-            }
-
-            translatedText = ""
-            pronunciation = nil
-            usageNote = nil
-
-            let src = sourceLanguage
-            let dst = targetLanguage
-
-            activeTranslationTask = Task {
-                do {
-                    let stream = appleIntelligenceService.streamTranslate(
-                        text: text,
-                        source: src,
-                        target: dst,
-                        debugFixtureEnabled: fixtureOn
-                    )
-                    var latest: TranslationOutput?
-                    for try await partial in stream {
-                        guard self.activeRequestID == requestID, !Task.isCancelled else { return }
-                        latest = partial
-                        self.translatedText = partial.translatedText
-                        self.pronunciation = partial.pronunciation
-                        self.usageNote = partial.usageNote
-                        self.isUsingDebugFixtureOutput = partial.isDebugFixture
-                    }
-                    guard self.activeRequestID == requestID, !Task.isCancelled else { return }
-                    self.isTranslating = false
-                    if let latest, !latest.translatedText.isEmpty {
-                        self.persistRecord(
-                            sourceText: text,
-                            output: latest,
-                            source: self.effectiveSourceLanguage,
-                            target: dst,
-                            engine: .appleIntelligence,
-                            engineDetail: self.engineStatusBadgeText,
-                            tone: .natural
-                        )
-                    }
-                } catch let failure as TranslationFailure {
-                    guard self.activeRequestID == requestID, !Task.isCancelled else { return }
-                    self.isTranslating = false
-                    self.currentFailure = failure
-                } catch {
-                    guard self.activeRequestID == requestID, !Task.isCancelled else { return }
-                    self.isTranslating = false
-                    self.currentFailure = .customMessage("Apple 智能暂不可用")
-                }
-            }
-
-        case .systemTranslation:
-            #if DEBUG
-            if debugFixtureEnabled {
-                translatedText = ""
-                pronunciation = nil
-                usageNote = nil
-                let dst = targetLanguage
-                let src = sourceLanguage
-                activeTranslationTask = Task {
-                    do {
-                        let stream = appleIntelligenceService.streamTranslate(
+            if fixtureOn || appleIntelligenceAvailability.isAvailable {
+                let succeeded = await runStreamWithFirstChunkTimeout(
+                    timeoutSeconds: appleTimeout,
+                    requestID: requestID,
+                    direction: direction,
+                    engine: .appleIntelligence,
+                    engineLabel: "Apple 智能",
+                    source: src,
+                    target: dst,
+                    sourceText: text,
+                    streamProvider: {
+                        self.appleIntelligenceService.streamTranslate(
                             text: text,
                             source: src,
                             target: dst,
-                            debugFixtureEnabled: true
+                            debugFixtureEnabled: fixtureOn
                         )
-                        var latest: TranslationOutput?
-                        for try await partial in stream {
-                            guard self.activeRequestID == requestID, !Task.isCancelled else { return }
-                            latest = partial
-                            self.translatedText = partial.translatedText
-                            self.pronunciation = partial.pronunciation
-                            self.usageNote = nil
-                            self.isUsingDebugFixtureOutput = true
-                        }
-                        guard self.activeRequestID == requestID, !Task.isCancelled else { return }
-                        self.isTranslating = false
-                        if let latest, !latest.translatedText.isEmpty {
-                            self.persistRecord(
-                                sourceText: text,
-                                output: latest,
-                                source: self.effectiveSourceLanguage,
-                                target: dst,
-                                engine: .systemTranslation,
-                                engineDetail: "离线",
-                                tone: .natural
-                            )
-                        }
-                    } catch {
-                        guard self.activeRequestID == requestID, !Task.isCancelled else { return }
-                        self.isTranslating = false
                     }
+                )
+                if succeeded || Task.isCancelled || self.activeRequestID != requestID {
+                    return
                 }
-                return
             }
-            #endif
 
-            translatedText = ""
-            pronunciation = nil
-            usageNote = nil
-            pendingSystemRequestID = requestID
-            pendingSystemText = text
-            pendingSystemConversationTurnID = nil
+            // Stage 3: Apple System Translation (offline-capable fallback)
+            guard !Task.isCancelled, self.activeRequestID == requestID else { return }
+            self.dispatchSystemTranslation(
+                text: text,
+                source: src,
+                target: dst,
+                direction: direction,
+                requestID: requestID,
+                conversationTurnID: nil
+            )
+        }
+    }
 
-            let srcLang = sourceLanguage.isAutoDetect ? nil : sourceLanguage.localeLanguage
-            let dstLang = targetLanguage.localeLanguage
-            if systemTranslationConfiguration == nil {
-                systemTranslationConfiguration = TranslationSession.Configuration(source: srcLang, target: dstLang)
-            } else {
-                systemTranslationConfiguration?.source = srcLang
-                systemTranslationConfiguration?.target = dstLang
-                systemTranslationConfiguration?.invalidate()
+    /// Streams from an engine while enforcing a strict first-token timeout.
+    /// Returns `true` if a complete output was produced, or `false` if it timed out / errored before first token
+    /// (allowing silent immediate fallback to the next engine).
+    private func runStreamWithFirstChunkTimeout(
+        timeoutSeconds: Double,
+        requestID: UUID,
+        direction: InputSide,
+        engine: TranslationEngine,
+        engineLabel: String,
+        source: TranslationLanguage,
+        target: TranslationLanguage,
+        sourceText: String,
+        streamProvider: () -> AsyncThrowingStream<TranslationOutput, Error>
+    ) async -> Bool {
+        let stream = streamProvider()
+        var receivedFirstChunk = false
+        var latestOutput: TranslationOutput?
+
+        let streamTask = Task { () throws -> TranslationOutput? in
+            for try await partial in stream {
+                try Task.checkCancellation()
+                await MainActor.run {
+                    guard self.activeRequestID == requestID else { return }
+                    receivedFirstChunk = true
+                    latestOutput = partial
+                    if direction == .source {
+                        self.translatedText = partial.translatedText
+                    } else {
+                        self.sourceText = partial.translatedText
+                    }
+                    self.pronunciation = partial.pronunciation
+                    self.usageNote = partial.usageNote
+                    self.isUsingDebugFixtureOutput = partial.isDebugFixture
+                    self.lastUsedEngine = engine
+                    self.lastUsedEngineLabel = engineLabel
+                }
             }
+            return latestOutput
+        }
+
+        let watchdogTask = Task {
+            try? await Task.sleep(for: .milliseconds(Int(timeoutSeconds * 1000)))
+            let shouldTimeout = await MainActor.run { !receivedFirstChunk && !Task.isCancelled }
+            if shouldTimeout {
+                streamTask.cancel()
+            }
+        }
+
+        do {
+            let finalOutput = try await streamTask.value
+            watchdogTask.cancel()
+            guard activeRequestID == requestID, !Task.isCancelled else { return true }
+            if let finalOutput, !finalOutput.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                isTranslating = false
+                lastUsedEngine = engine
+                lastUsedEngineLabel = engineLabel
+                persistRecord(
+                    sourceText: sourceText,
+                    output: finalOutput,
+                    source: source.isAutoDetect ? (detectedSourceLanguage ?? .chineseSimplified) : source,
+                    target: target,
+                    engine: engine,
+                    engineDetail: engineLabel
+                )
+                return true
+            }
+            return false
+        } catch {
+            watchdogTask.cancel()
+            // If we already streamed partial content, keep what we have instead of blanking the UI;
+            // otherwise silently fall through to the next engine in the cascade.
+            if let partial = latestOutput, !partial.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if activeRequestID == requestID {
+                    isTranslating = false
+                }
+                return true
+            }
+            return false
+        }
+    }
+
+    private func dispatchSystemTranslation(
+        text: String,
+        source: TranslationLanguage,
+        target: TranslationLanguage,
+        direction: InputSide,
+        requestID: UUID,
+        conversationTurnID: UUID?
+    ) {
+        pendingSystemRequestID = requestID
+        pendingSystemText = text
+        pendingSystemConversationTurnID = conversationTurnID
+        pendingSystemDirection = direction
+
+        let srcLang = source.isAutoDetect ? nil : source.localeLanguage
+        let dstLang = target.localeLanguage
+        if systemTranslationConfiguration == nil {
+            systemTranslationConfiguration = TranslationSession.Configuration(source: srcLang, target: dstLang)
+        } else {
+            systemTranslationConfiguration?.source = srcLang
+            systemTranslationConfiguration?.target = dstLang
+            systemTranslationConfiguration?.invalidate()
         }
     }
 
@@ -633,16 +848,22 @@ final class AppState {
         let requestID: UUID
         let text: String
         let conversationTurnID: UUID?
+        let direction: InputSide
     }
 
     func takePendingSystemTranslationJob() -> SystemTranslationJob? {
         guard let requestID = pendingSystemRequestID,
               let text = pendingSystemText
         else { return nil }
+        pendingSystemRequestID = nil
+        pendingSystemText = nil
+        let turnID = pendingSystemConversationTurnID
+        pendingSystemConversationTurnID = nil
         return SystemTranslationJob(
             requestID: requestID,
             text: text,
-            conversationTurnID: pendingSystemConversationTurnID
+            conversationTurnID: turnID,
+            direction: pendingSystemDirection
         )
     }
 
@@ -660,37 +881,93 @@ final class AppState {
         }
 
         guard activeRequestID == job.requestID else { return }
-        translatedText = targetText
+        if job.direction == .source {
+            translatedText = targetText
+        } else {
+            sourceText = targetText
+        }
         pronunciation = nil
         usageNote = nil
         isTranslating = false
         currentFailure = nil
+        lastUsedEngine = .systemTranslation
+        lastUsedEngineLabel = "系统翻译"
 
+        let src = job.direction == .source ? effectiveSourceLanguage : targetLanguage
+        let dst = job.direction == .source ? targetLanguage : effectiveSourceLanguage
         persistRecord(
             sourceText: job.text,
             output: TranslationOutput(translatedText: targetText),
-            source: effectiveSourceLanguage,
-            target: targetLanguage,
+            source: src,
+            target: dst,
             engine: .systemTranslation,
-            engineDetail: "离线",
-            tone: .natural
+            engineDetail: "系统翻译"
         )
     }
 
     func failSystemTranslation(job: SystemTranslationJob) {
         if let turnID = job.conversationTurnID {
             if let index = conversationTurns.firstIndex(where: { $0.id == turnID }) {
-                conversationTurns[index].translatedText = "系统翻译不可用"
+                conversationTurns[index].translatedText = "暂不可译"
                 conversationTurns[index].isStreaming = false
             }
             return
         }
         guard activeRequestID == job.requestID else { return }
         isTranslating = false
-        currentFailure = .systemTranslationUnavailable("系统翻译不可用")
+        currentFailure = .systemTranslationUnavailable("暂不可译")
     }
 
-    // MARK: - Conversation Actions (Tab 2)
+    // MARK: - Live Camera Batch System Translation (Zero Cloud Quota)
+
+    func translateCameraTexts(
+        _ texts: [String],
+        source: TranslationLanguage,
+        target: TranslationLanguage
+    ) async -> [String]? {
+        guard !texts.isEmpty else { return [] }
+        #if DEBUG
+        if debugFixtureEnabled {
+            return texts.map { "[\(target.shortName)] \($0)" }
+        }
+        #endif
+
+        // Cancel any previous unfinished batch request cleanly.
+        if let prev = pendingCameraBatchContinuation {
+            pendingCameraBatchContinuation = nil
+            pendingCameraBatchTexts = nil
+            prev.resume(returning: nil)
+        }
+
+        return await withCheckedContinuation { continuation in
+            pendingCameraBatchTexts = texts
+            pendingCameraBatchContinuation = continuation
+
+            let srcLang = source.isAutoDetect ? nil : source.localeLanguage
+            let dstLang = target.localeLanguage
+            if cameraSystemTranslationConfiguration == nil {
+                cameraSystemTranslationConfiguration = TranslationSession.Configuration(source: srcLang, target: dstLang)
+            } else {
+                cameraSystemTranslationConfiguration?.source = srcLang
+                cameraSystemTranslationConfiguration?.target = dstLang
+                cameraSystemTranslationConfiguration?.invalidate()
+            }
+        }
+    }
+
+    func takePendingCameraBatchTexts() -> [String]? {
+        let texts = pendingCameraBatchTexts
+        pendingCameraBatchTexts = nil
+        return texts
+    }
+
+    func completeCameraBatchTranslation(_ results: [String]?) {
+        let cont = pendingCameraBatchContinuation
+        pendingCameraBatchContinuation = nil
+        cont?.resume(returning: results)
+    }
+
+    // MARK: - Conversation Actions (Tab 3)
 
     func submitConversationText(_ rawText: String, from side: ConversationTurn.SpeakerSide) {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -708,46 +985,18 @@ final class AppState {
         )
         conversationTurns.append(turn)
         let turnID = turn.id
-
-        // Pick an available engine; fall back gracefully with a subtle banner when needed.
-        var engineToUse = selectedEngine
         conversationFallbackBanner = nil
 
-        if engineToUse == .customModel && activeModelProfile == nil {
-            engineToUse = .systemTranslation
-            conversationFallbackBanner = "已切至系统翻译"
-        } else if engineToUse == .appleIntelligence {
-            refreshAppleIntelligenceAvailability()
-            #if DEBUG
-            let available = appleIntelligenceAvailability.isAvailable || debugFixtureEnabled
-            #else
-            let available = appleIntelligenceAvailability.isAvailable
-            #endif
-            if !available {
-                if activeModelProfile != nil {
-                    engineToUse = .customModel
-                    conversationFallbackBanner = "已切至自定义模型"
-                } else {
-                    engineToUse = .systemTranslation
-                    conversationFallbackBanner = "已切至系统翻译"
-                }
-            }
-        }
-
-        switch engineToUse {
-        case .customModel:
-            guard let profile = activeModelProfile else { return }
-            let apiKey = keychain.loadKey(for: profile.id) ?? ""
-            Task {
+        Task {
+            // 1. Try active cloud AI
+            if let credential = await resolveActiveAICredential() {
                 do {
                     let stream = customModelService.streamTranslate(
                         text: text,
                         source: src,
                         target: dst,
-                        tone: selectedTone,
                         includeUsageNote: false,
-                        profile: profile,
-                        apiKey: apiKey
+                        credential: credential
                     )
                     var finalResult = ""
                     for try await partial in stream {
@@ -756,38 +1005,36 @@ final class AppState {
                             self.conversationTurns[idx].translatedText = partial.translatedText
                         }
                     }
-                    if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
-                        self.conversationTurns[idx].isStreaming = false
-                    }
                     if !finalResult.isEmpty {
+                        if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
+                            self.conversationTurns[idx].isStreaming = false
+                        }
                         self.persistRecord(
                             sourceText: text,
                             output: TranslationOutput(translatedText: finalResult),
                             source: src,
                             target: dst,
                             engine: .customModel,
-                            engineDetail: profile.badgeText,
-                            tone: self.selectedTone
+                            engineDetail: credential.badgeLabel
                         )
                         if self.autoSpeakConversation {
                             self.speechSynthesizer.speak(finalResult, language: dst, identifier: turnID.uuidString)
                         }
+                        return
                     }
                 } catch {
-                    if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
-                        self.conversationTurns[idx].translatedText = (error as? LocalizedError)?.errorDescription ?? "翻译失败，请稍后重试。"
-                        self.conversationTurns[idx].isStreaming = false
-                    }
+                    // Fall through to Apple Intelligence / System Translation
                 }
             }
 
-        case .appleIntelligence:
+            // 2. Try Apple Intelligence
+            refreshAppleIntelligenceAvailability()
             #if DEBUG
             let fixtureOn = debugFixtureEnabled
             #else
             let fixtureOn = false
             #endif
-            Task {
+            if fixtureOn || appleIntelligenceAvailability.isAvailable {
                 do {
                     let stream = appleIntelligenceService.streamTranslate(
                         text: text,
@@ -802,86 +1049,38 @@ final class AppState {
                             self.conversationTurns[idx].translatedText = partial.translatedText
                         }
                     }
-                    if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
-                        self.conversationTurns[idx].isStreaming = false
-                    }
                     if !finalResult.isEmpty {
+                        if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
+                            self.conversationTurns[idx].isStreaming = false
+                        }
                         self.persistRecord(
                             sourceText: text,
                             output: TranslationOutput(translatedText: finalResult, isDebugFixture: fixtureOn),
                             source: src,
                             target: dst,
                             engine: .appleIntelligence,
-                            engineDetail: self.appleIntelligenceAvailability.canvasBadgeText,
-                            tone: .natural
+                            engineDetail: "Apple 智能"
                         )
                         if self.autoSpeakConversation {
                             self.speechSynthesizer.speak(finalResult, language: dst, identifier: turnID.uuidString)
                         }
+                        return
                     }
                 } catch {
-                    if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
-                        self.conversationTurns[idx].translatedText = (error as? LocalizedError)?.errorDescription ?? "Apple 智能暂不可用。"
-                        self.conversationTurns[idx].isStreaming = false
-                    }
+                    // Fall through to System Translation
                 }
             }
 
-        case .systemTranslation:
-            #if DEBUG
-            if debugFixtureEnabled {
-                Task {
-                    let stream = appleIntelligenceService.streamTranslate(
-                        text: text,
-                        source: src,
-                        target: dst,
-                        debugFixtureEnabled: true
-                    )
-                    var finalResult = ""
-                    do {
-                        for try await partial in stream {
-                            finalResult = partial.translatedText
-                            if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
-                                self.conversationTurns[idx].translatedText = partial.translatedText
-                            }
-                        }
-                    } catch {
-                        // Fixture cancelled
-                    }
-                    if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
-                        self.conversationTurns[idx].translatedText = finalResult
-                        self.conversationTurns[idx].isStreaming = false
-                    }
-                    if !finalResult.isEmpty, self.autoSpeakConversation {
-                        self.speechSynthesizer.speak(finalResult, language: dst, identifier: turnID.uuidString)
-                    }
-                }
-                return
-            }
-            #endif
-
-            pendingSystemRequestID = UUID()
-            pendingSystemText = text
-            pendingSystemConversationTurnID = turnID
-            if systemTranslationConfiguration == nil {
-                systemTranslationConfiguration = TranslationSession.Configuration(
-                    source: src.localeLanguage,
-                    target: dst.localeLanguage
-                )
-            } else {
-                systemTranslationConfiguration?.source = src.localeLanguage
-                systemTranslationConfiguration?.target = dst.localeLanguage
-                systemTranslationConfiguration?.invalidate()
-            }
+            // 3. System Translation fallback
+            self.dispatchSystemTranslation(
+                text: text,
+                source: src,
+                target: dst,
+                direction: .source,
+                requestID: UUID(),
+                conversationTurnID: turnID
+            )
         }
-    }
-
-    private static func collectStream(_ stream: AsyncThrowingStream<TranslationOutput, Error>) async throws -> [TranslationOutput] {
-        var items: [TranslationOutput] = []
-        for try await item in stream {
-            items.append(item)
-        }
-        return items
     }
 
     func clearConversation() {
@@ -891,7 +1090,7 @@ final class AppState {
         conversationFallbackBanner = nil
     }
 
-    // MARK: - SwiftData Persistence & Phrasebook
+    // MARK: - SwiftData Persistence & History
 
     private func persistRecord(
         sourceText: String,
@@ -899,8 +1098,7 @@ final class AppState {
         source: TranslationLanguage,
         target: TranslationLanguage,
         engine: TranslationEngine,
-        engineDetail: String?,
-        tone: TranslationTone
+        engineDetail: String?
     ) {
         guard let context = modelContext else { return }
         let record = TranslationRecord(
@@ -912,7 +1110,7 @@ final class AppState {
             targetLanguageCode: target.code,
             engine: engine,
             engineDetail: engineDetail,
-            tone: tone,
+            tone: .natural,
             isFavorite: false
         )
         context.insert(record)
@@ -920,6 +1118,24 @@ final class AppState {
         activeRecordID = record.id
         isCurrentFavorite = false
         phrasebookVersion &+= 1
+    }
+
+    func saveCameraFavorite(sourceText: String, translatedText: String, source: TranslationLanguage, target: TranslationLanguage) {
+        guard let context = modelContext else { return }
+        let record = TranslationRecord(
+            sourceText: sourceText,
+            translatedText: translatedText,
+            sourceLanguageCode: source.isAutoDetect ? (TranslationLanguage.detect(in: sourceText)?.code ?? "en-US") : source.code,
+            targetLanguageCode: target.code,
+            engine: .systemTranslation,
+            engineDetail: "相机翻译",
+            tone: .natural,
+            isFavorite: true
+        )
+        context.insert(record)
+        try? context.save()
+        phrasebookVersion &+= 1
+        showToast("已收藏")
     }
 
     func toggleFavoriteCurrent() {
@@ -948,9 +1164,9 @@ final class AppState {
             usageNote: usageNote,
             sourceLanguageCode: effectiveSourceLanguage.code,
             targetLanguageCode: targetLanguage.code,
-            engine: selectedEngine,
-            engineDetail: engineStatusBadgeText,
-            tone: selectedTone,
+            engine: lastUsedEngine,
+            engineDetail: lastUsedEngineLabel,
+            tone: .natural,
             isFavorite: true
         )
         context.insert(record)
@@ -993,6 +1209,7 @@ final class AppState {
 
     func loadRecordIntoCanvas(_ record: TranslationRecord) {
         cancelActiveTranslation(silent: true)
+        activeInputSide = .source
         sourceLanguage = record.sourceLanguage
         targetLanguage = record.targetLanguage
         detectedSourceLanguage = nil
@@ -1000,8 +1217,8 @@ final class AppState {
         translatedText = record.translatedText
         pronunciation = record.pronunciation
         usageNote = record.usageNote
-        selectedEngine = record.engine
-        selectedTone = record.tone
+        lastUsedEngine = record.engine
+        lastUsedEngineLabel = record.engineDetail ?? record.engine.displayName
         activeRecordID = record.id
         isCurrentFavorite = record.isFavorite
         currentFailure = nil
@@ -1032,14 +1249,10 @@ final class AppState {
             modelProfiles.append(profile)
         }
         activeModelProfileID = profile.id
-        persistProfiles()
-
-        if selectedEngine == .customModel, currentFailure == .unconfiguredCustomModel {
-            currentFailure = nil
-            if !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                triggerTranslation(immediate: true)
-            }
+        if !chatGPTState.isConnected && !openRouterState.isConnected {
+            preferredAIChannel = .manualProfile
         }
+        persistProfiles()
     }
 
     func deleteModelProfile(_ profile: ModelProfile) {
@@ -1053,9 +1266,6 @@ final class AppState {
 
     func selectModelProfile(_ profile: ModelProfile) {
         activeModelProfileID = profile.id
-        if selectedEngine == .customModel, !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            triggerTranslation(immediate: true)
-        }
     }
 
     private func persistProfiles() {

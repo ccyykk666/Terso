@@ -10,7 +10,7 @@ final class PhrasebookViewController: UIViewController {
     private let observer = StateObserver()
 
     private let searchController = UISearchController(searchResultsController: nil)
-    private let segmentedControl = UISegmentedControl(items: ["历史", "收藏"])
+    private let segmentedControl = UISegmentedControl(items: ["全部", "收藏"])
     private let filterButton = UIButton(configuration: .plain())
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<Int, UUID>!
@@ -34,7 +34,7 @@ final class PhrasebookViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "词句本"
+        title = "历史"
         navigationItem.largeTitleDisplayMode = .always
         view.backgroundColor = .systemGroupedBackground
 
@@ -50,7 +50,7 @@ final class PhrasebookViewController: UIViewController {
 
     private func setupNavigation() {
         let settingsItem = UIBarButtonItem(
-            image: UIImage(systemName: "gearshape"),
+            image: UIImage(systemName: "ellipsis"),
             style: .plain,
             target: self,
             action: #selector(openSettingsTapped)
@@ -131,8 +131,9 @@ final class PhrasebookViewController: UIViewController {
             var config = cell.defaultContentConfiguration()
             let pair = "\(record.sourceLanguage.shortName) → \(record.targetLanguage.shortName)"
             let age = record.createdAt.formatted(.relative(presentation: .numeric, unitsStyle: .abbreviated))
+            let engineLabel = record.engineDetail ?? record.engine.displayName
             let text = NSMutableAttributedString(
-                string: "\(pair) · \(record.engine.displayName) · \(age)\n",
+                string: "\(pair) · \(engineLabel) · \(age)\n",
                 attributes: [.font: UIFont.preferredFont(forTextStyle: .caption1), .foregroundColor: UIColor.secondaryLabel]
             )
             text.append(NSAttributedString(string: record.sourceText, attributes: [.font: UIFont.preferredFont(forTextStyle: .body)]))

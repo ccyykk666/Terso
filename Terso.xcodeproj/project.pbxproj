@@ -269,9 +269,9 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				INFOPLIST_KEY_CFBundleDisplayName = "Terso";
-				INFOPLIST_KEY_NSCameraUsageDescription = "用于拍摄并识别画面中的文字，照片不会上传。";
+				INFOPLIST_KEY_NSCameraUsageDescription = "用于实时相机翻译；仅在你主动点击 AI 解析菜单时才会将照片发给你选择的 AI 服务。";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "用于把你说的话实时转为文字并翻译。";
-				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于读取所选照片中的文字，照片不会上传。";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于导入照片进行文字翻译或按需 AI 菜单解析。";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "用于把你说的话实时转为文字并翻译。";
 				SWIFT_OBJC_BRIDGING_HEADER = "Terso/Bridge/Terso-Bridging-Header.h";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
@@ -357,9 +357,9 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				INFOPLIST_KEY_CFBundleDisplayName = "Terso";
-				INFOPLIST_KEY_NSCameraUsageDescription = "用于拍摄并识别画面中的文字，照片不会上传。";
+				INFOPLIST_KEY_NSCameraUsageDescription = "用于实时相机翻译；仅在你主动点击 AI 解析菜单时才会将照片发给你选择的 AI 服务。";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "用于把你说的话实时转为文字并翻译。";
-				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于读取所选照片中的文字，照片不会上传。";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于导入照片进行文字翻译或按需 AI 菜单解析。";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "用于把你说的话实时转为文字并翻译。";
 				SWIFT_OBJC_BRIDGING_HEADER = "Terso/Bridge/Terso-Bridging-Header.h";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;

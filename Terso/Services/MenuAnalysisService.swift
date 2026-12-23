@@ -1,0 +1,438 @@
+import Foundation
+import FoundationModels
+import UIKit
+
+enum MenuAnalysisFailure: LocalizedError, Equatable, Sendable {
+    case missingAICredential
+    case visionUnsupported
+    case requestFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .missingAICredential: "需登录 AI 账号"
+        case .visionUnsupported: "当前模型不支持识图"
+        case .requestFailed(let detail): detail.isEmpty ? "菜单解析失败" : detail
+        }
+    }
+}
+
+extension UIImage {
+    /// Produces an upright `.up` image scaled down to `maxDimension` so AI bounding boxes
+    /// and displayed pixels share an identical coordinate space.
+    nonisolated func tersoNormalizedUpright(maxDimension: CGFloat = 1600) -> UIImage {
+        let originalSize = size
+        guard originalSize.width > 0, originalSize.height > 0 else { return self }
+        let longest = max(originalSize.width, originalSize.height)
+        let ratio = longest > maxDimension ? (maxDimension / longest) : 1.0
+        let targetSize = CGSize(
+            width: max(1, (originalSize.width * ratio).rounded()),
+            height: max(1, (originalSize.height * ratio).rounded())
+        )
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        return renderer.image { _ in
+            self.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+    }
+}
+
+/// Pure, unit-tested JSON parser for structured menu vision responses.
+nonisolated enum MenuAnalysisParser {
+    static func parse(
+        rawText: String,
+        engineLabel: String
+    ) -> MenuAnalysisResult? {
+        guard let jsonString = extractJSONObject(from: rawText),
+              let data = jsonString.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+
+        let isMenu = (root["isMenu"] as? Bool) ?? ((root["dishes"] as? [[String: Any]])?.isEmpty == false)
+        let detectedLang = (root["detectedLanguageCode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rootCurrency = CurrencyInfo.normalizeCode(root["detectedCurrencyCode"] as? String)
+
+        if !isMenu {
+            let paragraphs = (root["fallbackParagraphs"] as? [String] ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            return MenuAnalysisResult(
+                isMenu: false,
+                detectedLanguageCode: detectedLang,
+                detectedCurrencyCode: nil,
+                dishes: [],
+                fallbackParagraphs: paragraphs,
+                engineLabel: engineLabel
+            )
+        }
+
+        let rawDishes = root["dishes"] as? [[String: Any]] ?? []
+        var dishes: [MenuDishItem] = []
+
+        for entry in rawDishes {
+            let translated = (entry["translatedName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let original = (entry["originalName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !translated.isEmpty || !original.isEmpty else { continue }
+
+            let summary = (entry["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawTags = entry["tags"] as? [String] ?? []
+            var cleanTags: [String] = []
+            for tag in rawTags {
+                let t = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+                if MenuDishItem.allowedTags.contains(t), !cleanTags.contains(t) {
+                    cleanTags.append(t)
+                    if cleanTags.count == 3 { break }
+                }
+            }
+
+            let price: Double?
+            if let num = entry["originalPrice"] as? NSNumber {
+                price = num.doubleValue >= 0 ? num.doubleValue : nil
+            } else if let str = entry["originalPrice"] as? String {
+                let cleaned = str.replacingOccurrences(of: ",", with: "")
+                    .filter { $0.isNumber || $0 == "." }
+                price = Double(cleaned)
+            } else {
+                price = nil
+            }
+
+            let currency = CurrencyInfo.normalizeCode(entry["originalCurrency"] as? String) ?? rootCurrency
+            let dishBox = parseBox(entry["dishImageBox"])
+            let textBox = parseBox(entry["textBox"])
+
+            dishes.append(MenuDishItem(
+                translatedName: translated.isEmpty ? original : translated,
+                originalName: original.isEmpty ? translated : original,
+                summary: (summary?.isEmpty == false) ? summary : nil,
+                tags: cleanTags,
+                originalPrice: price,
+                originalCurrency: currency,
+                dishImageBox: dishBox,
+                textBox: textBox
+            ))
+        }
+
+        let fallbackParagraphs = (root["fallbackParagraphs"] as? [String] ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        if dishes.isEmpty {
+            return MenuAnalysisResult(
+                isMenu: false,
+                detectedLanguageCode: detectedLang,
+                detectedCurrencyCode: nil,
+                dishes: [],
+                fallbackParagraphs: fallbackParagraphs,
+                engineLabel: engineLabel
+            )
+        }
+
+        let resolvedCurrency = rootCurrency ?? dishes.compactMap(\.originalCurrency).first
+        return MenuAnalysisResult(
+            isMenu: true,
+            detectedLanguageCode: detectedLang,
+            detectedCurrencyCode: resolvedCurrency,
+            dishes: dishes,
+            fallbackParagraphs: [],
+            engineLabel: engineLabel
+        )
+    }
+
+    static func parseBox(_ raw: Any?) -> NormalizedBox? {
+        if let arr = raw as? [NSNumber], arr.count == 4 {
+            let box = NormalizedBox(
+                x: arr[0].doubleValue,
+                y: arr[1].doubleValue,
+                w: arr[2].doubleValue,
+                h: arr[3].doubleValue
+            )
+            return box.isValid ? box : nil
+        }
+        if let dict = raw as? [String: NSNumber],
+           let x = dict["x"]?.doubleValue,
+           let y = dict["y"]?.doubleValue,
+           let w = dict["w"]?.doubleValue,
+           let h = dict["h"]?.doubleValue {
+            let box = NormalizedBox(x: x, y: y, w: w, h: h)
+            return box.isValid ? box : nil
+        }
+        return nil
+    }
+
+    static func extractJSONObject(from text: String) -> String? {
+        var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("```") {
+            let lines = trimmed.components(separatedBy: .newlines)
+            let stripped = lines.dropFirst().dropLast(lines.last?.trimmingCharacters(in: .whitespaces).hasPrefix("```") == true ? 1 : 0)
+            trimmed = stripped.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let start = trimmed.firstIndex(of: "{"),
+              let end = trimmed.lastIndex(of: "}")
+        else { return nil }
+        return String(trimmed[start...end])
+    }
+}
+
+nonisolated struct MenuAnalysisService: Sendable {
+    private let session: URLSession
+
+    init(session: URLSession = .shared) {
+        self.session = session
+    }
+
+    func analyze(
+        image: UIImage,
+        targetLanguage: TranslationLanguage,
+        credential: ResolvedAICredential?,
+        allowAppleIntelligenceVision: Bool,
+        debugFixtureEnabled: Bool
+    ) async throws -> MenuAnalysisResult {
+        #if DEBUG
+        if debugFixtureEnabled {
+            try? await Task.sleep(for: .milliseconds(550))
+            return Self.debugFixtureMenu()
+        }
+        #endif
+
+        let normalized = image.tersoNormalizedUpright(maxDimension: 1500)
+        guard let jpegData = normalized.jpegData(compressionQuality: 0.78) else {
+            throw MenuAnalysisFailure.requestFailed("图片处理失败")
+        }
+
+        let prompt = Self.buildMenuPrompt(targetLanguage: targetLanguage)
+
+        if let credential {
+            do {
+                let rawText = try await callCloudVision(
+                    jpegData: jpegData,
+                    prompt: prompt,
+                    credential: credential
+                )
+                if let parsed = MenuAnalysisParser.parse(rawText: rawText, engineLabel: credential.badgeLabel) {
+                    return parsed
+                }
+                throw MenuAnalysisFailure.requestFailed("菜单解析失败")
+            } catch let failure as MenuAnalysisFailure {
+                if allowAppleIntelligenceVision,
+                   let appleResult = await tryAppleIntelligenceVision(image: normalized, prompt: prompt) {
+                    return appleResult
+                }
+                throw failure
+            } catch {
+                if allowAppleIntelligenceVision,
+                   let appleResult = await tryAppleIntelligenceVision(image: normalized, prompt: prompt) {
+                    return appleResult
+                }
+                throw MenuAnalysisFailure.requestFailed("菜单解析失败")
+            }
+        }
+
+        if allowAppleIntelligenceVision,
+           let appleResult = await tryAppleIntelligenceVision(image: normalized, prompt: prompt) {
+            return appleResult
+        }
+
+        throw MenuAnalysisFailure.missingAICredential
+    }
+
+    private func callCloudVision(
+        jpegData: Data,
+        prompt: String,
+        credential: ResolvedAICredential
+    ) async throws -> String {
+        let base64 = jpegData.base64EncodedString()
+        let dataURL = "data:image/jpeg;base64,\(base64)"
+        let model = credential.visionModel.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var request: URLRequest
+        switch credential.transport {
+        case .openAIChatCompletions(let baseURL):
+            guard let endpoint = CustomModelParser.chatCompletionsURL(from: baseURL) else {
+                throw MenuAnalysisFailure.requestFailed("接口或模型不存在")
+            }
+            request = URLRequest(url: endpoint)
+            let payload: [String: Any] = [
+                "model": model,
+                "temperature": 0.2,
+                "messages": [
+                    [
+                        "role": "user",
+                        "content": [
+                            ["type": "text", "text": prompt],
+                            ["type": "image_url", "image_url": ["url": dataURL]],
+                        ],
+                    ],
+                ],
+            ]
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        case .openAIResponsesAPI:
+            guard let endpoint = URL(string: "https://api.openai.com/v1/responses") else {
+                throw MenuAnalysisFailure.requestFailed("接口不可用")
+            }
+            request = URLRequest(url: endpoint)
+            let payload: [String: Any] = [
+                "model": model,
+                "input": [
+                    [
+                        "role": "user",
+                        "content": [
+                            ["type": "input_text", "text": prompt],
+                            ["type": "input_image", "image_url": dataURL],
+                        ],
+                    ],
+                ],
+            ]
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        }
+
+        request.httpMethod = "POST"
+        request.timeoutInterval = 45
+        request.setValue("Bearer \(credential.bearerToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (k, v) in credential.extraHeaders {
+            request.setValue(v, forHTTPHeaderField: k)
+        }
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw MenuAnalysisFailure.requestFailed("连接超时")
+        }
+        guard (200 ..< 300).contains(http.statusCode) else {
+            let bodyLower = (String(data: data, encoding: .utf8) ?? "").lowercased()
+            if http.statusCode == 400 && (bodyLower.contains("image") || bodyLower.contains("vision") || bodyLower.contains("multimodal")) {
+                throw MenuAnalysisFailure.visionUnsupported
+            }
+            throw MenuAnalysisFailure.requestFailed(CustomModelParser.mapHTTPStatus(http.statusCode).connectionTestMessage)
+        }
+
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw MenuAnalysisFailure.requestFailed("返回格式不兼容")
+        }
+        if let choices = json["choices"] as? [[String: Any]],
+           let message = choices.first?["message"] as? [String: Any],
+           let content = message["content"] as? String {
+            return content
+        }
+        if let text = CustomModelParser.extractResponsesAPIText(from: json) {
+            return text
+        }
+        throw MenuAnalysisFailure.requestFailed("返回格式不兼容")
+    }
+
+    private func tryAppleIntelligenceVision(image: UIImage, prompt: String) async -> MenuAnalysisResult? {
+        guard #available(iOS 27, *) else { return nil }
+        let onDevice = SystemLanguageModel.default
+        if case .available = onDevice.availability, onDevice.capabilities.contains(.vision) {
+            let session = LanguageModelSession(model: onDevice)
+            let response = try? await session.respond {
+                prompt
+                Attachment(image)
+            }
+            if let response,
+               let parsed = MenuAnalysisParser.parse(rawText: response.content, engineLabel: "Apple 智能") {
+                return parsed
+            }
+        }
+        let cloud = PrivateCloudComputeLanguageModel()
+        if case .available = cloud.availability, !cloud.quotaUsage.isLimitReached, cloud.capabilities.contains(.vision) {
+            let session = LanguageModelSession(model: cloud)
+            let response = try? await session.respond {
+                prompt
+                Attachment(image)
+            }
+            if let response,
+               let parsed = MenuAnalysisParser.parse(rawText: response.content, engineLabel: "Apple 智能") {
+                return parsed
+            }
+        }
+        return nil
+    }
+
+    private static func buildMenuPrompt(targetLanguage: TranslationLanguage) -> String {
+        let allowed = MenuDishItem.allowedTags.sorted().joined(separator: "、")
+        return """
+        Analyze this photo and respond with ONLY a valid JSON object (no markdown, no explanation).
+        Target language for translations and summaries: \(targetLanguage.englishName).
+        Schema:
+        {
+          "isMenu": true/false,
+          "detectedLanguageCode": "BCP-47 language code of text in photo, e.g. ja-JP, en-US, ko-KR, th-TH",
+          "detectedCurrencyCode": "3-letter ISO currency code if prices appear, e.g. JPY, USD, EUR, KRW, THB, VND, CNY, or null",
+          "dishes": [
+            {
+              "translatedName": "Natural dish name in \(targetLanguage.englishName)",
+              "originalName": "Exact dish name as printed on the menu",
+              "summary": "Brief plain explanation of main ingredients/cooking style in <=18 characters in \(targetLanguage.englishName)",
+              "tags": ["Choose 0 to 3 tags ONLY from: \(allowed)"],
+              "originalPrice": 1280,
+              "originalCurrency": "JPY",
+              "dishImageBox": [x, y, w, h] or null (ONLY if an actual photo/illustration of this dish appears in the image; normalized 0..1 top-left coordinates),
+              "textBox": [x, y, w, h] (normalized 0..1 top-left coordinates enclosing this dish's name/price entry on the photo)
+            }
+          ],
+          "fallbackParagraphs": ["If isMenu is false, provide translated text paragraphs from the photo in \(targetLanguage.englishName)"]
+        }
+        Rules:
+        - If the photo is NOT a restaurant/cafe/drink menu, set "isMenu": false, leave "dishes": [], and fill "fallbackParagraphs".
+        - Set "dishImageBox" to null whenever a dish has no photo in the menu image.
+        - All coordinates [x, y, w, h] must be normalized numbers in [0, 1] with origin at top-left.
+        """
+    }
+
+    #if DEBUG
+    static func debugFixtureMenu() -> MenuAnalysisResult {
+        MenuAnalysisResult(
+            isMenu: true,
+            detectedLanguageCode: "ja-JP",
+            detectedCurrencyCode: "JPY",
+            dishes: [
+                MenuDishItem(
+                    translatedName: "特制浓厚豚骨拉面",
+                    originalName: "特製濃厚豚骨ラーメン",
+                    summary: "猪骨浓汤配叉烧、溏心蛋与海苔",
+                    tags: ["招牌", "猪肉"],
+                    originalPrice: 1280,
+                    originalCurrency: "JPY",
+                    dishImageBox: NormalizedBox(x: 0.05, y: 0.12, w: 0.34, h: 0.22),
+                    textBox: NormalizedBox(x: 0.05, y: 0.12, w: 0.90, h: 0.22)
+                ),
+                MenuDishItem(
+                    translatedName: "炸虾天妇罗拼盘",
+                    originalName: "海老天ぷら盛り合わせ",
+                    summary: "现炸鲜虾、香菇与时蔬配天妇罗蘸汁",
+                    tags: ["海鲜", "甲壳类"],
+                    originalPrice: 1580,
+                    originalCurrency: "JPY",
+                    dishImageBox: NormalizedBox(x: 0.05, y: 0.38, w: 0.34, h: 0.22),
+                    textBox: NormalizedBox(x: 0.05, y: 0.38, w: 0.90, h: 0.22)
+                ),
+                MenuDishItem(
+                    translatedName: "炙烤三文鱼籽盖饭",
+                    originalName: "炙りサーモン親子丼",
+                    summary: "炙烤三文鱼配新鲜鲑鱼籽与芥末",
+                    tags: ["海鲜", "生食"],
+                    originalPrice: 1420,
+                    originalCurrency: "JPY",
+                    dishImageBox: NormalizedBox(x: 0.05, y: 0.64, w: 0.34, h: 0.22),
+                    textBox: NormalizedBox(x: 0.05, y: 0.64, w: 0.90, h: 0.22)
+                ),
+                MenuDishItem(
+                    translatedName: "柚子胡椒毛豆",
+                    originalName: "柚子胡椒枝豆",
+                    summary: "微辛柚子胡椒拌盐煮毛豆",
+                    tags: ["微辣", "素食"],
+                    originalPrice: 480,
+                    originalCurrency: "JPY",
+                    dishImageBox: nil,
+                    textBox: NormalizedBox(x: 0.05, y: 0.88, w: 0.44, h: 0.09)
+                ),
+            ],
+            fallbackParagraphs: [],
+            engineLabel: "模拟器演示",
+            isDebugFixture: true
+        )
+    }
+    #endif
+}

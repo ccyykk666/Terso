@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreGraphics
 import Speech
 import SwiftUI
 import UIKit
@@ -15,15 +16,15 @@ final class SpeechSynthesizerManager: NSObject, AVSpeechSynthesizerDelegate {
         synthesizer.delegate = self
     }
 
-    func toggleSpeak(_ text: String, language: TranslationLanguage, identifier: String) {
+    func toggleSpeak(_ text: String, language: TranslationLanguage, identifier: String, rate: Float = AVSpeechUtteranceDefaultSpeechRate) {
         if speakingIdentifier == identifier, synthesizer.isSpeaking {
             stop()
             return
         }
-        speak(text, language: language, identifier: identifier)
+        speak(text, language: language, identifier: identifier, rate: rate)
     }
 
-    func speak(_ text: String, language: TranslationLanguage, identifier: String) {
+    func speak(_ text: String, language: TranslationLanguage, identifier: String, rate: Float = AVSpeechUtteranceDefaultSpeechRate) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if synthesizer.isSpeaking {
@@ -35,7 +36,7 @@ final class SpeechSynthesizerManager: NSObject, AVSpeechSynthesizerDelegate {
         let utterance = AVSpeechUtterance(string: trimmed)
         utterance.voice = AVSpeechSynthesisVoice(language: language.speechCode)
             ?? AVSpeechSynthesisVoice(language: language.code)
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+        utterance.rate = rate
         speakingIdentifier = identifier
         synthesizer.speak(utterance)
     }
@@ -175,61 +176,145 @@ final class SpeechRecognizerManager {
 
 nonisolated enum VisionOCRService {
     static func recognizeText(from image: UIImage) async -> String? {
-        guard let cgImage = image.cgImage else { return nil }
+        let blocks = await recognizeBlocks(from: image, accurate: true, maxBlocks: 40)
+        let joined = blocks.map(\.sourceText).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return joined.isEmpty ? nil : joined
+    }
+
+    static func recognizeBlocks(
+        from image: UIImage,
+        accurate: Bool = true,
+        maxBlocks: Int = 18
+    ) async -> [CameraTextBlock] {
+        let upright = image.tersoNormalizedUpright(maxDimension: accurate ? 1600 : 1080)
+        guard let cgImage = upright.cgImage else { return [] }
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let request = VNRecognizeTextRequest()
-                request.recognitionLevel = .accurate
-                request.usesLanguageCorrection = true
-                request.automaticallyDetectsLanguage = true
-                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-                do {
-                    try handler.perform([request])
-                    let observations = request.results ?? []
-                    let lines = observations.compactMap { $0.topCandidates(1).first?.string }
-                    let joined = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                    continuation.resume(returning: joined.isEmpty ? nil : joined)
-                } catch {
-                    continuation.resume(returning: nil)
-                }
+                let blocks = performOCR(cgImage: cgImage, orientation: .up, accurate: accurate, maxBlocks: maxBlocks)
+                continuation.resume(returning: blocks)
             }
         }
     }
-}
 
-struct CameraImagePicker: UIViewControllerRepresentable {
-    var onImagePicked: (UIImage) -> Void
-    @Environment(\.dismiss) private var dismiss
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
-    }
-
-    func makeUIViewController(context: Context) -> UIImagePickerController {
-        let picker = UIImagePickerController()
-        picker.sourceType = UIImagePickerController.isSourceTypeAvailable(.camera) ? .camera : .photoLibrary
-        picker.delegate = context.coordinator
-        return picker
-    }
-
-    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
-
-    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
-        let parent: CameraImagePicker
-        init(parent: CameraImagePicker) { self.parent = parent }
-
-        func imagePickerController(
-            _ picker: UIImagePickerController,
-            didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
-        ) {
-            if let image = info[.originalImage] as? UIImage {
-                parent.onImagePicked(image)
+    static func recognizeBlocks(
+        from pixelBuffer: CVPixelBuffer,
+        orientation: CGImagePropertyOrientation,
+        maxBlocks: Int = 18
+    ) -> [CameraTextBlock] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .fast
+        request.usesLanguageCorrection = true
+        request.automaticallyDetectsLanguage = true
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: orientation, options: [:])
+        do {
+            try handler.perform([request])
+            let observations = Array((request.results ?? []).prefix(maxBlocks))
+            return observations.enumerated().compactMap { index, obs in
+                guard let candidate = obs.topCandidates(1).first else { return nil }
+                let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return nil }
+                let bb = obs.boundingBox
+                // Convert Vision bottom-left normalized coordinates to UIKit top-left normalized coordinates.
+                let topLeftRect = CGRect(
+                    x: bb.origin.x,
+                    y: max(0, 1.0 - bb.origin.y - bb.size.height),
+                    width: bb.size.width,
+                    height: bb.size.height
+                )
+                return CameraTextBlock(
+                    id: "\(index)-\(text.prefix(12))",
+                    sourceText: text,
+                    translatedText: text,
+                    normalizedRect: topLeftRect,
+                    backgroundRed: 0.95,
+                    backgroundGreen: 0.94,
+                    backgroundBlue: 0.91,
+                    usesLightText: false
+                )
             }
-            parent.dismiss()
+        } catch {
+            return []
         }
+    }
 
-        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-            parent.dismiss()
+    private static func performOCR(
+        cgImage: CGImage,
+        orientation: CGImagePropertyOrientation,
+        accurate: Bool,
+        maxBlocks: Int
+    ) -> [CameraTextBlock] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = accurate ? .accurate : .fast
+        request.usesLanguageCorrection = true
+        request.automaticallyDetectsLanguage = true
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
+        do {
+            try handler.perform([request])
+            let observations = Array((request.results ?? []).prefix(maxBlocks))
+            return observations.enumerated().compactMap { index, obs in
+                guard let candidate = obs.topCandidates(1).first else { return nil }
+                let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return nil }
+                let bb = obs.boundingBox
+                let topLeftRect = CGRect(
+                    x: bb.origin.x,
+                    y: max(0, 1.0 - bb.origin.y - bb.size.height),
+                    width: bb.size.width,
+                    height: bb.size.height
+                )
+                let (r, g, b, lightText) = sampleBackgroundColor(in: cgImage, normalizedTopLeftRect: topLeftRect)
+                return CameraTextBlock(
+                    id: "\(index)-\(text.prefix(12))",
+                    sourceText: text,
+                    translatedText: text,
+                    normalizedRect: topLeftRect,
+                    backgroundRed: r,
+                    backgroundGreen: g,
+                    backgroundBlue: b,
+                    usesLightText: lightText
+                )
+            }
+        } catch {
+            return []
         }
+    }
+
+    /// Samples a small border strip around the recognized box to blend translated overlays naturally.
+    private static func sampleBackgroundColor(
+        in cgImage: CGImage,
+        normalizedTopLeftRect rect: CGRect
+    ) -> (Double, Double, Double, Bool) {
+        let width = CGFloat(cgImage.width)
+        let height = CGFloat(cgImage.height)
+        let sampleRect = CGRect(
+            x: max(0, min(width - 2, rect.minX * width)),
+            y: max(0, min(height - 2, rect.minY * height)),
+            width: max(2, min(width - rect.minX * width, rect.width * width)),
+            height: max(2, min(height - rect.minY * height, rect.height * height))
+        ).integral
+
+        guard let cropped = cgImage.cropping(to: sampleRect) else {
+            return (0.95, 0.94, 0.91, false)
+        }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        guard let context = CGContext(
+            data: &pixel,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return (0.95, 0.94, 0.91, false)
+        }
+        context.interpolationQuality = .low
+        context.draw(cropped, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+
+        let r = Double(pixel[0]) / 255.0
+        let g = Double(pixel[1]) / 255.0
+        let b = Double(pixel[2]) / 255.0
+        let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        return (r, g, b, luminance < 0.52)
     }
 }

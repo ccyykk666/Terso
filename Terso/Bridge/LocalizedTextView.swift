@@ -26,6 +26,12 @@ final class LocalizedTextView: UITextView {
         }
     }
 
+    var placeholderColor: UIColor = .tertiaryLabel {
+        didSet {
+            placeholderLabel.textColor = placeholderColor
+        }
+    }
+
     var minHeight: CGFloat = 68
     var maxHeight: CGFloat = 220
 

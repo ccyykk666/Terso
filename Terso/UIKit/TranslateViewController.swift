@@ -1,18 +1,36 @@
-import PhotosUI
 import SwiftUI
 import UIKit
 
-/// UIKit owns keyboard focus and modal presentations. SwiftUI lays out the native controls.
+/// Minimal Apple Translate-inspired Home screen (v3):
+/// Single unified bilingual card, bidirectional localized keyboard switching,
+/// zero home engine selector, zero tone controls, top-right Settings button only.
 final class TranslateViewController: UIViewController {
     private let appState: AppState
     private let observer = StateObserver()
     private let sourceTextView = LocalizedTextView()
+    private let targetTextView = LocalizedTextView()
     private var presentedFullScreen = false
+
     private lazy var settingsItem: UIBarButtonItem = {
-        let item = UIBarButtonItem(image: UIImage(systemName: "gearshape"), style: .plain,
-                                   target: self, action: #selector(openSettingsTapped))
+        let item = UIBarButtonItem(
+            image: UIImage(systemName: "ellipsis"),
+            style: .plain,
+            target: self,
+            action: #selector(openSettingsTapped)
+        )
         item.accessibilityLabel = "设置"
         item.accessibilityIdentifier = "terso.settingsButton"
+        return item
+    }()
+
+    private lazy var doneItem: UIBarButtonItem = {
+        let item = UIBarButtonItem(
+            title: "完成",
+            style: .prominent,
+            target: self,
+            action: #selector(dismissKeyboardTapped)
+        )
+        item.accessibilityIdentifier = "terso.doneEditingButton"
         return item
     }()
 
@@ -28,26 +46,23 @@ final class TranslateViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        navigationItem.title = "Terso"
+        navigationItem.title = "翻译"
         navigationItem.largeTitleDisplayMode = .always
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .systemGroupedBackground
         navigationItem.rightBarButtonItem = settingsItem
 
-        sourceTextView.delegate = self
-        sourceTextView.font = .preferredFont(forTextStyle: .title2)
-        sourceTextView.placeholderText = "输入文本"
-        sourceTextView.accessibilityIdentifier = "terso.sourceTextInput"
-        sourceTextView.onActiveKeyboardModeChange = { [weak self] primary in
-            self?.appState.activeKeyboardPrimaryLanguage = primary
-        }
+        configureEditors()
 
-        let host = UIHostingController(rootView: TranslateCanvas(
+        let host = UIHostingController(rootView: TranslateHomeCanvas(
             appState: appState,
             sourceTextView: sourceTextView,
+            targetTextView: targetTextView,
             selectSource: { [weak self] in self?.selectSourceLanguage($0) },
+            selectTarget: { [weak self] in self?.selectTargetLanguage($0) },
             showLanguages: { [weak self] in self?.presentLanguagePicker(isSource: $0) },
-            showImagePicker: { [weak self] in self?.presentCameraOrPhotos(preferCamera: $0) }
+            onSwap: { [weak self] in self?.handleSwapLanguages() }
         ))
+        host.view.backgroundColor = .systemGroupedBackground
         addChild(host)
         host.view.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(host.view)
@@ -61,20 +76,91 @@ final class TranslateViewController: UIViewController {
         observer.start { [weak self] in self?.syncUI() }
     }
 
+    private func configureEditors() {
+        let primaryFont = UIFont.systemFont(ofSize: 28, weight: .semibold)
+
+        sourceTextView.delegate = self
+        sourceTextView.font = primaryFont
+        sourceTextView.textColor = .label
+        sourceTextView.placeholderColor = .tertiaryLabel
+        sourceTextView.minHeight = 96
+        sourceTextView.maxHeight = 200
+        sourceTextView.placeholderText = appState.sourceLanguage.inputPlaceholder
+        sourceTextView.accessibilityIdentifier = "terso.sourceTextInput"
+        sourceTextView.onActiveKeyboardModeChange = { [weak self] primary in
+            self?.appState.activeKeyboardPrimaryLanguage = primary
+        }
+
+        targetTextView.delegate = self
+        targetTextView.font = primaryFont
+        targetTextView.textColor = TersoTheme.uiAccent
+        targetTextView.tintColor = TersoTheme.uiAccent
+        targetTextView.placeholderColor = TersoTheme.uiTargetPlaceholder
+        targetTextView.minHeight = 96
+        targetTextView.maxHeight = 200
+        targetTextView.placeholderText = appState.targetLanguage.inputPlaceholder
+        targetTextView.accessibilityIdentifier = "terso.targetTextInput"
+        targetTextView.onActiveKeyboardModeChange = { [weak self] primary in
+            self?.appState.activeKeyboardPrimaryLanguage = primary
+        }
+    }
+
     private func selectSourceLanguage(_ language: TranslationLanguage) {
         appState.selectSourceLanguage(language)
+        sourceTextView.placeholderText = language.inputPlaceholder
         guard appState.autoSwitchKeyboard else { return }
-        // Install the new locale before requesting a keyboard, even for an unfocused editor.
         sourceTextView.autoSwitchKeyboardEnabled = true
         sourceTextView.locale = appState.effectiveKeyboardLocale
         sourceTextView.becomeFirstResponder()
     }
 
-    private func syncUI() {
+    private func selectTargetLanguage(_ language: TranslationLanguage) {
+        appState.selectTargetLanguage(language)
+        targetTextView.placeholderText = language.inputPlaceholder
+        guard appState.autoSwitchKeyboard else { return }
+        targetTextView.autoSwitchKeyboardEnabled = true
+        targetTextView.locale = appState.effectiveTargetKeyboardLocale
+        if targetTextView.isFirstResponder {
+            targetTextView.reloadInputViews()
+        }
+    }
+
+    private func handleSwapLanguages() {
+        let wasSourceFocused = sourceTextView.isFirstResponder
+        let wasTargetFocused = targetTextView.isFirstResponder
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        appState.swapLanguages()
+        syncEditorConfigs()
+        if wasSourceFocused {
+            sourceTextView.reloadInputViews()
+        } else if wasTargetFocused {
+            targetTextView.reloadInputViews()
+        }
+    }
+
+    private func syncEditorConfigs() {
         sourceTextView.autoSwitchKeyboardEnabled = appState.autoSwitchKeyboard
         sourceTextView.locale = appState.effectiveKeyboardLocale
+        sourceTextView.placeholderText = appState.sourceLanguage.inputPlaceholder
+        let srcFontSize: CGFloat = appState.sourceText.count > 80 ? 22 : 28
+        let srcWeight: UIFont.Weight = appState.sourceText.count > 80 ? .regular : .semibold
+        if sourceTextView.font?.pointSize != srcFontSize {
+            sourceTextView.font = .systemFont(ofSize: srcFontSize, weight: srcWeight)
+        }
 
-        // Speech permission alert
+        targetTextView.autoSwitchKeyboardEnabled = appState.autoSwitchKeyboard
+        targetTextView.locale = appState.effectiveTargetKeyboardLocale
+        targetTextView.placeholderText = appState.targetLanguage.inputPlaceholder
+        let dstFontSize: CGFloat = appState.translatedText.count > 80 ? 22 : 28
+        let dstWeight: UIFont.Weight = appState.translatedText.count > 80 ? .regular : .semibold
+        if targetTextView.font?.pointSize != dstFontSize {
+            targetTextView.font = .systemFont(ofSize: dstFontSize, weight: dstWeight)
+        }
+    }
+
+    private func syncUI() {
+        syncEditorConfigs()
+
         if appState.speechRecognizer.permissionDenied, presentedViewController == nil {
             appState.speechRecognizer.permissionDenied = false
             presentPermissionAlert(
@@ -84,13 +170,12 @@ final class TranslateViewController: UIViewController {
             )
         }
 
-        // Full screen presentation
         if appState.isFullScreenPresented, !presentedFullScreen, presentedViewController == nil {
             presentedFullScreen = true
             let fullVC = FullScreenTranslationViewController(
                 sourceLanguage: appState.effectiveSourceLanguage,
                 targetLanguage: appState.targetLanguage,
-                translatedText: appState.translatedText,
+                translatedText: appState.activeOutputText,
                 pronunciation: appState.pronunciation,
                 speechSynthesizer: appState.speechSynthesizer,
                 onCopy: { [weak self] in self?.appState.copyTranslation() }
@@ -112,7 +197,7 @@ final class TranslateViewController: UIViewController {
             if isSource {
                 self?.selectSourceLanguage(selected)
             } else {
-                self?.appState.selectTargetLanguage(selected)
+                self?.selectTargetLanguage(selected)
             }
         }
         let nav = UINavigationController(rootViewController: picker)
@@ -121,36 +206,6 @@ final class TranslateViewController: UIViewController {
             sheet.prefersGrabberVisible = true
         }
         present(nav, animated: true)
-    }
-
-    private func presentCameraOrPhotos(preferCamera: Bool) {
-        if preferCamera, UIImagePickerController.isSourceTypeAvailable(.camera) {
-            let picker = UIImagePickerController()
-            picker.sourceType = .camera
-            picker.delegate = self
-            present(picker, animated: true)
-        } else {
-            var config = PHPickerConfiguration()
-            config.selectionLimit = 1
-            config.filter = .images
-            let picker = PHPickerViewController(configuration: config)
-            picker.delegate = self
-            present(picker, animated: true)
-        }
-    }
-
-    private func recognizeText(from image: UIImage) {
-        appState.isOCRRecognizing = true
-        Task {
-            let recognized = await VisionOCRService.recognizeText(from: image)
-            appState.isOCRRecognizing = false
-            if let recognized, !recognized.isEmpty {
-                appState.handleSourceTextChanged(recognized)
-                appState.triggerTranslation(immediate: true)
-            } else {
-                appState.showToast("未识别到文字")
-            }
-        }
     }
 
     private func presentPermissionAlert(title: String, cancelTitle: String, onCancel: (() -> Void)? = nil) {
@@ -164,78 +219,62 @@ final class TranslateViewController: UIViewController {
         present(alert, animated: true)
     }
 
-    // MARK: - Actions
-
     @objc private func openSettingsTapped() {
+        view.endEditing(true)
         appState.shouldOpenAddModelInSettings = false
         appState.isSettingsPresented = true
+    }
+
+    @objc private func dismissKeyboardTapped() {
+        view.endEditing(true)
     }
 }
 
 extension TranslateViewController: UITextViewDelegate {
     func textViewDidChange(_ textView: UITextView) {
-        appState.handleSourceTextChanged(textView.text ?? "")
-        sourceTextView.updatePlaceholderVisibility()
-        sourceTextView.updateScrollAndHeight()
+        if textView === sourceTextView {
+            appState.handleSourceTextChanged(textView.text ?? "")
+            sourceTextView.updatePlaceholderVisibility()
+            sourceTextView.updateScrollAndHeight()
+        } else if textView === targetTextView {
+            appState.handleTargetTextChanged(textView.text ?? "")
+            targetTextView.updatePlaceholderVisibility()
+            targetTextView.updateScrollAndHeight()
+        }
     }
 
     func textViewDidBeginEditing(_ textView: UITextView) {
         appState.isSourceFocused = true
+        if textView === targetTextView {
+            appState.activeInputSide = .target
+        } else {
+            appState.activeInputSide = .source
+        }
         appState.activeKeyboardPrimaryLanguage = textView.textInputMode?.primaryLanguage
-        let done = UIBarButtonItem(barButtonSystemItem: .done, target: self, action: #selector(dismissKeyboardTapped))
-        navigationItem.rightBarButtonItems = [done, settingsItem]
+        navigationItem.rightBarButtonItem = doneItem
     }
 
     func textViewDidEndEditing(_ textView: UITextView) {
-        appState.isSourceFocused = false
-        navigationItem.rightBarButtonItems = [settingsItem]
-    }
-
-    @objc private func dismissKeyboardTapped() {
-        sourceTextView.resignFirstResponder()
-    }
-}
-
-// MARK: - Camera & Photos Delegates
-
-extension TranslateViewController: UIImagePickerControllerDelegate, UINavigationControllerDelegate, PHPickerViewControllerDelegate {
-    func imagePickerController(
-        _ picker: UIImagePickerController,
-        didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
-    ) {
-        picker.dismiss(animated: true)
-        if let image = info[.originalImage] as? UIImage {
-            recognizeText(from: image)
-        }
-    }
-
-    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-        picker.dismiss(animated: true)
-    }
-
-    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-        picker.dismiss(animated: true)
-        guard let provider = results.first?.itemProvider,
-              provider.canLoadObject(ofClass: UIImage.self)
-        else { return }
-        provider.loadObject(ofClass: UIImage.self) { [weak self] object, _ in
-            guard let image = object as? UIImage else { return }
-            Task { @MainActor in
-                self?.recognizeText(from: image)
-            }
+        if !sourceTextView.isFirstResponder && !targetTextView.isFirstResponder {
+            appState.isSourceFocused = false
+            navigationItem.rightBarButtonItem = settingsItem
         }
     }
 }
 
-private struct SourceEditor: UIViewRepresentable {
+// MARK: - SwiftUI Bilingual Unified Card
+
+private struct LocalizedEditorWrapper: UIViewRepresentable {
     let textView: LocalizedTextView
     let text: String
 
     func makeUIView(context: Context) -> LocalizedTextView { textView }
 
     func updateUIView(_ view: LocalizedTextView, context: Context) {
-        // Don't interrupt marked text or reset the insertion point while typing.
-        if view.text != text { view.text = text }
+        // Avoid disturbing active IME marked text while typing.
+        if view.markedTextRange == nil, view.text != text {
+            view.text = text
+        }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: LocalizedTextView, context: Context) -> CGSize? {
@@ -245,83 +284,344 @@ private struct SourceEditor: UIViewRepresentable {
     }
 }
 
-private struct TranslateCanvas: View {
-    let appState: AppState
+private struct TranslateHomeCanvas: View {
+    @Bindable var appState: AppState
     let sourceTextView: LocalizedTextView
+    let targetTextView: LocalizedTextView
     let selectSource: (TranslationLanguage) -> Void
+    let selectTarget: (TranslationLanguage) -> Void
     let showLanguages: (Bool) -> Void
-    let showImagePicker: (Bool) -> Void
+    let onSwap: () -> Void
+
+    @State private var swapRotation: Double = 0
+    @State private var justCopied = false
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading) {
-                HStack {
-                    languageMenu(source: true)
-                    Button("互换语言", systemImage: "arrow.left.arrow.right") { appState.swapLanguages() }
-                        .labelStyle(.iconOnly)
-                        .accessibilityValue("当前为\(appState.sourceHeaderTitle)翻译为\(appState.targetLanguage.displayName)")
-                        .accessibilityIdentifier("terso.swapLanguageButton")
-                    languageMenu(source: false)
-                }
-                .controlSize(.large)
-                .buttonStyle(.borderless)
+            VStack(spacing: 14) {
+                bilingualCard
 
-                Picker("翻译引擎", selection: Binding(
-                    get: { appState.selectedEngine }, set: { appState.selectEngine($0) }
-                )) {
-                    ForEach(TranslationEngine.allCases) { engine in
-                        Text(engine.displayName).tag(engine)
-                            .accessibilityIdentifier("terso.engine.\(engine.rawValue)")
-                    }
-                }
-                .pickerStyle(.segmented)
-                .padding(.bottom)
-
-                #if DEBUG
-                if appState.isUsingDebugFixtureOutput {
-                    Label("模拟器演示", systemImage: "wrench.and.screwdriver")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                #endif
-
-                HStack(alignment: .top) {
-                    SourceEditor(textView: sourceTextView, text: appState.sourceText)
-                    if !appState.sourceText.isEmpty {
-                        Button("清空", systemImage: "xmark.circle.fill") { appState.clearSource() }
-                            .labelStyle(.iconOnly)
-                            .tint(Color.secondary)
-                            .accessibilityIdentifier("terso.clearSourceButton")
-                    }
-                }
                 if let keyboard = appState.keyboardToastText, appState.autoSwitchKeyboard {
                     Label(keyboard, systemImage: "keyboard")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                         .accessibilityIdentifier("terso.keyboardBadge")
                 }
-                sourceActions
-                Divider().padding(.vertical)
-                TranslationResult(appState: appState)
+
                 if let message = appState.toastMessage {
-                    Text(message).font(.footnote).foregroundStyle(.secondary)
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
             }
-            .padding(.horizontal)
-            .padding(.bottom)
+            .padding(.horizontal, TersoTheme.horizontalPadding)
+            .padding(.top, 8)
+            .padding(.bottom, 24)
         }
+        .background(Color(uiColor: .systemGroupedBackground))
         .scrollDismissesKeyboard(.interactively)
     }
 
-    private func languageMenu(source: Bool) -> some View {
-        let languages = source ? TranslationLanguage.sourceLanguages : TranslationLanguage.concreteLanguages
-        let selected = source ? appState.sourceLanguage : appState.targetLanguage
+    private var bilingualCard: some View {
+        VStack(spacing: 0) {
+            sourceSection
+            dividerWithSwapButton
+            targetSection
+        }
+        .background(
+            RoundedRectangle(cornerRadius: TersoTheme.mainCardRadius, style: .continuous)
+                .fill(Color(uiColor: .secondarySystemGroupedBackground))
+        )
+    }
+
+    // MARK: - Top Half (Source)
+
+    private var sourceSection: some View {
+        let recording = appState.speechRecognizer.isRecording && appState.speechRecognizer.activeTag == "home.source"
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                languageMenu(isSource: true)
+                Spacer()
+                if !appState.sourceText.isEmpty || !appState.translatedText.isEmpty {
+                    Button("清空", systemImage: "xmark.circle.fill") {
+                        appState.clearSource()
+                    }
+                    .labelStyle(.iconOnly)
+                    .font(.body)
+                    .foregroundStyle(.tertiary)
+                    .frame(minWidth: 36, minHeight: 36)
+                    .accessibilityIdentifier("terso.clearSourceButton")
+                }
+            }
+
+            HStack(alignment: .top, spacing: 10) {
+                LocalizedEditorWrapper(textView: sourceTextView, text: appState.sourceText)
+
+                Button {
+                    if recording {
+                        appState.speechRecognizer.stopRecording()
+                    } else {
+                        let locale = appState.effectiveSourceLanguage.locale ?? Locale(identifier: "zh-Hans")
+                        appState.speechRecognizer.toggleRecording(locale: locale, tag: "home.source") { [weak state = appState] text in
+                            state?.handleSourceTextChanged(text)
+                        }
+                    }
+                } label: {
+                    Image(systemName: recording ? "stop.fill" : "mic")
+                        .font(.system(size: 22, weight: .regular))
+                        .foregroundStyle(recording ? Color.red : Color.primary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(recording ? "停止语音" : "源语言语音输入")
+                .accessibilityIdentifier("terso.sourceMicButton")
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 20)
+        .padding(.bottom, 18)
+        .frame(minHeight: 168, alignment: .topLeading)
+    }
+
+    // MARK: - Center Divider + Swap Button
+
+    private var dividerWithSwapButton: some View {
+        ZStack {
+            Rectangle()
+                .fill(Color(uiColor: .separator))
+                .frame(height: 0.5)
+                .padding(.horizontal, 20)
+
+            Button {
+                withAnimation(.spring(duration: 0.35, bounce: 0.25)) {
+                    swapRotation += 180
+                }
+                onSwap()
+            } label: {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(TersoTheme.accent)
+                    .rotationEffect(.degrees(swapRotation))
+                    .frame(width: 40, height: 40)
+                    .background(
+                        Circle()
+                            .fill(TersoTheme.swapButtonBackground)
+                            .overlay(
+                                Circle().stroke(TersoTheme.swapButtonBorder, lineWidth: 0.5)
+                            )
+                    )
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("互换源语言与目标语言")
+            .accessibilityIdentifier("terso.swapLanguageButton")
+        }
+        .frame(height: 44)
+    }
+
+    // MARK: - Bottom Half (Target)
+
+    private var targetSection: some View {
+        let recording = appState.speechRecognizer.isRecording && appState.speechRecognizer.activeTag == "home.target"
+        let hasOutput = !appState.activeOutputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                languageMenu(isSource: false)
+                Spacer()
+                if appState.isTranslating {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Button("停止") {
+                            appState.cancelActiveTranslation(silent: true)
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 6) {
+                    LocalizedEditorWrapper(textView: targetTextView, text: appState.translatedText)
+
+                    if let pron = appState.pronunciation, !pron.isEmpty {
+                        Text(pron)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+
+                    if let failure = appState.currentFailure {
+                        HStack(spacing: 12) {
+                            Text(failure.errorDescription ?? "暂不可译")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            Button("重试") {
+                                appState.triggerTranslation(immediate: true)
+                            }
+                            .font(.subheadline.weight(.medium))
+                            Button("离线语言包") {
+                                appState.openSystemSettings()
+                            }
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        }
+                        .padding(.top, 4)
+                    }
+                }
+
+                Button {
+                    if recording {
+                        appState.speechRecognizer.stopRecording()
+                    } else {
+                        let locale = appState.targetLanguage.locale ?? Locale(identifier: "zh-Hans")
+                        appState.speechRecognizer.toggleRecording(locale: locale, tag: "home.target") { [weak state = appState] text in
+                            state?.handleTargetTextChanged(text)
+                        }
+                    }
+                } label: {
+                    Image(systemName: recording ? "stop.fill" : "mic")
+                        .font(.system(size: 22, weight: .regular))
+                        .foregroundStyle(recording ? Color.red : TersoTheme.accent)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(recording ? "停止语音" : "目标语言语音输入")
+                .accessibilityIdentifier("terso.targetMicButton")
+            }
+
+            if hasOutput && !appState.isTranslating {
+                Divider()
+                    .padding(.top, 4)
+                translationToolbar
+
+                if appState.includeUsageNote,
+                   appState.isUsageNoteExpanded,
+                   let note = appState.usageNote, !note.isEmpty {
+                    Text(note)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .padding(.top, 2)
+                        .transition(.opacity)
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 14)
+        .padding(.bottom, 18)
+        .frame(minHeight: 168, alignment: .topLeading)
+    }
+
+    private var translationToolbar: some View {
+        let speaking = appState.speechSynthesizer.speakingIdentifier == "home.output"
+        let hasNote = appState.includeUsageNote && !(appState.usageNote?.isEmpty ?? true)
+
+        return HStack(spacing: 4) {
+            Button {
+                appState.speechSynthesizer.toggleSpeak(
+                    appState.activeOutputText,
+                    language: appState.activeOutputLanguage,
+                    identifier: "home.output"
+                )
+            } label: {
+                Image(systemName: speaking ? "stop.fill" : "speaker.wave.2")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(speaking ? "停止" : "朗读")
+
+            Button {
+                appState.copyTranslation()
+                justCopied = true
+                Task {
+                    try? await Task.sleep(for: .seconds(1.4))
+                    justCopied = false
+                }
+            } label: {
+                Image(systemName: justCopied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 16))
+                    .foregroundStyle(justCopied ? TersoTheme.accent : .secondary)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("复制")
+
+            Button {
+                appState.toggleFavoriteCurrent()
+            } label: {
+                Image(systemName: appState.isCurrentFavorite ? "star.fill" : "star")
+                    .font(.system(size: 16))
+                    .foregroundStyle(appState.isCurrentFavorite ? TersoTheme.favoriteGold : .secondary)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(appState.isCurrentFavorite ? "已收藏" : "收藏")
+            .accessibilityIdentifier("terso.favoriteButton")
+
+            Button {
+                appState.isFullScreenPresented = true
+            } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("全屏")
+            .accessibilityIdentifier("terso.fullScreenButton")
+
+            if hasNote {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        appState.isUsageNoteExpanded.toggle()
+                    }
+                } label: {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 15))
+                        .foregroundStyle(appState.isUsageNoteExpanded ? TersoTheme.accent : .secondary)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("表达说明")
+            }
+
+            Spacer()
+
+            if let label = appState.lastUsedEngineLabel, !label.isEmpty {
+                Text(label)
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityIdentifier("terso.engineSourceTag")
+            }
+        }
+        .frame(height: 36)
+    }
+
+    private func languageMenu(isSource: Bool) -> some View {
+        let languages = isSource ? TranslationLanguage.sourceLanguages : TranslationLanguage.concreteLanguages
+        let selected = isSource ? appState.sourceLanguage : appState.targetLanguage
         let quick = Array(languages.prefix(8))
         let choices = quick.contains(selected) ? quick : quick + [selected]
-        let title = source ? appState.sourceHeaderTitle : appState.targetLanguage.displayName
+        let title = isSource ? appState.sourceHeaderTitle : appState.targetLanguage.displayName
+
         return Menu {
-            Picker(source ? "源语言" : "目标语言", selection: Binding(
-                get: { source ? appState.sourceLanguage : appState.targetLanguage },
+            Picker(isSource ? "源语言" : "目标语言", selection: Binding(
+                get: { isSource ? appState.sourceLanguage : appState.targetLanguage },
                 set: { language in
-                    if source { selectSource(language) } else { appState.selectTargetLanguage(language) }
+                    if isSource { selectSource(language) } else { selectTarget(language) }
                 }
             )) {
                 ForEach(choices) { language in
@@ -329,194 +629,19 @@ private struct TranslateCanvas: View {
                 }
             }
             .pickerStyle(.inline)
-            Button("更多语言…") { showLanguages(source) }
+            Button("更多语言…") { showLanguages(isSource) }
         } label: {
-            Text(title).frame(maxWidth: .infinity, minHeight: 44)
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 15, weight: .semibold))
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .foregroundStyle(isSource ? Color.primary : TersoTheme.accent)
+            .frame(minHeight: 32, alignment: .leading)
+            .contentShape(Rectangle())
         }
-        .menuIndicator(.visible)
-        .accessibilityLabel(source ? "源语言：\(title)" : "目标语言：\(title)")
-        .accessibilityIdentifier(source ? "terso.sourceLanguageButton" : "terso.targetLanguageButton")
-    }
-
-    private var sourceActions: some View {
-        let recording = appState.speechRecognizer.isRecording && appState.speechRecognizer.activeTag == "canvas"
-        let speaking = appState.speechSynthesizer.speakingIdentifier == "canvas.source"
-        return HStack {
-            if appState.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Button("粘贴", systemImage: "doc.on.clipboard") { appState.pasteFromClipboard() }
-                    .accessibilityIdentifier("terso.pasteButton")
-            } else {
-                Button(speaking ? "停止" : "朗读", systemImage: speaking ? "stop.fill" : "speaker.wave.2") {
-                    appState.speechSynthesizer.toggleSpeak(
-                        appState.sourceText, language: appState.effectiveSourceLanguage, identifier: "canvas.source"
-                    )
-                }
-            }
-            Spacer()
-            if appState.isOCRRecognizing {
-                ProgressView("识别中…")
-            } else if recording {
-                Text("聆听中…").foregroundStyle(.secondary)
-            }
-            Button(recording ? "停止" : "语音", systemImage: recording ? "stop.fill" : "mic") {
-                if recording {
-                    appState.speechRecognizer.stopRecording()
-                } else {
-                    let locale = appState.effectiveSourceLanguage.locale ?? Locale(identifier: "zh-Hans")
-                    appState.speechRecognizer.toggleRecording(locale: locale, tag: "canvas") { [weak state = appState] text in
-                        state?.handleSourceTextChanged(text)
-                    }
-                }
-            }
-            .labelStyle(.iconOnly)
-            Menu("取字", systemImage: "camera.viewfinder") {
-                Button("拍照", systemImage: "camera") { showImagePicker(true) }
-                Button("相册", systemImage: "photo.on.rectangle") { showImagePicker(false) }
-            }
-            .labelStyle(.iconOnly)
-        }
-        .buttonStyle(.borderless)
-        .controlSize(.large)
-    }
-}
-
-private struct TranslationResult: View {
-    @Bindable var appState: AppState
-
-    private var debugFixtureActive: Bool {
-        #if DEBUG
-        return appState.debugFixtureEnabled
-        #else
-        return false
-        #endif
-    }
-
-    var body: some View {
-        VStack(alignment: .leading) {
-            HStack {
-                Text(appState.targetLanguage.displayName).font(.headline).foregroundStyle(.secondary)
-                Spacer()
-                if appState.isTranslating {
-                    Button("停止") { appState.cancelActiveTranslation(silent: true) }
-                } else if !appState.translatedText.isEmpty {
-                    let speaking = appState.speechSynthesizer.speakingIdentifier == "canvas.target"
-                    Button(speaking ? "停止" : "朗读", systemImage: speaking ? "stop.fill" : "speaker.wave.2") {
-                        appState.speechSynthesizer.toggleSpeak(
-                            appState.translatedText, language: appState.targetLanguage, identifier: "canvas.target"
-                        )
-                    }
-                    .labelStyle(.iconOnly)
-                }
-            }
-            outputBody
-            if !appState.translatedText.isEmpty {
-                if !appState.isTranslating { actions }
-                if appState.selectedEngine == .customModel || appState.isUsingDebugFixtureOutput {
-                    Picker("语气", selection: Binding(
-                        get: { appState.selectedTone }, set: { appState.selectTone($0) }
-                    )) {
-                        ForEach(TranslationTone.allCases) { tone in
-                            Text(tone.displayName).tag(tone)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.vertical)
-                }
-                if appState.includeUsageNote, let note = appState.usageNote, !note.isEmpty {
-                    DisclosureGroup("表达说明", isExpanded: $appState.isUsageNoteExpanded) {
-                        Text(note).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var outputBody: some View {
-        if let failure = appState.currentFailure {
-            failureView(failure)
-        } else if appState.selectedEngine == .customModel && appState.activeModelProfile == nil {
-            unconfiguredView
-        } else if appState.selectedEngine == .appleIntelligence && !appState.appleIntelligenceAvailability.isAvailable && !debugFixtureActive {
-            appleUnavailableView(appState.appleIntelligenceAvailability)
-        } else if appState.isTranslating && appState.translatedText.isEmpty {
-            ProgressView("翻译中…")
-        } else if !appState.translatedText.isEmpty {
-            Text(appState.translatedText).font(.title2).textSelection(.enabled)
-            if let pronunciation = appState.pronunciation, !pronunciation.isEmpty {
-                Text(pronunciation).font(.subheadline).foregroundStyle(.secondary).textSelection(.enabled)
-            }
-        } else {
-            Text("译文").font(.title2).foregroundStyle(.tertiary)
-        }
-    }
-
-    private var systemTranslationButton: some View {
-        Button("系统翻译") { appState.selectEngine(.systemTranslation) }
-    }
-
-    private var unconfiguredView: some View {
-        VStack(alignment: .leading) {
-            Label("未配置模型", systemImage: "key")
-            HStack {
-                Button("配置") { appState.openModelConfigurationFromCanvas() }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityIdentifier("terso.goConfigureModelButton")
-                systemTranslationButton
-            }
-        }
-    }
-
-    private func appleUnavailableView(_ status: AppleIntelligenceAvailability) -> some View {
-        VStack(alignment: .leading) {
-            Label(status.unavailableTitle, systemImage: "sparkles")
-            HStack {
-                if status == .notEnabled {
-                    Button("系统设置") { appState.openSystemSettings() }.buttonStyle(.borderedProminent)
-                }
-                systemTranslationButton
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func failureView(_ failure: TranslationFailure) -> some View {
-        switch failure {
-        case .unconfiguredCustomModel:
-            unconfiguredView
-        case .appleIntelligenceUnavailable(let status):
-            appleUnavailableView(status)
-        default:
-            Label(failure.errorDescription ?? "翻译失败", systemImage: "exclamationmark.triangle")
-            HStack {
-                Button("重试") { appState.triggerTranslation(immediate: true) }.buttonStyle(.borderedProminent)
-                if appState.selectedEngine == .customModel {
-                    Button("配置") {
-                        appState.shouldOpenAddModelInSettings = false
-                        appState.isSettingsPresented = true
-                    }
-                }
-                if appState.selectedEngine != .systemTranslation { systemTranslationButton }
-            }
-        }
-    }
-
-    private var actions: some View {
-        HStack {
-            Button("复制", systemImage: "doc.on.doc") { appState.copyTranslation() }
-            Button(appState.isCurrentFavorite ? "已收藏" : "收藏", systemImage: appState.isCurrentFavorite ? "star.fill" : "star") {
-                appState.toggleFavoriteCurrent()
-            }
-            .accessibilityIdentifier("terso.favoriteButton")
-            Button("全屏", systemImage: "arrow.up.left.and.arrow.down.right") {
-                appState.isFullScreenPresented = true
-            }
-            .accessibilityIdentifier("terso.fullScreenButton")
-            Spacer()
-            Button("重译", systemImage: "arrow.clockwise") { appState.triggerTranslation(immediate: true) }
-        }
-        .buttonStyle(.borderless)
-        .controlSize(.large)
-        .labelStyle(.iconOnly)
+        .accessibilityLabel(isSource ? "源语言：\(title)" : "目标语言：\(title)")
+        .accessibilityIdentifier(isSource ? "terso.sourceLanguageButton" : "terso.targetLanguageButton")
     }
 }

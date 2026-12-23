@@ -4,8 +4,9 @@ import UIKit
 
 enum TersoTab: Int, Hashable {
     case translate = 0
-    case conversation = 1
-    case phrasebook = 2
+    case camera = 1
+    case conversation = 2
+    case history = 3
 }
 
 enum TranslationEngine: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -19,7 +20,7 @@ enum TranslationEngine: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .appleIntelligence: "Apple 智能"
         case .systemTranslation: "系统翻译"
-        case .customModel: "自定义模型"
+        case .customModel: "AI"
         }
     }
 
@@ -40,33 +41,93 @@ enum TranslationEngine: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
+/// Retained only for SwiftData backward compatibility on `TranslationRecord`.
+/// Not exposed in v3 Home or Settings UI.
 enum TranslationTone: String, CaseIterable, Identifiable, Codable, Sendable {
     case natural
     case formal
     case casual
 
     var id: String { rawValue }
+}
+
+enum AIProviderChannel: String, CaseIterable, Identifiable, Codable, Sendable {
+    case chatGPT
+    case openRouter
+    case manualProfile
+
+    var id: String { rawValue }
 
     var displayName: String {
         switch self {
-        case .natural: "自然"
-        case .formal: "正式"
-        case .casual: "口语"
-        }
-    }
-
-    var promptInstruction: String {
-        switch self {
-        case .natural: "Use natural, idiomatic phrasing suitable for everyday communication."
-        case .formal: "Use polite, refined, formal phrasing suitable for business or respectful contexts."
-        case .casual: "Use relaxed, conversational, spoken phrasing suitable for friends or casual chat."
+        case .chatGPT: "ChatGPT"
+        case .openRouter: "OpenRouter"
+        case .manualProfile: "手动密钥模型"
         }
     }
 }
 
+enum AITimeoutOption: Double, CaseIterable, Identifiable, Sendable {
+    case fast = 2.0
+    case balanced = 3.5
+    case patient = 5.0
+    case extended = 8.0
+
+    var id: Double { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .fast: "2 秒"
+        case .balanced: "3.5 秒"
+        case .patient: "5 秒"
+        case .extended: "8 秒"
+        }
+    }
+}
+
+enum OAuthAccountState: Equatable, Sendable {
+    case disconnected
+    case authenticating
+    case connected(subtitle: String?)
+    case expired
+
+    var isConnected: Bool {
+        if case .connected = self { return true }
+        return false
+    }
+}
+
+struct OpenRouterModelOption: Identifiable, Hashable, Sendable {
+    let id: String
+    let displayName: String
+
+    static let textPresets: [OpenRouterModelOption] = [
+        OpenRouterModelOption(id: "google/gemini-2.5-flash", displayName: "Gemini 2.5 Flash"),
+        OpenRouterModelOption(id: "openai/gpt-4o-mini", displayName: "GPT-4o mini"),
+        OpenRouterModelOption(id: "deepseek/deepseek-chat-v3-0324", displayName: "DeepSeek V3"),
+        OpenRouterModelOption(id: "openai/gpt-4o", displayName: "GPT-4o"),
+        OpenRouterModelOption(id: "anthropic/claude-sonnet-4", displayName: "Claude Sonnet 4"),
+    ]
+
+    static let visionPresets: [OpenRouterModelOption] = [
+        OpenRouterModelOption(id: "openai/gpt-4o", displayName: "GPT-4o"),
+        OpenRouterModelOption(id: "google/gemini-2.5-flash", displayName: "Gemini 2.5 Flash"),
+        OpenRouterModelOption(id: "openai/gpt-4o-mini", displayName: "GPT-4o mini"),
+        OpenRouterModelOption(id: "anthropic/claude-sonnet-4", displayName: "Claude Sonnet 4"),
+    ]
+
+    static func displayName(for modelID: String) -> String {
+        if let match = (textPresets + visionPresets).first(where: { $0.id == modelID }) {
+            return match.displayName
+        }
+        return modelID.split(separator: "/").last.map(String.init) ?? modelID
+    }
+}
+
 enum ModelPreset: String, CaseIterable, Identifiable, Codable, Sendable {
-    case deepSeek
     case openAI
+    case gemini
+    case deepSeek
     case openRouter
     case custom
 
@@ -75,8 +136,9 @@ enum ModelPreset: String, CaseIterable, Identifiable, Codable, Sendable {
     var displayName: String {
         switch self {
         case .openAI: "OpenAI"
-        case .openRouter: "OpenRouter"
+        case .gemini: "Gemini"
         case .deepSeek: "DeepSeek"
+        case .openRouter: "OpenRouter"
         case .custom: "自定义"
         }
     }
@@ -84,8 +146,9 @@ enum ModelPreset: String, CaseIterable, Identifiable, Codable, Sendable {
     var defaultBaseURL: String {
         switch self {
         case .openAI: "https://api.openai.com/v1"
-        case .openRouter: "https://openrouter.ai/api/v1"
+        case .gemini: "https://generativelanguage.googleapis.com/v1beta/openai"
         case .deepSeek: "https://api.deepseek.com/v1"
+        case .openRouter: "https://openrouter.ai/api/v1"
         case .custom: ""
         }
     }
@@ -93,18 +156,30 @@ enum ModelPreset: String, CaseIterable, Identifiable, Codable, Sendable {
     var defaultModelName: String {
         switch self {
         case .openAI: "gpt-4o-mini"
-        case .openRouter: "openai/gpt-4o-mini"
+        case .gemini: "gemini-2.5-flash"
         case .deepSeek: "deepseek-chat"
+        case .openRouter: "google/gemini-2.5-flash"
+        case .custom: ""
+        }
+    }
+
+    var defaultVisionModelName: String {
+        switch self {
+        case .openAI: "gpt-4o"
+        case .gemini: "gemini-2.5-flash"
+        case .deepSeek: ""
+        case .openRouter: "openai/gpt-4o"
         case .custom: ""
         }
     }
 
     var defaultProfileName: String {
         switch self {
-        case .openAI: "OpenAI 常用"
+        case .openAI: "OpenAI"
+        case .gemini: "Gemini"
+        case .deepSeek: "DeepSeek"
         case .openRouter: "OpenRouter"
-        case .deepSeek: "常用模型"
-        case .custom: "自定义模型"
+        case .custom: "常用模型"
         }
     }
 }
@@ -117,6 +192,7 @@ struct ModelProfile: Identifiable, Codable, Hashable, Sendable {
     var preset: ModelPreset
     var baseURL: String
     var modelName: String
+    var visionModelName: String?
     var createdAt: Date
 
     init(
@@ -125,6 +201,7 @@ struct ModelProfile: Identifiable, Codable, Hashable, Sendable {
         preset: ModelPreset,
         baseURL: String,
         modelName: String,
+        visionModelName: String? = nil,
         createdAt: Date = .now
     ) {
         self.id = id
@@ -132,7 +209,13 @@ struct ModelProfile: Identifiable, Codable, Hashable, Sendable {
         self.preset = preset
         self.baseURL = baseURL
         self.modelName = modelName
+        self.visionModelName = visionModelName
         self.createdAt = createdAt
+    }
+
+    var effectiveVisionModelName: String {
+        let trimmed = visionModelName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? modelName : trimmed
     }
 
     var subtitle: String {
@@ -142,6 +225,22 @@ struct ModelProfile: Identifiable, Codable, Hashable, Sendable {
     var badgeText: String {
         name
     }
+}
+
+/// Unified resolved cloud AI endpoint used by text translation and menu vision analysis.
+struct ResolvedAICredential: Sendable {
+    enum Transport: Sendable {
+        case openAIChatCompletions(baseURL: String)
+        case openAIResponsesAPI
+    }
+
+    let channel: AIProviderChannel
+    let badgeLabel: String
+    let transport: Transport
+    let bearerToken: String
+    let textModel: String
+    let visionModel: String
+    let extraHeaders: [String: String]
 }
 
 enum AppleIntelligenceAvailability: Equatable, Sendable {
@@ -169,8 +268,8 @@ enum AppleIntelligenceAvailability: Equatable, Sendable {
 
     var canvasBadgeText: String {
         switch self {
-        case .availableOnDevice: "端侧"
-        case .availablePrivateCloud: "私密云端"
+        case .availableOnDevice: "Apple 智能"
+        case .availablePrivateCloud: "Apple 智能"
         case .deviceNotEligible: "不可用"
         case .notEnabled: "未开启"
         case .modelNotReady: "准备中"

@@ -1,8 +1,8 @@
 import Foundation
 import Security
 
-/// Device-only Keychain storage for custom LLM API keys.
-/// Keys are never written to UserDefaults, disk files, or logs.
+/// Device-only Keychain storage for custom LLM API keys and OAuth credentials.
+/// Secrets are never written to UserDefaults, disk files, or logs.
 nonisolated struct KeychainStore: Sendable {
     let service: String
 
@@ -11,10 +11,21 @@ nonisolated struct KeychainStore: Sendable {
     }
 
     func saveKey(_ key: String, for profileID: UUID) throws {
-        let account = profileID.uuidString
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        try saveSecret(key, forAccount: profileID.uuidString)
+    }
+
+    func loadKey(for profileID: UUID) -> String? {
+        loadSecret(forAccount: profileID.uuidString)
+    }
+
+    func deleteKey(for profileID: UUID) {
+        deleteSecret(forAccount: profileID.uuidString)
+    }
+
+    func saveSecret(_ secret: String, forAccount account: String) throws {
+        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            deleteKey(for: profileID)
+            deleteSecret(forAccount: account)
             return
         }
         let data = Data(trimmed.utf8)
@@ -43,11 +54,11 @@ nonisolated struct KeychainStore: Sendable {
         }
     }
 
-    func loadKey(for profileID: UUID) -> String? {
+    func loadSecret(forAccount account: String) -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: profileID.uuidString,
+            kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
@@ -59,11 +70,11 @@ nonisolated struct KeychainStore: Sendable {
         return String(data: data, encoding: .utf8)
     }
 
-    func deleteKey(for profileID: UUID) {
+    func deleteSecret(forAccount account: String) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: profileID.uuidString,
+            kSecAttrAccount as String: account,
         ]
         SecItemDelete(query as CFDictionary)
     }

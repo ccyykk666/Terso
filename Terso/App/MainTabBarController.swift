@@ -33,33 +33,70 @@ final class StateObserver {
 }
 
 /// Hidden SwiftUI host bridging Apple's `.translationTask` modifier (SwiftUI-only API)
-/// into the UIKit root hierarchy.
+/// into the UIKit root hierarchy for both single-text fallback and batch camera OCR.
 private struct SystemTranslationBridgeView: View {
     @Bindable var appState: AppState
 
     var body: some View {
-        Color.clear
-            .frame(width: 1, height: 1)
-            .allowsHitTesting(false)
-            .translationTask(appState.systemTranslationConfiguration) { session in
-                guard let job = appState.takePendingSystemTranslationJob() else {
-                    return
+        ZStack {
+            Color.clear
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+                .translationTask(appState.systemTranslationConfiguration) { session in
+                    guard let job = appState.takePendingSystemTranslationJob() else {
+                        return
+                    }
+                    nonisolated(unsafe) let translationSession = session
+                    do {
+                        let response = try await translationSession.translate(job.text)
+                        appState.completeSystemTranslation(job: job, targetText: response.targetText)
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        appState.failSystemTranslation(job: job)
+                    }
                 }
-                nonisolated(unsafe) let translationSession = session
-                do {
-                    let response = try await translationSession.translate(job.text)
-                    appState.completeSystemTranslation(job: job, targetText: response.targetText)
-                } catch is CancellationError {
-                    return
-                } catch {
-                    appState.failSystemTranslation(job: job)
+
+            Color.clear
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+                .translationTask(appState.cameraSystemTranslationConfiguration) { session in
+                    guard let texts = appState.takePendingCameraBatchTexts() else {
+                        return
+                    }
+                    nonisolated(unsafe) let translationSession = session
+                    let translated = await Self.translateBatch(texts, using: translationSession)
+                    appState.completeCameraBatchTranslation(translated)
+                }
+        }
+    }
+
+    private nonisolated static func translateBatch(
+        _ texts: [String],
+        using session: TranslationSession
+    ) async -> [String]? {
+        do {
+            let requests = texts.enumerated().map { index, text in
+                TranslationSession.Request(sourceText: text, clientIdentifier: "\(index)")
+            }
+            let responses = try await session.translations(from: requests)
+            var output = texts
+            for response in responses {
+                if let idStr = response.clientIdentifier,
+                   let idx = Int(idStr),
+                   output.indices.contains(idx) {
+                    output[idx] = response.targetText
                 }
             }
+            return output
+        } catch {
+            return nil
+        }
     }
 }
 
-/// Native UIKit root `UITabBarController` managing three `UINavigationController` tabs,
-/// modal Settings presentation, and the hidden Apple Translation framework bridge.
+/// Native UIKit root `UITabBarController` managing 4 native Liquid Glass tabs:
+/// 翻译 | 相机 | 对话 | 历史
 final class MainTabBarController: UITabBarController, UITabBarControllerDelegate {
     private let appState: AppState
     private let observer = StateObserver()
@@ -78,10 +115,11 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
     override func viewDidLoad() {
         super.viewDidLoad()
         delegate = self
-        view.tintColor = TersoTheme.uiCobalt
+        view.tintColor = TersoTheme.uiAccent
         setupTabs()
         installSystemTranslationBridge()
         bindState()
+        appState.refreshExchangeRatesIfNeeded()
     }
 
     private func setupTabs() {
@@ -96,25 +134,40 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
             tag: TersoTab.translate.rawValue
         )
 
+        let cameraVC = CameraTranslateViewController(appState: appState)
+        let cameraNav = UINavigationController(rootViewController: cameraVC)
+        cameraNav.setNavigationBarHidden(true, animated: false)
+        let cameraItem = UITabBarItem(
+            title: "相机",
+            image: UIImage(systemName: "camera"),
+            selectedImage: UIImage(systemName: "camera.fill")
+        )
+        cameraItem.tag = TersoTab.camera.rawValue
+        cameraNav.tabBarItem = cameraItem
+
         let conversationVC = ConversationViewController(appState: appState)
         let conversationNav = UINavigationController(rootViewController: conversationVC)
         conversationNav.navigationBar.prefersLargeTitles = false
-        conversationNav.tabBarItem = UITabBarItem(
+        let convItem = UITabBarItem(
             title: "对话",
-            image: UIImage(systemName: "bubble.left.and.bubble.right"),
-            tag: TersoTab.conversation.rawValue
+            image: UIImage(systemName: "person.2"),
+            selectedImage: UIImage(systemName: "person.2.fill")
         )
+        convItem.tag = TersoTab.conversation.rawValue
+        conversationNav.tabBarItem = convItem
 
-        let phrasebookVC = PhrasebookViewController(appState: appState)
-        let phrasebookNav = UINavigationController(rootViewController: phrasebookVC)
-        phrasebookNav.navigationBar.prefersLargeTitles = true
-        phrasebookNav.tabBarItem = UITabBarItem(
-            title: "词句本",
-            image: UIImage(systemName: "star"),
-            tag: TersoTab.phrasebook.rawValue
+        let historyVC = PhrasebookViewController(appState: appState)
+        let historyNav = UINavigationController(rootViewController: historyVC)
+        historyNav.navigationBar.prefersLargeTitles = true
+        let historyItem = UITabBarItem(
+            title: "历史",
+            image: UIImage(systemName: "clock"),
+            selectedImage: UIImage(systemName: "clock.fill")
         )
+        historyItem.tag = TersoTab.history.rawValue
+        historyNav.tabBarItem = historyItem
 
-        viewControllers = [translateNav, conversationNav, phrasebookNav]
+        viewControllers = [translateNav, cameraNav, conversationNav, historyNav]
         selectedIndex = appState.selectedTab.rawValue
     }
 
