@@ -1,10 +1,11 @@
 import Foundation
 import SwiftUI
+import UIKit
 
-enum TersoTab: Hashable {
-    case translate
-    case conversation
-    case phrasebook
+enum TersoTab: Int, Hashable {
+    case translate = 0
+    case conversation = 1
+    case phrasebook = 2
 }
 
 enum TranslationEngine: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -27,6 +28,14 @@ enum TranslationEngine: String, CaseIterable, Identifiable, Codable, Sendable {
         case .appleIntelligence: TersoTheme.engineAppleAI
         case .systemTranslation: TersoTheme.engineSystem
         case .customModel: TersoTheme.engineCustom
+        }
+    }
+
+    var uiDotColor: UIColor {
+        switch self {
+        case .appleIntelligence: TersoTheme.uiEngineAppleAI
+        case .systemTranslation: TersoTheme.uiEngineSystem
+        case .customModel: TersoTheme.uiEngineCustom
         }
     }
 }
@@ -127,17 +136,11 @@ struct ModelProfile: Identifiable, Codable, Hashable, Sendable {
     }
 
     var subtitle: String {
-        if preset == .custom {
-            return modelName
-        }
-        return "\(preset.displayName) · \(modelName)"
+        modelName
     }
 
     var badgeText: String {
-        if preset == .custom || name.localizedCaseInsensitiveContains(preset.displayName) {
-            return name
-        }
-        return "\(name) · \(preset.displayName)"
+        name
     }
 }
 
@@ -158,34 +161,27 @@ enum AppleIntelligenceAvailability: Equatable, Sendable {
     var settingsStatusText: String {
         switch self {
         case .availableOnDevice, .availablePrivateCloud: "可用"
-        case .deviceNotEligible: "此设备不支持"
-        case .notEnabled: "尚未开启"
-        case .modelNotReady: "模型准备中"
+        case .deviceNotEligible: "不支持"
+        case .notEnabled: "未开启"
+        case .modelNotReady: "准备中"
         }
     }
 
     var canvasBadgeText: String {
         switch self {
-        case .availableOnDevice: "端侧运行"
+        case .availableOnDevice: "端侧"
         case .availablePrivateCloud: "私密云端"
-        case .deviceNotEligible, .notEnabled, .modelNotReady: "暂不可用"
+        case .deviceNotEligible: "不可用"
+        case .notEnabled: "未开启"
+        case .modelNotReady: "准备中"
         }
     }
 
     var unavailableTitle: String {
         switch self {
-        case .deviceNotEligible: "此设备不支持 Apple 智能"
-        case .notEnabled: "Apple 智能尚未开启"
+        case .deviceNotEligible: "不支持 Apple 智能"
+        case .notEnabled: "Apple 智能未开启"
         case .modelNotReady: "Apple 智能准备中"
-        case .availableOnDevice, .availablePrivateCloud: ""
-        }
-    }
-
-    var unavailableMessage: String {
-        switch self {
-        case .deviceNotEligible: "你可以继续使用系统翻译或自定义模型。"
-        case .notEnabled: "在系统「设置」中开启 Apple 智能后即可使用。"
-        case .modelNotReady: "系统正在下载所需模型，请稍后再试。"
         case .availableOnDevice, .availablePrivateCloud: ""
         }
     }
@@ -212,17 +208,17 @@ enum TranslationFailure: LocalizedError, Equatable, Sendable {
     var errorDescription: String? {
         switch self {
         case .unconfiguredCustomModel:
-            "尚未配置自定义模型"
+            "未配置模型"
         case .unauthorized:
-            "访问密钥无效或没有权限，请检查模型配置。"
+            "密钥无效或无权限"
         case .notFound:
-            "找不到指定的接口或模型，请检查模型配置。"
+            "接口或模型不存在"
         case .rateLimited:
-            "当前请求受限或额度不足，请稍后再试。"
+            "请求受限或额度不足"
         case .networkTimeout:
-            "网络不稳定或连接超时，请稍后重试。"
+            "连接超时"
         case .incompatibleResponse:
-            "未能解析模型返回的内容，请检查接口兼容性。"
+            "返回格式不兼容"
         case .appleIntelligenceUnavailable(let status):
             status.unavailableTitle
         case .systemTranslationUnavailable(let detail):
@@ -233,20 +229,7 @@ enum TranslationFailure: LocalizedError, Equatable, Sendable {
     }
 
     var connectionTestMessage: String {
-        switch self {
-        case .unauthorized:
-            "访问密钥无效或没有权限，请核对后重试。"
-        case .notFound:
-            "找不到该接口或模型，请检查接口地址与模型名称。"
-        case .rateLimited:
-            "请求过于频繁或账号额度不足，请稍后再试。"
-        case .networkTimeout:
-            "连接超时，请检查网络或接口地址。"
-        case .incompatibleResponse:
-            "接口返回格式不兼容，请确认兼容 OpenAI 对话格式。"
-        default:
-            errorDescription ?? "连接失败，请稍后重试。"
-        }
+        errorDescription ?? "连接失败"
     }
 }
 

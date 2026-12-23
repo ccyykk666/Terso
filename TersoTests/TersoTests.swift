@@ -42,9 +42,9 @@ struct TersoTests {
         #expect(CustomModelParser.mapHTTPStatus(404) == .notFound)
         #expect(CustomModelParser.mapHTTPStatus(429) == .rateLimited)
         #expect(CustomModelParser.mapHTTPStatus(504) == .networkTimeout)
-        #expect(TranslationFailure.unauthorized.connectionTestMessage == "访问密钥无效或没有权限，请核对后重试。")
-        #expect(TranslationFailure.notFound.connectionTestMessage == "找不到该接口或模型，请检查接口地址与模型名称。")
-        #expect(TranslationFailure.rateLimited.connectionTestMessage == "请求过于频繁或账号额度不足，请稍后再试。")
+        #expect(TranslationFailure.unauthorized.connectionTestMessage == "密钥无效或无权限")
+        #expect(TranslationFailure.notFound.connectionTestMessage == "接口或模型不存在")
+        #expect(TranslationFailure.rateLimited.connectionTestMessage == "请求受限或额度不足")
     }
 
     @Test("Chat completions URL normalizes trailing slashes and existing suffix")
@@ -86,7 +86,7 @@ struct TersoTests {
         let state = AppState(defaults: defaults, keychain: KeychainStore(service: suiteName))
         state.selectSourceLanguage(.arabic)
         #expect(state.effectiveKeyboardLocale?.identifier == "ar-SA")
-        #expect(state.keyboardBadgeText == "已切至阿拉伯语键盘")
+        #expect(state.keyboardBadgeText == "阿拉伯语键盘")
 
         state.autoSwitchKeyboard = false
         #expect(state.effectiveKeyboardLocale == nil)

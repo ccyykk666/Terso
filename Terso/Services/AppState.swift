@@ -50,7 +50,7 @@ final class AppState {
     var translatedText: String = ""
     var pronunciation: String?
     var usageNote: String?
-    var isUsageNoteExpanded: Bool = true
+    var isUsageNoteExpanded: Bool = false
     var isTranslating: Bool = false
     var isUsingDebugFixtureOutput: Bool = false
     var currentFailure: TranslationFailure?
@@ -58,6 +58,9 @@ final class AppState {
     var isCurrentFavorite: Bool = false
     var toastMessage: String?
     var isOCRRecognizing: Bool = false
+    var phrasebookVersion: Int = 0
+    var keyboardToastText: String?
+    private var keyboardToastTask: Task<Void, Never>?
 
     // System Translation bridge configuration (Apple Translation framework)
     var systemTranslationConfiguration: TranslationSession.Configuration?
@@ -192,20 +195,37 @@ final class AppState {
         return sourceLanguage.keyboardBadgeText
     }
 
-    var engineStatusBadgeText: String {
+    var engineStatusBadgeText: String? {
         switch selectedEngine {
         case .appleIntelligence:
             #if DEBUG
-            if debugFixtureEnabled { return "端侧运行" }
+            if debugFixtureEnabled { return "端侧" }
             #endif
             return appleIntelligenceAvailability.canvasBadgeText
         case .systemTranslation:
-            return "离线可用"
+            return nil
         case .customModel:
             if let profile = activeModelProfile {
                 return profile.badgeText
             }
             return "未配置"
+        }
+    }
+
+    func engineUIDotColor(for engine: TranslationEngine) -> UIColor {
+        switch engine {
+        case .appleIntelligence:
+            #if DEBUG
+            if debugFixtureEnabled { return TersoTheme.uiEngineAppleAI }
+            #endif
+            return appleIntelligenceAvailability.isAvailable ? TersoTheme.uiEngineAppleAI : .tertiaryLabel
+        case .systemTranslation:
+            return TersoTheme.uiEngineSystem
+        case .customModel:
+            if currentFailure != nil && selectedEngine == .customModel && activeModelProfile != nil {
+                return TersoTheme.uiDanger
+            }
+            return activeModelProfile != nil ? TersoTheme.uiEngineCustom : TersoTheme.uiWarning
         }
     }
 
@@ -242,6 +262,7 @@ final class AppState {
         if !language.isAutoDetect {
             detectedSourceLanguage = nil
         }
+        flashKeyboardBadgeIfNeeded()
         if !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             triggerTranslation(immediate: true)
         }
@@ -250,6 +271,7 @@ final class AppState {
     func selectTargetLanguage(_ language: TranslationLanguage) {
         if !sourceLanguage.isAutoDetect && language == sourceLanguage {
             sourceLanguage = targetLanguage
+            flashKeyboardBadgeIfNeeded()
         }
         targetLanguage = language
         if !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -263,6 +285,7 @@ final class AppState {
         sourceLanguage = currentTarget
         targetLanguage = currentSource
         detectedSourceLanguage = nil
+        flashKeyboardBadgeIfNeeded()
 
         if !translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             sourceText = translatedText
@@ -270,6 +293,21 @@ final class AppState {
             pronunciation = nil
             usageNote = nil
             triggerTranslation(immediate: true)
+        }
+    }
+
+    func flashKeyboardBadgeIfNeeded() {
+        keyboardToastTask?.cancel()
+        guard let badge = keyboardBadgeText else {
+            keyboardToastText = nil
+            return
+        }
+        keyboardToastText = badge
+        keyboardToastTask = Task {
+            try? await Task.sleep(for: .seconds(2.2))
+            if !Task.isCancelled {
+                keyboardToastText = nil
+            }
         }
     }
 
@@ -323,7 +361,7 @@ final class AppState {
         guard let pasted = UIPasteboard.general.string,
               !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else {
-            showToast("剪贴板里没有文字")
+            showToast("剪贴板为空")
             return
         }
         handleSourceTextChanged(pasted)
@@ -521,7 +559,7 @@ final class AppState {
                 } catch {
                     guard self.activeRequestID == requestID, !Task.isCancelled else { return }
                     self.isTranslating = false
-                    self.currentFailure = .customMessage("Apple 智能暂时不可用，请改用系统翻译或自定义模型。")
+                    self.currentFailure = .customMessage("Apple 智能暂不可用")
                 }
             }
 
@@ -559,7 +597,7 @@ final class AppState {
                                 source: self.effectiveSourceLanguage,
                                 target: dst,
                                 engine: .systemTranslation,
-                                engineDetail: "离线可用",
+                                engineDetail: "离线",
                                 tone: .natural
                             )
                         }
@@ -634,7 +672,7 @@ final class AppState {
             source: effectiveSourceLanguage,
             target: targetLanguage,
             engine: .systemTranslation,
-            engineDetail: "离线可用",
+            engineDetail: "离线",
             tone: .natural
         )
     }
@@ -642,16 +680,14 @@ final class AppState {
     func failSystemTranslation(job: SystemTranslationJob) {
         if let turnID = job.conversationTurnID {
             if let index = conversationTurns.firstIndex(where: { $0.id == turnID }) {
-                conversationTurns[index].translatedText = "系统翻译暂不可用（模拟器或未下载离线语言包）。"
+                conversationTurns[index].translatedText = "系统翻译不可用"
                 conversationTurns[index].isStreaming = false
             }
             return
         }
         guard activeRequestID == job.requestID else { return }
         isTranslating = false
-        currentFailure = .systemTranslationUnavailable(
-            "当前环境无法运行系统翻译（模拟器不支持系统翻译下载，或在系统「设置 › 通用 › 翻译」中先下载对应语言包）。"
-        )
+        currentFailure = .systemTranslationUnavailable("系统翻译不可用")
     }
 
     // MARK: - Conversation Actions (Tab 2)
@@ -679,7 +715,7 @@ final class AppState {
 
         if engineToUse == .customModel && activeModelProfile == nil {
             engineToUse = .systemTranslation
-            conversationFallbackBanner = "当前引擎暂不可用，已改用系统翻译"
+            conversationFallbackBanner = "已切至系统翻译"
         } else if engineToUse == .appleIntelligence {
             refreshAppleIntelligenceAvailability()
             #if DEBUG
@@ -690,10 +726,10 @@ final class AppState {
             if !available {
                 if activeModelProfile != nil {
                     engineToUse = .customModel
-                    conversationFallbackBanner = "当前引擎暂不可用，已改用自定义模型"
+                    conversationFallbackBanner = "已切至自定义模型"
                 } else {
                     engineToUse = .systemTranslation
-                    conversationFallbackBanner = "当前引擎暂不可用，已改用系统翻译"
+                    conversationFallbackBanner = "已切至系统翻译"
                 }
             }
         }
@@ -883,6 +919,7 @@ final class AppState {
         try? context.save()
         activeRecordID = record.id
         isCurrentFavorite = false
+        phrasebookVersion &+= 1
     }
 
     func toggleFavoriteCurrent() {
@@ -893,6 +930,7 @@ final class AppState {
                 existing.isFavorite.toggle()
                 try? context.save()
                 isCurrentFavorite = existing.isFavorite
+                phrasebookVersion &+= 1
                 let label = existing.isFavorite ? "已收藏" : "已取消收藏"
                 showToast(label)
                 AccessibilityNotification.Announcement(label).post()
@@ -919,8 +957,38 @@ final class AppState {
         try? context.save()
         activeRecordID = record.id
         isCurrentFavorite = true
+        phrasebookVersion &+= 1
         showToast("已收藏")
         AccessibilityNotification.Announcement("已收藏").post()
+    }
+
+    func fetchAllRecords() -> [TranslationRecord] {
+        guard let context = modelContext else { return [] }
+        let descriptor = FetchDescriptor<TranslationRecord>(
+            sortBy: [SortDescriptor(\TranslationRecord.createdAt, order: .reverse)]
+        )
+        return (try? context.fetch(descriptor)) ?? []
+    }
+
+    func toggleFavorite(record: TranslationRecord) {
+        guard let context = modelContext else { return }
+        record.isFavorite.toggle()
+        try? context.save()
+        if activeRecordID == record.id {
+            isCurrentFavorite = record.isFavorite
+        }
+        phrasebookVersion &+= 1
+    }
+
+    func deleteRecord(_ record: TranslationRecord) {
+        guard let context = modelContext else { return }
+        if activeRecordID == record.id {
+            activeRecordID = nil
+            isCurrentFavorite = false
+        }
+        context.delete(record)
+        try? context.save()
+        phrasebookVersion &+= 1
     }
 
     func loadRecordIntoCanvas(_ record: TranslationRecord) {
@@ -949,7 +1017,8 @@ final class AppState {
                 context.delete(item)
             }
             try? context.save()
-            showToast("已清空翻译历史")
+            phrasebookVersion &+= 1
+            showToast("已清空历史")
         }
     }
 

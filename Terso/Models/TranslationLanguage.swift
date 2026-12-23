@@ -23,7 +23,7 @@ struct TranslationLanguage: Identifiable, Hashable, Codable, Sendable {
     }
 
     var keyboardBadgeText: String {
-        "已切至\(keyboardShortName)键盘"
+        "\(keyboardShortName)键盘"
     }
 
     var supportsPronunciation: Bool {

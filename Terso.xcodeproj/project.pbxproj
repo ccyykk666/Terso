@@ -275,6 +275,7 @@
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "用于把你说的话实时转为文字并翻译。";
 				SWIFT_OBJC_BRIDGING_HEADER = "Terso/Bridge/Terso-Bridging-Header.h";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -362,6 +363,7 @@
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "用于把你说的话实时转为文字并翻译。";
 				SWIFT_OBJC_BRIDGING_HEADER = "Terso/Bridge/Terso-Bridging-Header.h";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				LD_RUNPATH_SEARCH_PATHS = (
