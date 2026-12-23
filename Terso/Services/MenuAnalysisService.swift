@@ -9,7 +9,7 @@ enum MenuAnalysisFailure: LocalizedError, Equatable, Sendable {
 
     var errorDescription: String? {
         switch self {
-        case .missingAICredential: "需登录 AI 账号"
+        case .missingAICredential: "菜单识图需登录 ChatGPT / OpenRouter 或配置云端识图模型"
         case .visionUnsupported: "当前模型不支持识图"
         case .requestFailed(let detail): detail.isEmpty ? "菜单解析失败" : detail
         }
@@ -185,6 +185,7 @@ nonisolated struct MenuAnalysisService: Sendable {
         image: UIImage,
         targetLanguage: TranslationLanguage,
         customPrompt: String? = nil,
+        ocrHints: [CameraTextBlock] = [],
         credential: ResolvedAICredential?,
         allowAppleIntelligenceVision: Bool,
         debugFixtureEnabled: Bool
@@ -201,19 +202,20 @@ nonisolated struct MenuAnalysisService: Sendable {
             throw MenuAnalysisFailure.requestFailed("图片处理失败")
         }
 
+        let basePrompt = Self.buildMenuPrompt(targetLanguage: targetLanguage, ocrHints: ocrHints)
         let prompt: String
         if let custom = customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
             if custom.contains("\"isMenu\"") {
                 prompt = custom
             } else {
                 prompt = """
-                \(Self.buildMenuPrompt(targetLanguage: targetLanguage))
-                Additional style and content instructions from the user (must still strictly follow the JSON schema above):
+                \(basePrompt)
+                Additional instructions from the user (must still strictly follow the JSON schema above):
                 \(custom)
                 """
             }
         } else {
-            prompt = Self.buildMenuPrompt(targetLanguage: targetLanguage)
+            prompt = basePrompt
         }
 
         if let credential {
@@ -229,13 +231,13 @@ nonisolated struct MenuAnalysisService: Sendable {
                 throw MenuAnalysisFailure.requestFailed("菜单解析失败")
             } catch let failure as MenuAnalysisFailure {
                 if allowAppleIntelligenceVision,
-                   let appleResult = await tryAppleIntelligenceVision(image: normalized, prompt: prompt) {
+                   let appleResult = await tryApplePrivateCloudVision(image: normalized, prompt: prompt) {
                     return appleResult
                 }
                 throw failure
             } catch {
                 if allowAppleIntelligenceVision,
-                   let appleResult = await tryAppleIntelligenceVision(image: normalized, prompt: prompt) {
+                   let appleResult = await tryApplePrivateCloudVision(image: normalized, prompt: prompt) {
                     return appleResult
                 }
                 throw MenuAnalysisFailure.requestFailed("菜单解析失败")
@@ -243,7 +245,7 @@ nonisolated struct MenuAnalysisService: Sendable {
         }
 
         if allowAppleIntelligenceVision,
-           let appleResult = await tryAppleIntelligenceVision(image: normalized, prompt: prompt) {
+           let appleResult = await tryApplePrivateCloudVision(image: normalized, prompt: prompt) {
             return appleResult
         }
 
@@ -427,20 +429,10 @@ nonisolated struct MenuAnalysisService: Sendable {
         throw MenuAnalysisFailure.requestFailed("返回格式不兼容")
     }
 
-    private func tryAppleIntelligenceVision(image: UIImage, prompt: String) async -> MenuAnalysisResult? {
+    /// Uses iOS 27 Private Cloud Compute server vision model ONLY (not the 4K on-device small model,
+    /// which hallucinates dense multi-column menus).
+    private func tryApplePrivateCloudVision(image: UIImage, prompt: String) async -> MenuAnalysisResult? {
         guard #available(iOS 27, *) else { return nil }
-        let onDevice = SystemLanguageModel.default
-        if case .available = onDevice.availability, onDevice.capabilities.contains(.vision) {
-            let session = LanguageModelSession(model: onDevice)
-            let response = try? await session.respond {
-                prompt
-                Attachment(image)
-            }
-            if let response,
-               let parsed = MenuAnalysisParser.parse(rawText: response.content, engineLabel: "Apple 智能") {
-                return parsed
-            }
-        }
         let cloud = PrivateCloudComputeLanguageModel()
         if case .available = cloud.availability, !cloud.quotaUsage.isLimitReached, cloud.capabilities.contains(.vision) {
             let session = LanguageModelSession(model: cloud)
@@ -449,38 +441,55 @@ nonisolated struct MenuAnalysisService: Sendable {
                 Attachment(image)
             }
             if let response,
-               let parsed = MenuAnalysisParser.parse(rawText: response.content, engineLabel: "Apple 智能") {
+               let parsed = MenuAnalysisParser.parse(rawText: response.content, engineLabel: "Apple 私密云端") {
                 return parsed
             }
         }
         return nil
     }
 
-    private static func buildMenuPrompt(targetLanguage: TranslationLanguage) -> String {
-        let allowed = MenuDishItem.allowedTags.sorted().joined(separator: "、")
+    private static func buildMenuPrompt(targetLanguage: TranslationLanguage, ocrHints: [CameraTextBlock]) -> String {
+        let ocrSection: String
+        if !ocrHints.isEmpty {
+            let lines = ocrHints.prefix(40).map { block in
+                let x = String(format: "%.2f", block.normalizedRect.minX)
+                let y = String(format: "%.2f", block.normalizedRect.minY)
+                return "- [\(x),\(y)] \(block.sourceText)"
+            }.joined(separator: "\n")
+            ocrSection = """
+            On-device OCR text extracted from this exact photo (with approximate [x, y] normalized positions, use this to avoid typos or hallucinated dishes):
+            \(lines)
+            """
+        } else {
+            ocrSection = ""
+        }
+
         return """
-        Analyze this photo and respond with ONLY a valid JSON object (no markdown, no explanation).
-        Target language for translations and summaries: \(targetLanguage.englishName).
+        Analyze this menu photo and respond with ONLY a valid JSON object (no markdown, no explanation).
+        Target language for ALL `translatedName` values: \(targetLanguage.displayName) (\(targetLanguage.englishName)).
+        \(ocrSection)
         Schema:
         {
           "isMenu": true/false,
-          "detectedLanguageCode": "BCP-47 language code of text in photo, e.g. ja-JP, en-US, ko-KR, th-TH",
-          "detectedCurrencyCode": "3-letter ISO currency code if prices appear, e.g. JPY, USD, EUR, KRW, THB, VND, CNY, or null",
+          "detectedLanguageCode": "BCP-47 language code of text in photo, e.g. vi-VN, ja-JP, en-US, ko-KR, th-TH",
+          "detectedCurrencyCode": "3-letter ISO currency code if prices appear, e.g. VND, JPY, USD, EUR, KRW, THB, CNY, or null",
           "dishes": [
             {
-              "translatedName": "Natural dish name in \(targetLanguage.englishName)",
+              "translatedName": "Natural, accurate dish name translated into \(targetLanguage.englishName) (MUST be in \(targetLanguage.englishName), NEVER left in the source language)",
               "originalName": "Exact dish name as printed on the menu",
-              "summary": "Brief plain explanation of main ingredients/cooking style in <=18 characters in \(targetLanguage.englishName)",
-              "tags": ["Choose 0 to 3 tags ONLY from: \(allowed)"],
-              "originalPrice": 1280,
-              "originalCurrency": "JPY",
+              "originalPrice": 40000,
+              "originalCurrency": "VND",
               "dishImageBox": [x, y, w, h] or null (ONLY if an actual photo/illustration of this dish appears in the image; normalized 0..1 top-left coordinates),
               "textBox": [x, y, w, h] (normalized 0..1 top-left coordinates enclosing this dish's name/price entry on the photo)
             }
           ],
           "fallbackParagraphs": ["If isMenu is false, provide translated text paragraphs from the photo in \(targetLanguage.englishName)"]
         }
-        Rules:
+        Strict rules:
+        - NEVER invent or guess dishes that are not actually printed in the photo.
+        - EVERY dish's `translatedName` MUST be translated into \(targetLanguage.englishName).
+        - Copy each dish's exact printed price number (e.g. 40.000VND -> 40000 with currency "VND"; for a price range like 50.000-60.000 use the starting number 50000).
+        - Do NOT include ingredient lists, allergen tags, or descriptions.
         - If the photo is NOT a restaurant/cafe/drink menu, set "isMenu": false, leave "dishes": [], and fill "fallbackParagraphs".
         - Set "dishImageBox" to null whenever a dish has no photo in the menu image.
         - All coordinates [x, y, w, h] must be normalized numbers in [0, 1] with origin at top-left.

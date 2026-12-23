@@ -206,7 +206,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
             }
             self.ocrBlocks = resolved
             self.renderOCROverlays()
-            self.sheetVC?.updateOCRCount(resolved.count)
+            self.sheetVC?.updateOCRBlocks(resolved)
         }
     }
 
@@ -330,7 +330,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
             appState: appState,
             image: image,
             targetLanguage: targetLanguage,
-            initialOCRCount: ocrBlocks.count,
+            initialOCRBlocks: ocrBlocks,
             onFocusDish: { [weak self] box in
                 self?.focusOnDish(box: box)
             },
@@ -339,15 +339,6 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
                 self.dismiss(animated: true) {
                     self.appState.isSettingsPresented = true
                 }
-            },
-            onShowStaffCard: { [weak self] dishes, quantities, detectedLangCode, currencyCode, targetCurrencyCode in
-                self?.presentStaffCard(
-                    dishes: dishes,
-                    quantities: quantities,
-                    detectedLangCode: detectedLangCode,
-                    currencyCode: currencyCode,
-                    targetCurrencyCode: targetCurrencyCode
-                )
             }
         )
         sheet.isModalInPresentation = true
@@ -362,25 +353,6 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         }
         sheetVC = sheet
         present(sheet, animated: true)
-    }
-
-    private func presentStaffCard(
-        dishes: [MenuDishItem],
-        quantities: [UUID: Int],
-        detectedLangCode: String?,
-        currencyCode: String?,
-        targetCurrencyCode: String
-    ) {
-        let staffVC = StaffOrderCardViewController(
-            appState: appState,
-            dishes: dishes,
-            quantities: quantities,
-            originalLanguage: TranslationLanguage.language(forCode: detectedLangCode ?? sourceLanguage.code),
-            originalCurrencyCode: currencyCode,
-            targetCurrencyCode: targetCurrencyCode
-        )
-        staffVC.modalPresentationStyle = .fullScreen
-        (presentedViewController ?? self).present(staffVC, animated: true)
     }
 
     // MARK: - Top Bar Actions
@@ -435,9 +407,9 @@ private final class MenuSheetModel {
     }
 
     var phase: Phase = .compactReady
-    var ocrCount: Int = 0
+    var ocrBlocks: [CameraTextBlock] = []
+    var ocrCount: Int { ocrBlocks.count }
     var selectedDishID: UUID?
-    var quantities: [UUID: Int] = [:]
     var overrideCurrencyCode: String?
     var thumbnailCache: [UUID: UIImage] = [:]
 }
@@ -449,25 +421,22 @@ final class MenuAnalysisSheetViewController: UIViewController {
     private let model = MenuSheetModel()
     private let onFocusDish: (NormalizedBox?) -> Void
     private let onOpenSettings: () -> Void
-    private let onShowStaffCard: ([MenuDishItem], [UUID: Int], String?, String?, String) -> Void
     private var analysisTask: Task<Void, Never>?
 
     init(
         appState: AppState,
         image: UIImage,
         targetLanguage: TranslationLanguage,
-        initialOCRCount: Int,
+        initialOCRBlocks: [CameraTextBlock],
         onFocusDish: @escaping (NormalizedBox?) -> Void,
-        onOpenSettings: @escaping () -> Void,
-        onShowStaffCard: @escaping ([MenuDishItem], [UUID: Int], String?, String?, String) -> Void
+        onOpenSettings: @escaping () -> Void
     ) {
         self.appState = appState
         self.image = image
         self.targetLanguage = targetLanguage
-        self.model.ocrCount = initialOCRCount
+        self.model.ocrBlocks = initialOCRBlocks
         self.onFocusDish = onFocusDish
         self.onOpenSettings = onOpenSettings
-        self.onShowStaffCard = onShowStaffCard
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -491,17 +460,6 @@ final class MenuAnalysisSheetViewController: UIViewController {
             onSelectDish: { [weak self] dish in
                 self?.model.selectedDishID = dish.id
                 self?.onFocusDish(dish.textBox ?? dish.dishImageBox)
-            },
-            onShowStaffCard: { [weak self] result, targetCurrency in
-                guard let self else { return }
-                let picked = result.dishes.filter { (self.model.quantities[$0.id] ?? 0) > 0 }
-                self.onShowStaffCard(
-                    picked,
-                    self.model.quantities,
-                    result.detectedLanguageCode,
-                    result.detectedCurrencyCode ?? picked.compactMap(\.originalCurrency).first,
-                    targetCurrency
-                )
             }
         )
 
@@ -519,8 +477,8 @@ final class MenuAnalysisSheetViewController: UIViewController {
         host.didMove(toParent: self)
     }
 
-    func updateOCRCount(_ count: Int) {
-        model.ocrCount = count
+    func updateOCRBlocks(_ blocks: [CameraTextBlock]) {
+        model.ocrBlocks = blocks
     }
 
     private func expandToMedium() {
@@ -558,11 +516,19 @@ final class MenuAnalysisSheetViewController: UIViewController {
                 includeUsageNote: false
             )
 
+            let ocrHints: [CameraTextBlock]
+            if !self.model.ocrBlocks.isEmpty {
+                ocrHints = self.model.ocrBlocks
+            } else {
+                ocrHints = await VisionOCRService.recognizeBlocks(from: self.image, accurate: true, maxBlocks: 40)
+            }
+
             do {
                 let result = try await self.appState.menuAnalysisService.analyze(
                     image: self.image,
                     targetLanguage: self.targetLanguage,
                     customPrompt: customMenuPrompt,
+                    ocrHints: ocrHints,
                     credential: credential,
                     allowAppleIntelligenceVision: allowApple,
                     debugFixtureEnabled: fixtureOn
@@ -615,7 +581,6 @@ private struct MenuAnalysisSheetView: View {
     let onReturnToOCR: () -> Void
     let onOpenSettings: () -> Void
     let onSelectDish: (MenuDishItem) -> Void
-    let onShowStaffCard: (MenuAnalysisResult, String) -> Void
 
     private var activeTargetCurrencyCode: String {
         model.overrideCurrencyCode ?? appState.effectiveTargetCurrencyCode(for: targetLanguage)
@@ -786,93 +751,77 @@ private struct MenuAnalysisSheetView: View {
 
     private func menuResultView(_ result: MenuAnalysisResult) -> some View {
         let targetCurrency = CurrencyInfo.info(for: activeTargetCurrencyCode)
-        let selectedDishes = result.dishes.filter { (model.quantities[$0.id] ?? 0) > 0 }
-        let totalPortions = selectedDishes.reduce(0) { $0 + (model.quantities[$1.id] ?? 0) }
 
-        return ZStack(alignment: .bottom) {
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Text("菜单")
-                        .font(.title3.bold())
-                    Text("共 \(result.dishes.count) 道")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Menu {
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("菜单")
+                    .font(.title3.bold())
+                Text("共 \(result.dishes.count) 道")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Menu {
+                    Button {
+                        model.overrideCurrencyCode = nil
+                    } label: {
+                        HStack {
+                            Text("自动匹配目标语言")
+                            if model.overrideCurrencyCode == nil { Image(systemName: "checkmark") }
+                        }
+                    }
+                    Divider()
+                    ForEach(CurrencyInfo.supported) { info in
                         Button {
-                            model.overrideCurrencyCode = nil
+                            model.overrideCurrencyCode = info.code
                         } label: {
                             HStack {
-                                Text("自动匹配目标语言")
-                                if model.overrideCurrencyCode == nil { Image(systemName: "checkmark") }
-                            }
-                        }
-                        Divider()
-                        ForEach(CurrencyInfo.supported) { info in
-                            Button {
-                                model.overrideCurrencyCode = info.code
-                            } label: {
-                                HStack {
-                                    Text(info.menuTitle)
-                                    if activeTargetCurrencyCode == info.code && model.overrideCurrencyCode != nil {
-                                        Image(systemName: "checkmark")
-                                    }
+                                Text(info.menuTitle)
+                                if activeTargetCurrencyCode == info.code && model.overrideCurrencyCode != nil {
+                                    Image(systemName: "checkmark")
                                 }
                             }
                         }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(targetCurrency.compactTitle)
-                                .font(.subheadline.weight(.semibold))
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 11, weight: .semibold))
-                        }
-                        .foregroundStyle(TersoTheme.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(TersoTheme.accentSoft))
                     }
-                    .accessibilityLabel("切换换算币种")
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 18)
-                .padding(.bottom, 10)
-
-                Divider()
-
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(result.dishes) { dish in
-                            dishRow(dish: dish, resultCurrency: result.detectedCurrencyCode, targetCurrency: targetCurrency)
-                            Divider()
-                                .padding(.leading, model.thumbnailCache[dish.id] != nil ? 92 : 16)
-                        }
-
-                        rateFooter
-                            .padding(.top, 14)
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, totalPortions > 0 ? 96 : 28)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(targetCurrency.compactTitle)
+                            .font(.subheadline.weight(.semibold))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
                     }
+                    .foregroundStyle(TersoTheme.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(TersoTheme.accentSoft))
                 }
+                .accessibilityLabel("切换换算币种")
             }
+            .padding(.horizontal, 16)
+            .padding(.top, 18)
+            .padding(.bottom, 10)
 
-            if totalPortions > 0 {
-                orderSummaryBar(
-                    result: result,
-                    selectedDishes: selectedDishes,
-                    totalPortions: totalPortions,
-                    targetCurrency: targetCurrency
-                )
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+            Divider()
+
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(result.dishes) { dish in
+                        dishRow(dish: dish, resultCurrency: result.detectedCurrencyCode, targetCurrency: targetCurrency)
+                        Divider()
+                            .padding(.leading, model.thumbnailCache[dish.id] != nil ? 92 : 16)
+                    }
+
+                    rateFooter(engineLabel: result.engineLabel)
+                        .padding(.top, 14)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 28)
+                }
             }
         }
-        .animation(.spring(duration: 0.3, bounce: 0.2), value: totalPortions > 0)
     }
 
     private func dishRow(dish: MenuDishItem, resultCurrency: String?, targetCurrency: CurrencyInfo) -> some View {
         let thumb = model.thumbnailCache[dish.id]
         let isSelected = model.selectedDishID == dish.id
-        let qty = model.quantities[dish.id] ?? 0
         let origCurrencyCode = dish.originalCurrency ?? resultCurrency
         let origInfo = origCurrencyCode.map { CurrencyInfo.info(for: $0) }
         let convertedAmount: Double? = {
@@ -882,12 +831,12 @@ private struct MenuAnalysisSheetView: View {
             return rates.convert(amount: price, from: orig, to: targetCurrency.code)
         }()
 
-        return HStack(alignment: .top, spacing: 12) {
+        return HStack(alignment: .center, spacing: 12) {
             if let thumb {
                 Image(uiImage: thumb)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: 64, height: 64)
+                    .frame(width: 60, height: 60)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -901,50 +850,32 @@ private struct MenuAnalysisSheetView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(2)
 
-                Text(dish.originalName)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-
-                if let summary = dish.summary, !summary.isEmpty {
-                    Text(summary)
+                if dish.originalName != dish.translatedName {
+                    Text(dish.originalName)
                         .font(.footnote)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                         .lineLimit(2)
-                }
-
-                if !dish.tags.isEmpty {
-                    HStack(spacing: 6) {
-                        ForEach(dish.tags.prefix(3), id: \.self) { tag in
-                            tagChip(tag)
-                        }
-                    }
-                    .padding(.top, 2)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            VStack(alignment: .trailing, spacing: 8) {
-                if let price = dish.originalPrice, let origInfo {
-                    VStack(alignment: .trailing, spacing: 2) {
-                        Text(origInfo.format(price))
-                            .font(.system(size: 16, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.primary)
-                        if let converted = convertedAmount, origInfo.code != targetCurrency.code {
-                            Text("≈ \(targetCurrency.format(converted))")
-                                .font(.system(size: 13, weight: .medium).monospacedDigit())
-                                .foregroundStyle(TersoTheme.accent)
-                        }
+            if let price = dish.originalPrice, let origInfo {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(origInfo.format(price))
+                        .font(.system(size: 16, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                    if let converted = convertedAmount, origInfo.code != targetCurrency.code {
+                        Text("≈ \(targetCurrency.format(converted))")
+                            .font(.system(size: 13, weight: .medium).monospacedDigit())
+                            .foregroundStyle(TersoTheme.accent)
                     }
                 }
-
-                quantityControl(for: dish.id, quantity: qty)
+                .frame(minWidth: 76, alignment: .trailing)
             }
-            .frame(minWidth: 80, alignment: .trailing)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .frame(minHeight: 78)
+        .frame(minHeight: 64)
         .background(isSelected ? TersoTheme.accentSoft.opacity(0.65) : Color.clear)
         .contentShape(Rectangle())
         .onTapGesture {
@@ -952,164 +883,19 @@ private struct MenuAnalysisSheetView: View {
         }
     }
 
-    private func tagChip(_ tag: String) -> some View {
-        let isWarning = MenuDishItem.warningTags.contains(tag)
-        let isPositive = MenuDishItem.positiveTags.contains(tag)
-        let fg: Color = isWarning ? TersoTheme.tagWarningText : (isPositive ? TersoTheme.tagPositiveText : .secondary)
-        let bg: Color = isWarning ? TersoTheme.tagWarningFill : (isPositive ? TersoTheme.tagPositiveFill : Color(uiColor: .secondarySystemFill))
-        return Text(tag)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(fg)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(bg))
-    }
-
-    @ViewBuilder
-    private func quantityControl(for dishID: UUID, quantity: Int) -> some View {
-        if quantity == 0 {
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                model.quantities[dishID] = 1
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 28, height: 28)
-                    .background(Circle().fill(Color(uiColor: .secondarySystemFill)))
-                    .frame(width: 44, height: 36, alignment: .trailing)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("加入点餐")
-        } else {
-            HStack(spacing: 8) {
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    let next = quantity - 1
-                    model.quantities[dishID] = next > 0 ? next : nil
-                } label: {
-                    Image(systemName: "minus")
-                        .font(.system(size: 12, weight: .bold))
-                        .frame(width: 24, height: 28)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("减少一份")
-
-                Text("\(quantity)")
-                    .font(.system(size: 14, weight: .bold).monospacedDigit())
-                    .frame(minWidth: 16)
-
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    model.quantities[dishID] = quantity + 1
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 12, weight: .bold))
-                        .frame(width: 24, height: 28)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("增加一份")
-            }
-            .foregroundStyle(TersoTheme.accent)
-            .padding(.horizontal, 6)
-            .frame(height: 28)
-            .background(Capsule().fill(TersoTheme.accentSoft))
-        }
-    }
-
-    private var rateFooter: some View {
-        HStack {
+    private func rateFooter(engineLabel: String) -> some View {
+        let rateText: String = {
             if let rates = appState.exchangeRates {
-                Text(rates.attributionText(isOfflineFallback: appState.isUsingOfflineRates))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-            } else {
-                Text("暂无法换算汇率")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
+                return rates.attributionText(isOfflineFallback: appState.isUsingOfflineRates)
             }
-            Spacer()
-        }
-    }
-
-    private func orderSummaryBar(
-        result: MenuAnalysisResult,
-        selectedDishes: [MenuDishItem],
-        totalPortions: Int,
-        targetCurrency: CurrencyInfo
-    ) -> some View {
-        let origCurrencyCode = result.detectedCurrencyCode ?? selectedDishes.compactMap(\.originalCurrency).first
-        let origInfo = origCurrencyCode.map { CurrencyInfo.info(for: $0) }
-        var origTotal: Double = 0
-        var hasUnpriced = false
-        for dish in selectedDishes {
-            let count = Double(model.quantities[dish.id] ?? 0)
-            if let p = dish.originalPrice {
-                origTotal += p * count
-            } else {
-                hasUnpriced = true
-            }
-        }
-        let convertedTotal: Double? = {
-            guard let origCode = origCurrencyCode, origTotal > 0, let rates = appState.exchangeRates else { return nil }
-            return rates.convert(amount: origTotal, from: origCode, to: targetCurrency.code)
+            return "暂无法换算汇率"
         }()
-
-        let countText = selectedDishes.count == totalPortions
-            ? "已选 \(selectedDishes.count) 道"
-            : "\(selectedDishes.count) 道 · \(totalPortions) 份"
-
-        return HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    if let origInfo, origTotal > 0 {
-                        Text("\(countText) · \(origInfo.format(origTotal))")
-                            .font(.system(size: 15, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.primary)
-                    } else {
-                        Text(countText)
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.primary)
-                    }
-                    if hasUnpriced {
-                        Text("含未标价项")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                if let converted = convertedTotal, origInfo?.code != targetCurrency.code {
-                    Text("≈ \(targetCurrency.format(converted))")
-                        .font(.system(size: 13, weight: .medium).monospacedDigit())
-                        .foregroundStyle(TersoTheme.accent)
-                }
-            }
-
+        let combined = engineLabel.isEmpty ? rateText : "\(engineLabel) · \(rateText)"
+        return HStack {
+            Text(combined)
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
             Spacer()
-
-            Button {
-                onShowStaffCard(result, targetCurrency.code)
-            } label: {
-                Text("给店员看")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 16)
-                    .frame(height: 42)
-            }
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.capsule)
-            .tint(TersoTheme.accent)
-            .accessibilityIdentifier("terso.showStaffOrderButton")
         }
-        .padding(.horizontal, 16)
-        .frame(height: 64)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .stroke(Color(uiColor: .separator).opacity(0.35), lineWidth: 0.5)
-        )
-        .padding(.horizontal, 12)
-        .padding(.bottom, 10)
     }
 }
