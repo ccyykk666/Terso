@@ -1,10 +1,14 @@
 import SwiftUI
 import UIKit
 
-/// Frozen photo review controller with zoom/pan, press-and-hold original comparison,
-/// tappable local OCR overlays, dish bounding-box spotlighting, and a native 3-detent
-/// `UISheetPresentationController` for on-demand AI menu parsing & order building.
-final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
+/// Frozen photo translation & on-demand AI menu analysis screen:
+/// - Clean vertically-centered photo by default (zero collisions with top/bottom controls)
+/// - 100% native iOS 26 Liquid Glass controls (`.glass()` / `.prominentGlass()`)
+/// - Dual original comparison: tap top "原图" toggle button OR long-press anywhere on the photo
+/// - Crisp anti-overlap in-place OCR translation patches covering the entire menu
+/// - Standalone floating "AI 解析菜单" Liquid Glass button; tapping smoothly lifts the photo upward
+///   while presenting the native dismissible menu sheet; dismissing slides the photo smoothly back to center
+final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, UIAdaptivePresentationControllerDelegate {
     private let appState: AppState
     private let image: UIImage
     private let sourceLanguage: TranslationLanguage
@@ -25,13 +29,20 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
     private let closeButton = UIButton(type: .system)
     private let compareButton = UIButton(type: .system)
     private let shareButton = UIButton(type: .system)
+    private let analyzeFloatingButton = UIButton(type: .system)
 
     private var ocrBlocks: [CameraTextBlock] = []
     private var sheetVC: MenuAnalysisSheetViewController?
-    private var didPresentSheet = false
+    private var isSheetPresented = false
+    private var isShowingOriginalToggle = false
+    private var isLongPressingOriginal = false
     private let localTranslationBridge = LocalTranslationBridge()
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
+
+    private var shouldHideOverlaysForOriginal: Bool {
+        isShowingOriginalToggle || isLongPressingOriginal
+    }
 
     init(
         appState: AppState,
@@ -57,6 +68,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         localTranslationBridge.attach(to: self)
         setupCanvas()
         setupTopBar()
+        setupFloatingAnalyzeButton()
         runLocalOCRAndTranslation()
         appState.refreshExchangeRatesIfNeeded()
     }
@@ -66,15 +78,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         layoutImageCanvasIfNeeded()
     }
 
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        if !didPresentSheet {
-            didPresentSheet = true
-            presentMenuSheet()
-        }
-    }
-
-    // MARK: - Canvas & Top Bar
+    // MARK: - Canvas, Top Bar & Floating Liquid Glass Button
 
     private func setupCanvas() {
         scrollView.delegate = self
@@ -82,6 +86,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         scrollView.maximumZoomScale = 4.0
         scrollView.showsVerticalScrollIndicator = false
         scrollView.showsHorizontalScrollIndicator = false
+        scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(scrollView)
 
@@ -128,6 +133,11 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         tapToClear.cancelsTouchesInView = false
         scrollView.addGestureRecognizer(tapToClear)
 
+        let longPressOriginal = UILongPressGestureRecognizer(target: self, action: #selector(handlePhotoLongPress(_:)))
+        longPressOriginal.minimumPressDuration = 0.22
+        longPressOriginal.cancelsTouchesInView = false
+        scrollView.addGestureRecognizer(longPressOriginal)
+
         scrollView.addSubview(imageContainer)
 
         NSLayoutConstraint.activate([
@@ -143,23 +153,78 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         guard bounds.width > 0, bounds.height > 0, image.size.width > 0, image.size.height > 0 else { return }
         guard imageContainer.bounds.size == .zero || scrollView.zoomScale == 1.0 else { return }
 
+        let topSafe = view.safeAreaInsets.top + 64
+        let bottomSafe = view.safeAreaInsets.bottom + 92
+        let availableHeight = max(220, bounds.height - topSafe - bottomSafe)
         let aspect = image.size.width / image.size.height
-        let width = bounds.width
-        let height = width / aspect
-        let topInset = view.safeAreaInsets.top + 56
-        let bottomSheetHeadroom = bounds.height * 0.54
 
+        var width = bounds.width
+        var height = width / aspect
+        if !isSheetPresented && height > availableHeight {
+            height = availableHeight
+            width = height * aspect
+        }
+
+        let needsInitialCenter = (imageContainer.bounds.size == .zero)
         imageContainer.frame = CGRect(x: 0, y: 0, width: width, height: height)
         imageView.frame = imageContainer.bounds
         ocrOverlayView.frame = imageContainer.bounds
         scrollView.contentSize = CGSize(width: width, height: height)
-        scrollView.contentInset = UIEdgeInsets(top: topInset, left: 0, bottom: bottomSheetHeadroom, right: 0)
-        if scrollView.contentOffset.y == 0 {
-            scrollView.contentOffset = CGPoint(x: 0, y: -topInset)
-        }
+
+        applyPhotoRestingInsets(animated: false, forceOffset: needsInitialCenter)
         renderOCROverlays()
         if let dish = focusedDish {
             applyHighlightLayers(for: dish, box: focusedBox, animatePulse: false)
+        }
+    }
+
+    private func applyPhotoRestingInsets(animated: Bool, forceOffset: Bool) {
+        let bounds = scrollView.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return }
+
+        let contentW = imageContainer.bounds.width * scrollView.zoomScale
+        let contentH = imageContainer.bounds.height * scrollView.zoomScale
+        let horizontalInset = max(0, (bounds.width - contentW) / 2)
+
+        let topSafe = view.safeAreaInsets.top + 64
+        let bottomSafe = view.safeAreaInsets.bottom + 92
+
+        let targetInsets: UIEdgeInsets
+        let targetOffset: CGPoint
+
+        if isSheetPresented {
+            // Sheet is up: lift the photo cleanly into the upper visible viewport above the medium sheet,
+            // with generous bottom headroom so bottom dishes can scroll effortlessly into center.
+            let upperVisibleHeight = max(160, bounds.height * 0.46 - topSafe)
+            let verticalPad = max(0, (upperVisibleHeight - contentH) / 2)
+            let topInset = topSafe + verticalPad
+            let bottomInset = bounds.height * 0.56
+            targetInsets = UIEdgeInsets(top: topInset, left: horizontalInset, bottom: bottomInset, right: horizontalInset)
+            targetOffset = CGPoint(x: -horizontalInset, y: -topInset)
+        } else {
+            // Default centered state: vertically centered strictly between top bar and floating AI button.
+            let availableH = max(160, bounds.height - topSafe - bottomSafe)
+            let extraV = max(0, (availableH - contentH) / 2)
+            let topInset = topSafe + extraV
+            let bottomInset = bottomSafe + extraV
+            targetInsets = UIEdgeInsets(top: topInset, left: horizontalInset, bottom: bottomInset, right: horizontalInset)
+            targetOffset = CGPoint(x: -horizontalInset, y: -topInset)
+        }
+
+        let apply = {
+            if !self.isSheetPresented && self.scrollView.zoomScale != 1.0 && animated {
+                self.scrollView.zoomScale = 1.0
+            }
+            self.scrollView.contentInset = targetInsets
+            if forceOffset || animated {
+                self.scrollView.contentOffset = targetOffset
+            }
+        }
+
+        if animated && !UIAccessibility.isReduceMotionEnabled {
+            UIView.animate(springDuration: 0.42, bounce: 0.14, animations: apply)
+        } else {
+            apply()
         }
     }
 
@@ -167,28 +232,19 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         topBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(topBar)
 
-        closeButton.configuration = makeGlassIconConfig(symbol: "xmark")
+        closeButton.configuration = makeNativeGlassCircleConfig(symbol: "xmark")
         closeButton.accessibilityLabel = "重拍"
         closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
         closeButton.translatesAutoresizingMaskIntoConstraints = false
         topBar.addSubview(closeButton)
 
-        var compareConfig = UIButton.Configuration.filled()
-        compareConfig.baseBackgroundColor = UIColor.black.withAlphaComponent(0.55)
-        compareConfig.baseForegroundColor = .white
-        compareConfig.cornerStyle = .capsule
-        compareConfig.image = UIImage(systemName: "eye")
-        compareConfig.imagePadding = 6
-        compareConfig.title = "原图"
-        compareConfig.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14)
-        compareButton.configuration = compareConfig
-        compareButton.accessibilityLabel = "按住看原图"
-        compareButton.addTarget(self, action: #selector(compareTouchDown), for: .touchDown)
-        compareButton.addTarget(self, action: #selector(compareTouchUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+        updateCompareButtonAppearance()
+        compareButton.accessibilityLabel = "切换原图与译文"
+        compareButton.addTarget(self, action: #selector(compareToggleTapped), for: .touchUpInside)
         compareButton.translatesAutoresizingMaskIntoConstraints = false
         topBar.addSubview(compareButton)
 
-        shareButton.configuration = makeGlassIconConfig(symbol: "square.and.arrow.up")
+        shareButton.configuration = makeNativeGlassCircleConfig(symbol: "square.and.arrow.up")
         shareButton.accessibilityLabel = "分享"
         shareButton.addTarget(self, action: #selector(shareTapped), for: .touchUpInside)
         shareButton.translatesAutoresizingMaskIntoConstraints = false
@@ -207,7 +263,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
 
             compareButton.centerXAnchor.constraint(equalTo: topBar.centerXAnchor),
             compareButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            compareButton.heightAnchor.constraint(equalToConstant: 36),
+            compareButton.heightAnchor.constraint(equalToConstant: 40),
 
             shareButton.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
             shareButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
@@ -216,23 +272,83 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         ])
     }
 
-    private func makeGlassIconConfig(symbol: String) -> UIButton.Configuration {
-        var config = UIButton.Configuration.filled()
-        config.baseBackgroundColor = UIColor.black.withAlphaComponent(0.55)
-        config.baseForegroundColor = .white
+    private func setupFloatingAnalyzeButton() {
+        var config = UIButton.Configuration.prominentGlass()
+        config.cornerStyle = .capsule
+        config.image = UIImage(systemName: "sparkles")
+        config.imagePadding = 8
+        config.title = "AI 解析菜单"
+        config.baseBackgroundColor = TersoTheme.uiAccent
+        config.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 22, bottom: 12, trailing: 22)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 16, weight: .semibold)
+            return out
+        }
+        analyzeFloatingButton.configuration = config
+        analyzeFloatingButton.accessibilityIdentifier = "terso.cameraAnalyzeMenuButton"
+        analyzeFloatingButton.addTarget(self, action: #selector(analyzeMenuTapped), for: .touchUpInside)
+        analyzeFloatingButton.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(analyzeFloatingButton)
+
+        NSLayoutConstraint.activate([
+            analyzeFloatingButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            analyzeFloatingButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20),
+            analyzeFloatingButton.heightAnchor.constraint(equalToConstant: 50),
+        ])
+    }
+
+    private func makeNativeGlassCircleConfig(symbol: String) -> UIButton.Configuration {
+        var config = UIButton.Configuration.glass()
         config.cornerStyle = .capsule
         config.image = UIImage(systemName: symbol)
         return config
     }
 
-    // MARK: - Local OCR & On-Device Translation
+    private func updateCompareButtonAppearance() {
+        let active = isShowingOriginalToggle
+        var config = active ? UIButton.Configuration.prominentGlass() : UIButton.Configuration.glass()
+        config.cornerStyle = .capsule
+        config.image = UIImage(systemName: active ? "eye.fill" : "eye")
+        config.imagePadding = 6
+        config.title = active ? "译文" : "原图"
+        if active {
+            config.baseBackgroundColor = TersoTheme.uiAccent
+        }
+        config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 15, weight: .semibold)
+            return out
+        }
+        compareButton.configuration = config
+    }
+
+    private func updateOverlayVisibility(animated: Bool) {
+        let targetAlpha: CGFloat = shouldHideOverlaysForOriginal ? 0 : 1
+        let targetOpacity: Float = shouldHideOverlaysForOriginal ? 0 : 1
+        let apply = {
+            self.ocrOverlayView.alpha = targetAlpha
+            self.spotlightLayer.opacity = targetOpacity
+            self.highlightFillLayer.opacity = targetOpacity
+            self.highlightBorderLayer.opacity = targetOpacity
+            self.highlightCalloutLabel.alpha = targetAlpha
+        }
+        if animated && !UIAccessibility.isReduceMotionEnabled {
+            UIView.animate(withDuration: 0.18, animations: apply)
+        } else {
+            apply()
+        }
+    }
+
+    // MARK: - Local OCR & Anti-Overlap In-Place Translation
 
     private func runLocalOCRAndTranslation() {
         Task { [weak self] in
             guard let self else { return }
-            let blocks = await VisionOCRService.recognizeBlocks(from: self.image, accurate: true, maxBlocks: 28)
+            let blocks = await VisionOCRService.recognizeBlocks(from: self.image, accurate: true, maxBlocks: 120)
             self.ocrBlocks = blocks
-            self.sheetVC?.updateOCRBlocks(blocks, statusNote: blocks.isEmpty ? "未识别到文字" : "翻译中…")
+            self.sheetVC?.updateOCRBlocks(blocks)
             guard !blocks.isEmpty else { return }
 
             #if DEBUG
@@ -245,7 +361,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
                 texts: blocks.map(\.sourceText),
                 source: self.sourceLanguage,
                 target: self.targetLanguage,
-                timeoutPerGroupSeconds: 4.0,
+                timeoutPerGroupSeconds: 4.5,
                 debugFixtureEnabled: fixtureOn
             )
 
@@ -256,12 +372,8 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
                 }
             }
             self.ocrBlocks = resolved
+            self.sheetVC?.updateOCRBlocks(resolved)
             self.renderOCROverlays()
-            if batchResult.missingLanguagePack {
-                self.sheetVC?.updateOCRBlocks(resolved, statusNote: "缺少离线语言包，可点 AI 解析")
-            } else {
-                self.sheetVC?.updateOCRBlocks(resolved, statusNote: nil)
-            }
         }
     }
 
@@ -270,46 +382,95 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         let size = imageContainer.bounds.size
         guard size.width > 0, size.height > 0 else { return }
 
-        for (index, block) in ocrBlocks.enumerated() where block.translatedText != block.sourceText {
-            let rect = CGRect(
+        struct CandidatePatch {
+            let blockIndex: Int
+            let block: CameraTextBlock
+            var frame: CGRect
+        }
+
+        // 1. Build initial frames locked strictly to each OCR bounding box.
+        var patches: [CandidatePatch] = []
+        for (index, block) in ocrBlocks.enumerated() {
+            let orig = block.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trans = block.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trans.isEmpty, trans != orig else { continue }
+
+            let rawRect = CGRect(
                 x: block.normalizedRect.minX * size.width,
                 y: block.normalizedRect.minY * size.height,
                 width: block.normalizedRect.width * size.width,
                 height: block.normalizedRect.height * size.height
             )
-            var config = UIButton.Configuration.filled()
-            config.baseBackgroundColor = UIColor(
-                red: block.backgroundRed,
-                green: block.backgroundGreen,
-                blue: block.backgroundBlue,
-                alpha: 0.92
-            )
-            config.baseForegroundColor = block.usesLightText ? .white : UIColor(white: 0.08, alpha: 1)
-            config.background.cornerRadius = 6
-            config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6)
-            config.title = block.translatedText
-            config.titleLineBreakMode = .byTruncatingTail
-            let fontSize = min(max(rect.height * 0.62, 11), 19)
-            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-                var out = incoming
-                out.font = .systemFont(ofSize: fontSize, weight: .semibold)
-                return out
-            }
+            guard rawRect.width >= 6, rawRect.height >= 4 else { continue }
 
-            let button = UIButton(configuration: config)
-            button.tag = index
-            let fitted = button.sizeThatFits(CGSize(width: size.width - 16, height: max(rect.height + 6, 24)))
-            let w = max(rect.width, min(fitted.width, size.width - 16))
-            let h = max(rect.height + 4, fitted.height)
-            let x = min(max(8, rect.midX - w / 2), size.width - w - 8)
-            let y = min(max(4, rect.midY - h / 2), size.height - h - 4)
-            button.frame = CGRect(x: x, y: y, width: w, height: h)
-            button.addTarget(self, action: #selector(ocrBlockTapped(_:)), for: .touchUpInside)
-            ocrOverlayView.addSubview(button)
+            // Allow tiny breathing padding inside the original line without crossing into adjacent columns.
+            let padded = rawRect.insetBy(dx: -1.5, dy: -0.5)
+            let clamped = CGRect(
+                x: max(2, padded.minX),
+                y: max(2, padded.minY),
+                width: min(padded.width, size.width - max(2, padded.minX) - 2),
+                height: min(padded.height, size.height - max(2, padded.minY) - 2)
+            )
+            patches.append(CandidatePatch(blockIndex: index, block: block, frame: clamped))
         }
+
+        // 2. Anti-overlap pass: sort top-to-bottom and resolve vertical & horizontal collisions strictly.
+        patches.sort {
+            if abs($0.frame.minY - $1.frame.minY) > 2 {
+                return $0.frame.minY < $1.frame.minY
+            }
+            return $0.frame.minX < $1.frame.minX
+        }
+
+        for i in patches.indices {
+            for j in 0..<i {
+                let prev = patches[j].frame
+                var curr = patches[i].frame
+                let xOverlap = min(prev.maxX, curr.maxX) - max(prev.minX, curr.minX)
+                let yOverlap = min(prev.maxY, curr.maxY) - max(prev.minY, curr.minY)
+                guard xOverlap > 1, yOverlap > -0.5 else { continue }
+
+                // If same column (horizontal overlap > 25% of narrower width), clamp vertical bounds cleanly.
+                let minW = max(1, min(prev.width, curr.width))
+                if xOverlap / minW >= 0.25 {
+                    let midY = (prev.maxY + curr.minY) / 2
+                    let newPrevMaxY = max(prev.minY + 5, midY - 0.5)
+                    let newCurrMinY = min(curr.maxY - 5, midY + 0.5)
+                    patches[j].frame = CGRect(x: prev.minX, y: prev.minY, width: prev.width, height: max(5, newPrevMaxY - prev.minY))
+                    curr = CGRect(x: curr.minX, y: newCurrMinY, width: curr.width, height: max(5, curr.maxY - newCurrMinY))
+                    patches[i].frame = curr
+                } else {
+                    // Side-by-side collision: trim widths cleanly at midpoint so columns never cross.
+                    if prev.minX < curr.minX {
+                        let splitX = (prev.maxX + curr.minX) / 2
+                        patches[j].frame = CGRect(x: prev.minX, y: prev.minY, width: max(8, splitX - prev.minX - 1), height: prev.height)
+                        patches[i].frame = CGRect(x: splitX + 1, y: curr.minY, width: max(8, curr.maxX - splitX - 1), height: curr.height)
+                    }
+                }
+            }
+        }
+
+        // 3. Render lightweight tappable labels tightly fitted to each resolved frame.
+        for patch in patches {
+            let overlay = InPlaceTranslationChip(
+                text: patch.block.translatedText,
+                backgroundColor: UIColor(
+                    red: patch.block.backgroundRed,
+                    green: patch.block.backgroundGreen,
+                    blue: patch.block.backgroundBlue,
+                    alpha: 0.94
+                ),
+                textColor: patch.block.usesLightText ? .white : UIColor(white: 0.08, alpha: 1),
+                frame: patch.frame
+            )
+            overlay.tag = patch.blockIndex
+            overlay.addTarget(self, action: #selector(ocrBlockTapped(_:)), for: .touchUpInside)
+            ocrOverlayView.addSubview(overlay)
+        }
+        updateOverlayVisibility(animated: false)
     }
 
-    @objc private func ocrBlockTapped(_ sender: UIButton) {
+    @objc private func ocrBlockTapped(_ sender: UIControl) {
         guard ocrBlocks.indices.contains(sender.tag) else { return }
         let block = ocrBlocks[sender.tag]
         let alert = UIAlertController(title: block.translatedText, message: block.sourceText, preferredStyle: .actionSheet)
@@ -361,11 +522,10 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         guard size.width > 0, size.height > 0 else { return }
         let clampedRect = resolvedBox.rect(in: size).insetBy(dx: -8, dy: -5).intersection(imageContainer.bounds)
 
-        // Moderately zoom in when the dish line is narrow so small menu text reads clearly.
         let desiredZoom: CGFloat = clampedRect.width < size.width * 0.55 ? 1.35 : 1.05
         let clampedZoom = min(scrollView.maximumZoomScale, max(scrollView.minimumZoomScale, desiredZoom))
 
-        let topSafe = view.safeAreaInsets.top + 56
+        let topSafe = view.safeAreaInsets.top + 60
         let visibleTopHeight = max(140, view.bounds.height * 0.46 - topSafe)
         let targetVisibleMidY = topSafe + visibleTopHeight * 0.52
 
@@ -374,8 +534,9 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         let scaledContentW = size.width * clampedZoom
         let scaledContentH = size.height * clampedZoom
 
-        let minOffsetX: CGFloat = 0
-        let maxOffsetX = max(0, scaledContentW - scrollView.bounds.width)
+        let horizontalInset = max(0, (scrollView.bounds.width - scaledContentW) / 2)
+        let minOffsetX = -horizontalInset
+        let maxOffsetX = max(minOffsetX, scaledContentW + horizontalInset - scrollView.bounds.width)
         let desiredOffsetX = min(max(minOffsetX, scaledCenterX - scrollView.bounds.width * 0.5), maxOffsetX)
 
         let minOffsetY = -scrollView.contentInset.top
@@ -413,7 +574,6 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         highlightBorderLayer.path = cutout.cgPath
         highlightBorderLayer.isHidden = false
 
-        // Floating Chinese name pill anchored cleanly above (or below if near top edge) the highlighted line.
         let title = dish.translatedName.trimmingCharacters(in: .whitespacesAndNewlines)
         if !title.isEmpty {
             highlightCalloutLabel.text = "  \(title)  "
@@ -446,6 +606,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
                 self.highlightCalloutLabel.alpha = 1
             }
         }
+        updateOverlayVisibility(animated: false)
     }
 
     private func clearDishHighlight() {
@@ -464,9 +625,37 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         sheetVC?.clearSelectedDish()
     }
 
-    // MARK: - Native 3-Detent Menu Sheet
+    @objc private func handlePhotoLongPress(_ recognizer: UILongPressGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            isLongPressingOriginal = true
+            updateOverlayVisibility(animated: true)
+        case .ended, .cancelled, .failed:
+            isLongPressingOriginal = false
+            updateOverlayVisibility(animated: true)
+        default:
+            break
+        }
+    }
 
-    private func presentMenuSheet() {
+    // MARK: - On-Demand Native Menu Sheet
+
+    @objc private func analyzeMenuTapped() {
+        guard !isSheetPresented else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        isSheetPresented = true
+
+        UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0.0 : 0.20) {
+            self.analyzeFloatingButton.alpha = 0
+            self.analyzeFloatingButton.transform = CGAffineTransform(translationX: 0, y: 18)
+        } completion: { _ in
+            self.analyzeFloatingButton.isHidden = true
+        }
+
+        // Smoothly lift the photo upward to make room for the rising native sheet.
+        applyPhotoRestingInsets(animated: true, forceOffset: true)
+
         let sheet = MenuAnalysisSheetViewController(
             appState: appState,
             image: image,
@@ -480,20 +669,59 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
                 self.dismiss(animated: true) {
                     self.appState.isSettingsPresented = true
                 }
+            },
+            onCloseSheet: { [weak self] in
+                self?.dismissMenuSheet()
             }
         )
-        sheet.isModalInPresentation = true
+        sheet.isModalInPresentation = false
         if let presenter = sheet.sheetPresentationController {
-            let compactID = UISheetPresentationController.Detent.Identifier("compact")
-            let compactDetent = UISheetPresentationController.Detent.custom(identifier: compactID) { _ in 116 }
-            presenter.detents = [compactDetent, .medium(), .large()]
-            presenter.selectedDetentIdentifier = compactID
+            presenter.detents = [.medium(), .large()]
+            presenter.selectedDetentIdentifier = .medium
             presenter.largestUndimmedDetentIdentifier = .medium
             presenter.prefersGrabberVisible = true
             presenter.prefersScrollingExpandsWhenScrolledToEdge = true
+            presenter.delegate = self
         }
         sheetVC = sheet
         present(sheet, animated: true)
+    }
+
+    private func dismissMenuSheet() {
+        guard isSheetPresented else { return }
+        if let sheet = sheetVC {
+            sheet.dismiss(animated: true) { [weak self] in
+                self?.handleMenuSheetClosed()
+            }
+        } else {
+            handleMenuSheetClosed()
+        }
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        handleMenuSheetClosed()
+    }
+
+    private func handleMenuSheetClosed() {
+        isSheetPresented = false
+        sheetVC = nil
+        clearDishHighlight()
+
+        analyzeFloatingButton.isHidden = false
+        analyzeFloatingButton.alpha = 0
+        analyzeFloatingButton.transform = CGAffineTransform(translationX: 0, y: 18)
+        if UIAccessibility.isReduceMotionEnabled {
+            analyzeFloatingButton.alpha = 1
+            analyzeFloatingButton.transform = .identity
+        } else {
+            UIView.animate(springDuration: 0.36, bounce: 0.16) {
+                self.analyzeFloatingButton.alpha = 1
+                self.analyzeFloatingButton.transform = .identity
+            }
+        }
+
+        // Smoothly return the photo to vertical center.
+        applyPhotoRestingInsets(animated: true, forceOffset: true)
     }
 
     // MARK: - Top Bar Actions
@@ -504,26 +732,11 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         dismiss(animated: true)
     }
 
-    @objc private func compareTouchDown() {
-        let duration = UIAccessibility.isReduceMotionEnabled ? 0.0 : 0.16
-        UIView.animate(withDuration: duration) {
-            self.ocrOverlayView.alpha = 0
-            self.spotlightLayer.opacity = 0
-            self.highlightFillLayer.opacity = 0
-            self.highlightBorderLayer.opacity = 0
-            self.highlightCalloutLabel.alpha = 0
-        }
-    }
-
-    @objc private func compareTouchUp() {
-        let duration = UIAccessibility.isReduceMotionEnabled ? 0.0 : 0.18
-        UIView.animate(withDuration: duration) {
-            self.ocrOverlayView.alpha = 1
-            self.spotlightLayer.opacity = 1
-            self.highlightFillLayer.opacity = 1
-            self.highlightBorderLayer.opacity = 1
-            self.highlightCalloutLabel.alpha = 1
-        }
+    @objc private func compareToggleTapped() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        isShowingOriginalToggle.toggle()
+        updateCompareButtonAppearance()
+        updateOverlayVisibility(animated: true)
     }
 
     @objc private func shareTapped() {
@@ -540,22 +753,52 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
     }
 }
 
-// MARK: - Native UIKit Host for 3-Detent Menu Analysis Sheet
+// MARK: - Lightweight Tappable In-Place Translation Chip (Zero Padding Bloat)
+
+private final class InPlaceTranslationChip: UIControl {
+    private let label = UILabel()
+
+    init(text: String, backgroundColor: UIColor, textColor: UIColor, frame: CGRect) {
+        super.init(frame: frame)
+        self.backgroundColor = backgroundColor
+        layer.cornerRadius = min(4.0, frame.height * 0.24)
+        layer.cornerCurve = .continuous
+        clipsToBounds = true
+
+        label.text = text
+        label.textColor = textColor
+        label.font = .systemFont(ofSize: min(max(frame.height * 0.78, 6.5), 18), weight: .semibold)
+        label.textAlignment = .center
+        label.numberOfLines = 1
+        label.adjustsFontSizeToFitWidth = true
+        label.minimumScaleFactor = 0.50
+        label.baselineAdjustment = .alignCenters
+        label.lineBreakMode = .byTruncatingTail
+        label.isUserInteractionEnabled = false
+        label.frame = bounds.insetBy(dx: 2, dy: 0)
+        label.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(label)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
+// MARK: - Native UIKit Host for On-Demand Menu Analysis Sheet
 
 @Observable
 @MainActor
 private final class MenuSheetModel {
     enum Phase: Equatable {
-        case compactReady
         case analyzing
         case result(MenuAnalysisResult)
         case failure(MenuAnalysisFailure)
     }
 
-    var phase: Phase = .compactReady
+    var phase: Phase = .analyzing
     var ocrBlocks: [CameraTextBlock] = []
-    var ocrStatusNote: String?
-    var ocrCount: Int { ocrBlocks.count }
     var selectedDishID: UUID?
     var overrideCurrencyCode: String?
     var thumbnailCache: [UUID: UIImage] = [:]
@@ -568,6 +811,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
     private let model = MenuSheetModel()
     private let onFocusDish: (MenuDishItem?) -> Void
     private let onOpenSettings: () -> Void
+    private let onCloseSheet: () -> Void
     private var analysisTask: Task<Void, Never>?
 
     init(
@@ -576,7 +820,8 @@ final class MenuAnalysisSheetViewController: UIViewController {
         targetLanguage: TranslationLanguage,
         initialOCRBlocks: [CameraTextBlock],
         onFocusDish: @escaping (MenuDishItem?) -> Void,
-        onOpenSettings: @escaping () -> Void
+        onOpenSettings: @escaping () -> Void,
+        onCloseSheet: @escaping () -> Void
     ) {
         self.appState = appState
         self.image = image
@@ -584,6 +829,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
         self.model.ocrBlocks = initialOCRBlocks
         self.onFocusDish = onFocusDish
         self.onOpenSettings = onOpenSettings
+        self.onCloseSheet = onCloseSheet
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -600,16 +846,20 @@ final class MenuAnalysisSheetViewController: UIViewController {
             appState: appState,
             model: model,
             targetLanguage: targetLanguage,
-            onTriggerAnalysis: { [weak self] in self?.startAIAnalysis() },
-            onCancelAnalysis: { [weak self] in self?.cancelAnalysis() },
-            onReturnToOCR: { [weak self] in self?.returnToCompactOCR() },
+            onRetryAnalysis: { [weak self] in self?.startAIAnalysis() },
+            onCloseSheet: { [weak self] in
+                self?.analysisTask?.cancel()
+                self?.onCloseSheet()
+            },
             onOpenSettings: onOpenSettings,
             onSelectDish: { [weak self] dish in
                 guard let self else { return }
                 UISelectionFeedbackGenerator().selectionChanged()
                 self.model.selectedDishID = dish.id
                 if self.sheetPresentationController?.selectedDetentIdentifier == .large {
-                    self.expandToMedium()
+                    self.sheetPresentationController?.animateChanges {
+                        self.sheetPresentationController?.selectedDetentIdentifier = .medium
+                    }
                 }
                 self.onFocusDish(dish)
             }
@@ -627,44 +877,34 @@ final class MenuAnalysisSheetViewController: UIViewController {
             host.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
         ])
         host.didMove(toParent: self)
+
+        startAIAnalysis()
     }
 
-    func updateOCRBlocks(_ blocks: [CameraTextBlock], statusNote: String? = nil) {
+    deinit {
+        analysisTask?.cancel()
+    }
+
+    func updateOCRBlocks(_ blocks: [CameraTextBlock]) {
         model.ocrBlocks = blocks
-        model.ocrStatusNote = statusNote
     }
 
     func clearSelectedDish() {
         model.selectedDishID = nil
     }
 
-    private func expandToMedium() {
-        sheetPresentationController?.animateChanges {
-            self.sheetPresentationController?.selectedDetentIdentifier = .medium
-        }
-    }
-
-    private func collapseToCompact() {
-        sheetPresentationController?.animateChanges {
-            self.sheetPresentationController?.selectedDetentIdentifier = UISheetPresentationController.Detent.Identifier("compact")
-        }
-    }
-
     private func startAIAnalysis() {
         analysisTask?.cancel()
         model.phase = .analyzing
-        expandToMedium()
 
         analysisTask = Task { [weak self] in
             guard let self else { return }
-            let credential = await self.appState.resolveActiveAICredential()
+            let credentials = await self.appState.resolveOrderedAICredentials()
             #if DEBUG
             let fixtureOn = self.appState.debugFixtureEnabled
             #else
             let fixtureOn = false
             #endif
-            self.appState.refreshAppleIntelligenceAvailability()
-            let allowApple = self.appState.appleIntelligenceAvailability.isAvailable
 
             let customMenuPrompt = self.appState.renderedPrompt(
                 for: .menuVision,
@@ -677,7 +917,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
             if !self.model.ocrBlocks.isEmpty {
                 ocrHints = self.model.ocrBlocks
             } else {
-                ocrHints = await VisionOCRService.recognizeBlocks(from: self.image, accurate: true, maxBlocks: 40)
+                ocrHints = await VisionOCRService.recognizeBlocks(from: self.image, accurate: true, maxBlocks: 120)
             }
 
             do {
@@ -686,8 +926,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
                     targetLanguage: self.targetLanguage,
                     customPrompt: customMenuPrompt,
                     ocrHints: ocrHints,
-                    credential: credential,
-                    allowAppleIntelligenceVision: allowApple,
+                    credentials: credentials,
                     debugFixtureEnabled: fixtureOn
                 )
                 guard !Task.isCancelled else { return }
@@ -713,18 +952,6 @@ final class MenuAnalysisSheetViewController: UIViewController {
             }
         }
     }
-
-    private func cancelAnalysis() {
-        analysisTask?.cancel()
-        returnToCompactOCR()
-    }
-
-    private func returnToCompactOCR() {
-        model.phase = .compactReady
-        model.selectedDishID = nil
-        onFocusDish(nil)
-        collapseToCompact()
-    }
 }
 
 // MARK: - SwiftUI Sheet Body
@@ -733,9 +960,8 @@ private struct MenuAnalysisSheetView: View {
     @Bindable var appState: AppState
     @Bindable var model: MenuSheetModel
     let targetLanguage: TranslationLanguage
-    let onTriggerAnalysis: () -> Void
-    let onCancelAnalysis: () -> Void
-    let onReturnToOCR: () -> Void
+    let onRetryAnalysis: () -> Void
+    let onCloseSheet: () -> Void
     let onOpenSettings: () -> Void
     let onSelectDish: (MenuDishItem) -> Void
 
@@ -745,8 +971,6 @@ private struct MenuAnalysisSheetView: View {
 
     var body: some View {
         switch model.phase {
-        case .compactReady:
-            compactBar
         case .analyzing:
             analyzingView
         case .failure(let failure):
@@ -760,40 +984,6 @@ private struct MenuAnalysisSheetView: View {
         }
     }
 
-    private var compactBar: some View {
-        let subtitle: String = {
-            if let note = model.ocrStatusNote, !note.isEmpty {
-                return model.ocrCount > 0 ? "已识别 \(model.ocrCount) 处 · \(note)" : note
-            }
-            return model.ocrCount > 0 ? "本机原位译文 · 已识别 \(model.ocrCount) 处" : "本机原位译文"
-        }()
-
-        return HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(subtitle)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-            }
-            Spacer()
-            Button {
-                onTriggerAnalysis()
-            } label: {
-                Label("AI 解析菜单", systemImage: "sparkles")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 16)
-                    .frame(height: 44)
-            }
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.capsule)
-            .tint(TersoTheme.accent)
-            .accessibilityIdentifier("terso.cameraAnalyzeMenuButton")
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 22)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    }
-
     private var analyzingView: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
@@ -803,7 +993,7 @@ private struct MenuAnalysisSheetView: View {
                         .font(.headline)
                 }
                 Spacer()
-                Button("取消", action: onCancelAnalysis)
+                Button("取消", action: onCloseSheet)
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 16)
@@ -814,7 +1004,7 @@ private struct MenuAnalysisSheetView: View {
                     HStack(spacing: 12) {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .fill(Color(uiColor: .secondarySystemFill))
-                            .frame(width: 64, height: 64)
+                            .frame(width: 60, height: 60)
                         VStack(alignment: .leading, spacing: 8) {
                             RoundedRectangle(cornerRadius: 4)
                                 .fill(Color(uiColor: .secondarySystemFill))
@@ -834,13 +1024,19 @@ private struct MenuAnalysisSheetView: View {
     }
 
     private func failureView(_ failure: MenuAnalysisFailure) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(failure.errorDescription ?? "菜单解析失败")
-                .font(.headline)
-            HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text(failure.errorDescription ?? "菜单解析失败")
+                    .font(.headline)
+                Spacer()
+                Button("关闭", action: onCloseSheet)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 10) {
                 switch failure {
                 case .missingAICredential:
-                    Button("去设置", action: onOpenSettings)
+                    Button("去授权", action: onOpenSettings)
                         .buttonStyle(.borderedProminent)
                         .buttonBorderShape(.capsule)
                         .tint(TersoTheme.accent)
@@ -850,19 +1046,19 @@ private struct MenuAnalysisSheetView: View {
                         .buttonBorderShape(.capsule)
                         .tint(TersoTheme.accent)
                 case .requestFailed:
-                    Button("重试", action: onTriggerAnalysis)
+                    Button("重试", action: onRetryAnalysis)
                         .buttonStyle(.borderedProminent)
                         .buttonBorderShape(.capsule)
                         .tint(TersoTheme.accent)
+                    Button("模型配置", action: onOpenSettings)
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
                 }
-                Button("查看原位译文", action: onReturnToOCR)
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
             }
             Spacer()
         }
         .padding(.horizontal, 16)
-        .padding(.top, 24)
+        .padding(.top, 22)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 

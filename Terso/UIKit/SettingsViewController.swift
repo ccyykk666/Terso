@@ -22,20 +22,50 @@ private func makePopUpButton(label: String, actions: [UIAction], maxWidth: CGFlo
 }
 
 @MainActor
-private func makeOfficialLogoIcon(named assetName: String, drawSize: CGFloat = 21) -> UIImage? {
-    guard let source = UIImage(named: assetName) else { return nil }
+private func makeUniformSettingsTile(
+    assetName: String? = nil,
+    systemName: String? = nil,
+    glyphSize: CGFloat = 16,
+    traits: UITraitCollection
+) -> UIImage {
     let canvas = CGSize(width: 28, height: 28)
+    let tileBg = UIColor.tertiarySystemFill.resolvedColor(with: traits)
+    let tileBorder = UIColor.separator.withAlphaComponent(0.28).resolvedColor(with: traits)
+    let glyphTint = UIColor.label.resolvedColor(with: traits)
+
     let renderer = UIGraphicsImageRenderer(size: canvas)
-    let drawn = renderer.image { _ in
-        let rect = CGRect(
-            x: (canvas.width - drawSize) / 2,
-            y: (canvas.height - drawSize) / 2,
-            width: drawSize,
-            height: drawSize
-        )
-        source.draw(in: rect)
+    let image = renderer.image { _ in
+        let rect = CGRect(origin: .zero, size: canvas)
+        let path = UIBezierPath(roundedRect: rect.insetBy(dx: 0.25, dy: 0.25), cornerRadius: 7)
+        tileBg.setFill()
+        path.fill()
+        tileBorder.setStroke()
+        path.lineWidth = 0.5
+        path.stroke()
+
+        var glyph: UIImage?
+        if let assetName, let loaded = UIImage(named: assetName) {
+            glyph = loaded.withTintColor(glyphTint, renderingMode: .alwaysOriginal)
+        } else if let systemName {
+            let symCfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+            glyph = UIImage(systemName: systemName, withConfiguration: symCfg)?
+                .withTintColor(glyphTint, renderingMode: .alwaysOriginal)
+        }
+
+        if let glyph {
+            let maxDim = max(glyph.size.width, glyph.size.height)
+            let scale = maxDim > 0 ? (glyphSize / maxDim) : 1
+            let drawSize = CGSize(width: glyph.size.width * scale, height: glyph.size.height * scale)
+            let drawRect = CGRect(
+                x: (canvas.width - drawSize.width) / 2,
+                y: (canvas.height - drawSize.height) / 2,
+                width: drawSize.width,
+                height: drawSize.height
+            )
+            glyph.draw(in: drawRect)
+        }
     }
-    return drawn.withRenderingMode(.alwaysTemplate)
+    return image.withRenderingMode(.alwaysOriginal)
 }
 
 @MainActor
@@ -168,6 +198,10 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
 
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "DefaultCell")
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "CreditCell")
+
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (vc: SettingsViewController, _) in
+            vc.tableView.reloadData()
+        }
 
         appState.refreshAppleIntelligenceAvailability()
         appState.reloadOAuthStates()
@@ -329,8 +363,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         switch row {
         case .chatGPT:
             var config = cell.defaultContentConfiguration()
-            let logo = makeOfficialLogoIcon(named: "OpenAILogo", drawSize: 21)
-                ?? makeAlignedSymbolIcon(systemName: "sparkles")
+            let logo = makeUniformSettingsTile(assetName: "OpenAILogo", systemName: "sparkles", glyphSize: 16, traits: traitCollection)
             applyLeadingIcon(&config, image: logo, tintColor: .label, cell: cell)
             cell.selectionStyle = .default
             cell.accessibilityIdentifier = "terso.chatGPTAuthRow"
@@ -365,12 +398,8 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
 
         case .chatGPTReconsent:
             var config = cell.defaultContentConfiguration()
-            applyLeadingIcon(
-                &config,
-                image: makeAlignedSymbolIcon(systemName: "exclamationmark.triangle"),
-                tintColor: TersoTheme.uiWarning,
-                cell: cell
-            )
+            let warnIcon = makeUniformSettingsTile(systemName: "exclamationmark.triangle.fill", glyphSize: 15, traits: traitCollection)
+            applyLeadingIcon(&config, image: warnIcon, tintColor: TersoTheme.uiWarning, cell: cell)
             config.text = "重新授权套餐共享"
             config.textProperties.color = TersoTheme.uiWarning
             cell.contentConfiguration = config
@@ -378,8 +407,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
 
         case .openRouter:
             var config = cell.defaultContentConfiguration()
-            let logo = makeOfficialLogoIcon(named: "OpenRouterLogo", drawSize: 20)
-                ?? makeAlignedSymbolIcon(systemName: "arrow.triangle.branch")
+            let logo = makeUniformSettingsTile(assetName: "OpenRouterLogo", systemName: "arrow.triangle.branch", glyphSize: 15.5, traits: traitCollection)
             applyLeadingIcon(&config, image: logo, tintColor: .label, cell: cell)
             cell.selectionStyle = .default
             cell.accessibilityIdentifier = "terso.openRouterAuthRow"
@@ -409,12 +437,8 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
 
         case .manualAPIKeys:
             var config = UIListContentConfiguration.valueCell()
-            applyLeadingIcon(
-                &config,
-                image: makeAlignedSymbolIcon(systemName: "key.horizontal"),
-                tintColor: .secondaryLabel,
-                cell: cell
-            )
+            let keyIcon = makeUniformSettingsTile(systemName: "key.fill", glyphSize: 15.5, traits: traitCollection)
+            applyLeadingIcon(&config, image: keyIcon, tintColor: .label, cell: cell)
             config.text = "API 密钥"
             config.secondaryText = appState.modelProfiles.isEmpty ? "未配置" : "\(appState.modelProfiles.count) 项"
             config.secondaryTextProperties.numberOfLines = 1
@@ -826,6 +850,10 @@ final class ModelSelectionViewController: UITableViewController {
         navigationItem.largeTitleDisplayMode = .never
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "ModelSelCell")
 
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (vc: ModelSelectionViewController, _) in
+            vc.tableView.reloadData()
+        }
+
         if appState.chatGPTState.isConnected && appState.chatGPTAvailableModels.isEmpty {
             Task { await appState.refreshChatGPTModels() }
         }
@@ -877,7 +905,7 @@ final class ModelSelectionViewController: UITableViewController {
         switch section {
         case 0: "已接入"
         case 1: "模型与思考"
-        default: "连接测试"
+        default: nil
         }
     }
 
@@ -885,9 +913,7 @@ final class ModelSelectionViewController: UITableViewController {
         switch section {
         case 0: return connectedEntries.count
         case 1: return paramRows.count
-        default:
-            let hasDiag = !(appState.lastAIErrorSummary?.isEmpty ?? true) && !activeTestShowsError
-            return hasDiag ? 2 : 1
+        default: return 1
         }
     }
 
@@ -900,9 +926,50 @@ final class ModelSelectionViewController: UITableViewController {
         }
     }
 
-    private var activeTestShowsError: Bool {
-        if case .failure = activeConnectionTest { return true }
-        return false
+    private var activeStatusFooterInfo: (color: UIColor, text: String)? {
+        switch activeConnectionTest {
+        case .success(let ms):
+            return (TersoTheme.uiTagPositiveText, "连接成功 · \(ms) ms")
+        case .failure(let msg) where !msg.isEmpty:
+            return (.systemRed, msg)
+        default:
+            if let summary = appState.lastAIErrorSummary, !summary.isEmpty {
+                return (.systemRed, summary)
+            }
+            return nil
+        }
+    }
+
+    override func tableView(_ tableView: UITableView, viewForFooterInSection section: Int) -> UIView? {
+        guard section == 2, let info = activeStatusFooterInfo else { return nil }
+        let container = UIView()
+        let dot = UIView()
+        dot.backgroundColor = info.color
+        dot.layer.cornerRadius = 3.5
+        dot.translatesAutoresizingMaskIntoConstraints = false
+
+        let label = UILabel()
+        label.text = info.text
+        label.font = .preferredFont(forTextStyle: .footnote)
+        label.adjustsFontForContentSizeCategory = true
+        label.textColor = .secondaryLabel
+        label.numberOfLines = 0
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        container.addSubview(dot)
+        container.addSubview(label)
+        NSLayoutConstraint.activate([
+            dot.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 20),
+            dot.topAnchor.constraint(equalTo: container.topAnchor, constant: 13),
+            dot.widthAnchor.constraint(equalToConstant: 7),
+            dot.heightAnchor.constraint(equalToConstant: 7),
+
+            label.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 8),
+            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -20),
+            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
+            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8),
+        ])
+        return container
     }
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
@@ -922,18 +989,17 @@ final class ModelSelectionViewController: UITableViewController {
             cell.accessoryType = isSelected ? .checkmark : .none
             switch entry {
             case .chatGPT:
-                let logo = makeOfficialLogoIcon(named: "OpenAILogo", drawSize: 21)
-                    ?? makeAlignedSymbolIcon(systemName: "sparkles")
+                let logo = makeUniformSettingsTile(assetName: "OpenAILogo", systemName: "sparkles", glyphSize: 16, traits: traitCollection)
                 applyLeadingIcon(&config, image: logo, tintColor: .label, cell: cell)
                 config.text = "ChatGPT"
             case .openRouter:
-                let logo = makeOfficialLogoIcon(named: "OpenRouterLogo", drawSize: 20)
-                    ?? makeAlignedSymbolIcon(systemName: "arrow.triangle.branch")
+                let logo = makeUniformSettingsTile(assetName: "OpenRouterLogo", systemName: "arrow.triangle.branch", glyphSize: 15.5, traits: traitCollection)
                 applyLeadingIcon(&config, image: logo, tintColor: .label, cell: cell)
                 config.text = "OpenRouter"
             case .manualProfile(let id):
                 let profile = appState.modelProfiles.first(where: { $0.id == id })
-                applyLeadingIcon(&config, image: makeAlignedSymbolIcon(systemName: "key.horizontal"), tintColor: .secondaryLabel, cell: cell)
+                let keyIcon = makeUniformSettingsTile(systemName: "key.fill", glyphSize: 15.5, traits: traitCollection)
+                applyLeadingIcon(&config, image: keyIcon, tintColor: .label, cell: cell)
                 config.text = profile?.name ?? "API 密钥"
             }
             cell.contentConfiguration = config
@@ -942,16 +1008,7 @@ final class ModelSelectionViewController: UITableViewController {
             configureParamCell(cell, row: paramRows[indexPath.row])
 
         default:
-            if indexPath.row == 0 {
-                configureTestCell(cell)
-            } else {
-                var config = cell.defaultContentConfiguration()
-                config.text = "最近异常"
-                config.secondaryText = appState.lastAIErrorSummary
-                config.secondaryTextProperties.numberOfLines = 0
-                config.secondaryTextProperties.color = .systemRed
-                cell.contentConfiguration = config
-            }
+            configureTestCell(cell)
         }
         return cell
     }
@@ -1071,25 +1128,14 @@ final class ModelSelectionViewController: UITableViewController {
     private func configureTestCell(_ cell: UITableViewCell) {
         let result = activeConnectionTest
         cell.selectionStyle = result == .testing ? .none : .default
-        var config = UIListContentConfiguration.valueCell()
+        var config = cell.defaultContentConfiguration()
         config.text = result == .testing ? "测试中…" : "测试连接"
         config.textProperties.color = result == .testing ? .tertiaryLabel : view.tintColor
-        switch result {
-        case .idle:
-            break
-        case .testing:
+        config.textProperties.numberOfLines = 1
+        if result == .testing {
             let spinner = UIActivityIndicatorView(style: .medium)
             spinner.startAnimating()
             cell.accessoryView = spinner
-        case .success(let ms):
-            config.secondaryText = "连接成功 · \(ms) ms"
-            config.secondaryTextProperties.color = TersoTheme.uiTagPositiveText
-            config.secondaryTextProperties.numberOfLines = 1
-        case .failure(let message):
-            config.prefersSideBySideTextAndSecondaryText = false
-            config.secondaryText = message
-            config.secondaryTextProperties.numberOfLines = 0
-            config.secondaryTextProperties.color = .systemRed
         }
         cell.contentConfiguration = config
     }
