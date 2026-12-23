@@ -38,6 +38,7 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
 
     private enum AccountRow {
         case chatGPT
+        case chatGPTModel
         case openRouter
         case openRouterTextModel
         case openRouterVisionModel
@@ -63,7 +64,11 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
     }
 
     private var accountRows: [AccountRow] {
-        var rows: [AccountRow] = [.chatGPT, .openRouter]
+        var rows: [AccountRow] = [.chatGPT]
+        if appState.chatGPTState.isConnected, !appState.chatGPTAvailableModels.isEmpty {
+            rows.append(.chatGPTModel)
+        }
+        rows.append(.openRouter)
         if appState.openRouterState.isConnected {
             rows.append(.openRouterTextModel)
             rows.append(.openRouterVisionModel)
@@ -129,6 +134,8 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
         observer.start { [weak self] in
             guard let self else { return }
             _ = self.appState.chatGPTState
+            _ = self.appState.chatGPTModelSlug
+            _ = self.appState.chatGPTAvailableModels
             _ = self.appState.openRouterState
             _ = self.appState.openRouterTextModel
             _ = self.appState.openRouterVisionModel
@@ -279,6 +286,19 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
                 cell.accessoryView = makeActionLabel("登录")
             }
             cell.contentConfiguration = config
+
+        case .chatGPTModel:
+            var config = cell.defaultContentConfiguration()
+            config.text = "ChatGPT 模型"
+            cell.contentConfiguration = config
+            cell.accessoryView = makePopUpButton(
+                label: "ChatGPT 模型",
+                actions: appState.chatGPTAvailableModels.map { option in
+                    UIAction(title: option.displayName, state: option.slug == appState.chatGPTModelSlug ? .on : .off) { [weak self] _ in
+                        self?.appState.chatGPTModelSlug = option.slug
+                    }
+                }
+            )
 
         case .openRouter:
             var config = cell.defaultContentConfiguration()
@@ -514,11 +534,24 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
             switch accountRows[indexPath.row] {
             case .chatGPT:
                 handleChatGPTTapped()
-            case .openRouter:
+            case .chatGPTModel:
+            var config = cell.defaultContentConfiguration()
+            config.text = "ChatGPT 模型"
+            cell.contentConfiguration = config
+            cell.accessoryView = makePopUpButton(
+                label: "ChatGPT 模型",
+                actions: appState.chatGPTAvailableModels.map { option in
+                    UIAction(title: option.displayName, state: option.slug == appState.chatGPTModelSlug ? .on : .off) { [weak self] _ in
+                        self?.appState.chatGPTModelSlug = option.slug
+                    }
+                }
+            )
+
+        case .openRouter:
                 handleOpenRouterTapped()
             case .manualAPIKeys:
                 pushManualModels()
-            case .openRouterTextModel, .openRouterVisionModel:
+            case .chatGPTModel, .openRouterTextModel, .openRouterVisionModel:
                 break
             }
         case .cameraAndRates:

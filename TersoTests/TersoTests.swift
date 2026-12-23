@@ -189,6 +189,13 @@ struct TersoTests {
         let params = OAuthPKCE.queryItems(from: url)
         #expect(params["code"] == "abc123")
         #expect(params["client_id"] == "oaiapp_test")
+
+        let freshHost = OAuthPKCE.normalizeHostID(nil)
+        #expect(freshHost.hasPrefix("urn:uuid:"))
+        #expect(freshHost.count == 45)
+        let migratedHost = OAuthPKCE.normalizeHostID("6ba7b810-9dad-11d1-80b4-0c004fd430c8")
+        #expect(migratedHost == "urn:uuid:6ba7b810-9dad-11d1-80b4-0c004fd430c8")
+        #expect(OAuthPKCE.normalizeHostID(migratedHost) == migratedHost)
     }
 
     @Test("Native language search filters by name and code, preserves selection and resets empty state")

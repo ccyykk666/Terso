@@ -210,9 +210,15 @@ nonisolated struct CustomModelService: Sendable {
                         request = URLRequest(url: endpoint)
                         let payload: [String: Any] = [
                             "model": credential.textModel.trimmingCharacters(in: .whitespacesAndNewlines),
+                            "store": false,
                             "stream": true,
                             "instructions": systemPrompt,
-                            "input": text,
+                            "input": [
+                                [
+                                    "role": "user",
+                                    "content": text,
+                                ],
+                            ],
                         ]
                         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
                     }
