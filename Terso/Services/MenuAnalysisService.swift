@@ -187,7 +187,7 @@ nonisolated struct MenuAnalysisService: Sendable {
         customPrompt: String? = nil,
         ocrHints: [CameraTextBlock] = [],
         credentials: [ResolvedAICredential],
-        engineOrder: [TranslationEngine] = [.customModel, .appleIntelligence, .appleSystem],
+        engineOrder: [TranslationEngine] = [.customModel, .appleIntelligence, .systemTranslation],
         debugFixtureEnabled: Bool
     ) async throws -> MenuAnalysisResult {
         #if DEBUG
