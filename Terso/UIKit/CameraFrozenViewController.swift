@@ -641,7 +641,6 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     @objc private func handlePhotoLongPress(_ recognizer: UILongPressGestureRecognizer) {
         switch recognizer.state {
         case .began:
-            TersoHaptics.light()
             isLongPressingOriginal = true
             updateOverlayVisibility(animated: true)
         case .ended, .cancelled, .failed:
@@ -656,7 +655,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
 
     @objc private func analyzeMenuTapped() {
         guard !isSheetPresented else { return }
-        TersoHaptics.medium()
+        TersoHaptics.light()
         isSheetPresented = true
 
         UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0.0 : 0.20) {
@@ -746,7 +745,6 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     }
 
     @objc private func compareToggleTapped() {
-        TersoHaptics.light()
         isShowingOriginalToggle.toggle()
         updateCompareButtonAppearance()
         updateOverlayVisibility(animated: true)
@@ -867,7 +865,6 @@ final class MenuAnalysisSheetViewController: UIViewController {
             onOpenSettings: onOpenSettings,
             onSelectDish: { [weak self] dish in
                 guard let self else { return }
-                UISelectionFeedbackGenerator().selectionChanged()
                 self.model.selectedDishID = dish.id
                 if self.sheetPresentationController?.selectedDetentIdentifier == .large {
                     self.sheetPresentationController?.animateChanges {
@@ -1012,7 +1009,6 @@ private struct MenuAnalysisSheetView: View {
                         if !combined.isEmpty {
                             ToolbarItemGroup(placement: .topBarTrailing) {
                                 Button("复制", systemImage: "doc.on.doc") {
-                                    TersoHaptics.light()
                                     UIPasteboard.general.string = combined
                                     appState.showToast("已复制")
                                 }
@@ -1198,7 +1194,6 @@ private struct MenuAnalysisSheetView: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
-            TersoHaptics.selection()
             onSelectDish(dish)
         }
     }

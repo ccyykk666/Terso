@@ -441,7 +441,6 @@ final class CameraTranslateViewController: UIViewController {
     // MARK: - Actions
 
     @objc private func swapLanguagesTapped() {
-        TersoHaptics.light()
         appState.swapCameraLanguages()
         translationCache.removeAll()
         clearAROverlays()
@@ -449,7 +448,6 @@ final class CameraTranslateViewController: UIViewController {
 
     @objc private func flashTapped() {
         isFlashOn.toggle()
-        TersoHaptics.light()
         var cfg = isFlashOn ? UIButton.Configuration.prominentGlass() : UIButton.Configuration.glass()
         cfg.cornerStyle = .capsule
         cfg.image = UIImage(systemName: isFlashOn ? "bolt.fill" : "bolt.slash")
@@ -467,7 +465,6 @@ final class CameraTranslateViewController: UIViewController {
     }
 
     @objc private func zoomToggleTapped() {
-        TersoHaptics.light()
         let target: CGFloat = zoomLevel < 1.5 ? 2.0 : 1.0
         applyZoom(target)
     }

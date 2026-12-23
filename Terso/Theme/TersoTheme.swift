@@ -136,13 +136,11 @@ enum TersoTheme {
     static let nestedCardRadius: CGFloat = 16
 }
 
-/// Restrained, native tactile feedback helper reserved for meaningful UI moments.
+/// Restrained, native tactile feedback helper reserved strictly for essential physical interactions.
 @MainActor
 enum TersoHaptics {
     private static let lightGenerator = UIImpactFeedbackGenerator(style: .light)
     private static let mediumGenerator = UIImpactFeedbackGenerator(style: .medium)
-    private static let selectionGenerator = UISelectionFeedbackGenerator()
-    private static let notificationGenerator = UINotificationFeedbackGenerator()
 
     static func light() {
         lightGenerator.impactOccurred()
@@ -152,25 +150,5 @@ enum TersoHaptics {
     static func medium() {
         mediumGenerator.impactOccurred()
         mediumGenerator.prepare()
-    }
-
-    static func selection() {
-        selectionGenerator.selectionChanged()
-        selectionGenerator.prepare()
-    }
-
-    static func success() {
-        notificationGenerator.notificationOccurred(.success)
-        notificationGenerator.prepare()
-    }
-
-    static func warning() {
-        notificationGenerator.notificationOccurred(.warning)
-        notificationGenerator.prepare()
-    }
-
-    static func error() {
-        notificationGenerator.notificationOccurred(.error)
-        notificationGenerator.prepare()
     }
 }

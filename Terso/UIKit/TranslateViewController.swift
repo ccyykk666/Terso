@@ -134,7 +134,6 @@ final class TranslateViewController: UIViewController {
     private func handleSwapLanguages() {
         let wasSourceFocused = sourceTextView.isFirstResponder
         let wasTargetFocused = targetTextView.isFirstResponder
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         appState.swapLanguages()
         syncEditorConfigs()
         if wasSourceFocused {
@@ -147,7 +146,6 @@ final class TranslateViewController: UIViewController {
     private func commitAndFocusNewTurn(keepKeyboard: Bool, preferredEditor: LocalizedTextView? = nil) {
         let committed = appState.commitActiveTranslationToFeed()
         guard committed else { return }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         sourceTextView.text = ""
         targetTextView.text = ""
         sourceTextView.updatePlaceholderVisibility()
@@ -174,7 +172,6 @@ final class TranslateViewController: UIViewController {
 
         let currentRaw = (textView.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if !currentRaw.isEmpty {
-            UIImpactFeedbackGenerator(style: .soft).impactOccurred()
             appState.triggerTranslation(immediate: true)
         } else {
             textView.resignFirstResponder()
@@ -673,7 +670,6 @@ private struct TranslateHomeCanvas: View {
             .accessibilityLabel("复制")
 
             Button {
-                TersoHaptics.light()
                 withAnimation(springMotion) {
                     appState.toggleFavoriteCurrent()
                 }

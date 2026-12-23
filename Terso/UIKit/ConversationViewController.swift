@@ -210,7 +210,7 @@ final class ConversationViewController: UIViewController {
 
     @objc private func flipTapped() {
         view.endEditing(true)
-        TersoHaptics.medium()
+        TersoHaptics.light()
         appState.isTopFlipped.toggle()
     }
 
@@ -225,7 +225,6 @@ final class ConversationViewController: UIViewController {
     @objc private func clearTapped() {
         let alert = UIAlertController(title: "清空对话？", message: nil, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "清空", style: .destructive) { [weak self] _ in
-            TersoHaptics.warning()
             self?.appState.clearConversation()
             self?.topPane.clearInput()
             self?.bottomPane.clearInput()
@@ -459,7 +458,6 @@ private final class SpeakerPane: UIView, UITextViewDelegate {
         guard text == "\n", textView.markedTextRange == nil else { return true }
         let trimmed = (textView.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             onSubmitText?(trimmed)
             clearInput()
         } else {
