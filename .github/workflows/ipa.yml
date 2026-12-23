@@ -7,21 +7,20 @@ permissions:
   contents: read
 jobs:
   ipa:
-    runs-on: macos-26
+    runs-on: xcode-27
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Build unsigned iOS release
         run: |
-          latest=$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)
-          export DEVELOPER_DIR="$latest/Contents/Developer"
+          export DEVELOPER_DIR="/Applications/Xcode_27.3.app/Contents/Developer"
           xcodebuild -version
-          xcodebuild -quiet -project Terso.xcodeproj -scheme Terso -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          xcodebuild -sdk iphoneos27.3 -quiet -project Terso.xcodeproj -scheme Terso -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/Terso.app Payload/
           zip -qry Terso.ipa Payload
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: Terso-unsigned
           path: Terso.ipa
