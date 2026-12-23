@@ -29,6 +29,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
     private var ocrBlocks: [CameraTextBlock] = []
     private var sheetVC: MenuAnalysisSheetViewController?
     private var didPresentSheet = false
+    private let localTranslationBridge = LocalTranslationBridge()
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
@@ -53,6 +54,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+        localTranslationBridge.attach(to: self)
         setupCanvas()
         setupTopBar()
         runLocalOCRAndTranslation()
@@ -228,22 +230,38 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
     private func runLocalOCRAndTranslation() {
         Task { [weak self] in
             guard let self else { return }
-            let blocks = await VisionOCRService.recognizeBlocks(from: self.image, accurate: true, maxBlocks: 24)
+            let blocks = await VisionOCRService.recognizeBlocks(from: self.image, accurate: true, maxBlocks: 28)
+            self.ocrBlocks = blocks
+            self.sheetVC?.updateOCRBlocks(blocks, statusNote: blocks.isEmpty ? "未识别到文字" : "翻译中…")
+            guard !blocks.isEmpty else { return }
+
+            #if DEBUG
+            let fixtureOn = self.appState.debugFixtureEnabled
+            #else
+            let fixtureOn = false
+            #endif
+
+            let batchResult = await self.localTranslationBridge.translate(
+                texts: blocks.map(\.sourceText),
+                source: self.sourceLanguage,
+                target: self.targetLanguage,
+                timeoutPerGroupSeconds: 4.0,
+                debugFixtureEnabled: fixtureOn
+            )
+
             var resolved = blocks
-            if !blocks.isEmpty,
-               let translated = await self.appState.translateCameraTexts(
-                   blocks.map(\.sourceText),
-                   source: self.sourceLanguage,
-                   target: self.targetLanguage
-               ),
-               translated.count == blocks.count {
+            if batchResult.texts.count == blocks.count {
                 for i in blocks.indices {
-                    resolved[i].translatedText = translated[i]
+                    resolved[i].translatedText = batchResult.texts[i]
                 }
             }
             self.ocrBlocks = resolved
             self.renderOCROverlays()
-            self.sheetVC?.updateOCRBlocks(resolved)
+            if batchResult.missingLanguagePack {
+                self.sheetVC?.updateOCRBlocks(resolved, statusNote: "缺少离线语言包，可点 AI 解析")
+            } else {
+                self.sheetVC?.updateOCRBlocks(resolved, statusNote: nil)
+            }
         }
     }
 
@@ -252,7 +270,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
         let size = imageContainer.bounds.size
         guard size.width > 0, size.height > 0 else { return }
 
-        for (index, block) in ocrBlocks.enumerated() {
+        for (index, block) in ocrBlocks.enumerated() where block.translatedText != block.sourceText {
             let rect = CGRect(
                 x: block.normalizedRect.minX * size.width,
                 y: block.normalizedRect.minY * size.height,
@@ -481,6 +499,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate {
     // MARK: - Top Bar Actions
 
     @objc private func closeTapped() {
+        localTranslationBridge.cancel()
         appState.speechSynthesizer.stop()
         dismiss(animated: true)
     }
@@ -535,6 +554,7 @@ private final class MenuSheetModel {
 
     var phase: Phase = .compactReady
     var ocrBlocks: [CameraTextBlock] = []
+    var ocrStatusNote: String?
     var ocrCount: Int { ocrBlocks.count }
     var selectedDishID: UUID?
     var overrideCurrencyCode: String?
@@ -609,8 +629,9 @@ final class MenuAnalysisSheetViewController: UIViewController {
         host.didMove(toParent: self)
     }
 
-    func updateOCRBlocks(_ blocks: [CameraTextBlock]) {
+    func updateOCRBlocks(_ blocks: [CameraTextBlock], statusNote: String? = nil) {
         model.ocrBlocks = blocks
+        model.ocrStatusNote = statusNote
     }
 
     func clearSelectedDish() {
@@ -740,12 +761,19 @@ private struct MenuAnalysisSheetView: View {
     }
 
     private var compactBar: some View {
-        HStack(spacing: 12) {
+        let subtitle: String = {
+            if let note = model.ocrStatusNote, !note.isEmpty {
+                return model.ocrCount > 0 ? "已识别 \(model.ocrCount) 处 · \(note)" : note
+            }
+            return model.ocrCount > 0 ? "本机原位译文 · 已识别 \(model.ocrCount) 处" : "本机原位译文"
+        }()
+
+        return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(model.ocrCount > 0 ? "本机原位译文 · 已识别 \(model.ocrCount) 处" : "本机原位译文")
+                Text(subtitle)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.primary)
-                    .lineLimit(1)
+                    .lineLimit(2)
             }
             Spacer()
             Button {

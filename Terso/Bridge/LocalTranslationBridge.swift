@@ -1,0 +1,295 @@
+import Foundation
+import NaturalLanguage
+import SwiftUI
+import Translation
+import UIKit
+
+/// Result of a bounded on-device batch translation run via Apple's `Translation` framework.
+struct LocalBatchTranslationResult: Sendable {
+    let texts: [String]
+    let translatedCount: Int
+    let missingLanguagePack: Bool
+}
+
+@Observable
+@MainActor
+private final class LocalTranslationBridgeModel {
+    var configuration: TranslationSession.Configuration?
+    private var pendingBatchID: UUID?
+    private var pendingTexts: [String]?
+    private var pendingContinuation: CheckedContinuation<([String]?, Bool), Never>?
+    private var timeoutTask: Task<Void, Never>?
+
+    func runBatch(
+        texts: [String],
+        source: Locale.Language?,
+        target: Locale.Language,
+        timeoutSeconds: Double
+    ) async -> ([String]?, Bool) {
+        guard !texts.isEmpty else { return ([], false) }
+        cancelPending()
+
+        let batchID = UUID()
+        return await withCheckedContinuation { continuation in
+            pendingBatchID = batchID
+            pendingTexts = texts
+            pendingContinuation = continuation
+
+            if configuration == nil {
+                configuration = TranslationSession.Configuration(source: source, target: target)
+            } else {
+                configuration?.source = source
+                configuration?.target = target
+                configuration?.invalidate()
+            }
+
+            timeoutTask?.cancel()
+            timeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(Int(timeoutSeconds * 1000)))
+                guard !Task.isCancelled, let self, self.pendingBatchID == batchID else { return }
+                self.finishPending(batchID: batchID, results: nil, missingPack: true)
+            }
+        }
+    }
+
+    func takePendingBatch() -> (id: UUID, texts: [String])? {
+        guard let id = pendingBatchID, let items = pendingTexts else { return nil }
+        pendingTexts = nil
+        return (id, items)
+    }
+
+    func finishPending(batchID: UUID, results: [String]?, missingPack: Bool) {
+        guard pendingBatchID == batchID else { return }
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        let cont = pendingContinuation
+        pendingContinuation = nil
+        pendingBatchID = nil
+        pendingTexts = nil
+        cont?.resume(returning: (results, missingPack))
+    }
+
+    func cancelPending() {
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        if let cont = pendingContinuation {
+            pendingContinuation = nil
+            pendingBatchID = nil
+            pendingTexts = nil
+            cont.resume(returning: (nil, false))
+        }
+    }
+}
+
+private struct LocalTranslationHostView: View {
+    @Bindable var model: LocalTranslationBridgeModel
+
+    var body: some View {
+        Color.clear
+            .frame(width: 1, height: 1)
+            .allowsHitTesting(false)
+            .translationTask(model.configuration) { session in
+                guard let batch = model.takePendingBatch() else { return }
+                nonisolated(unsafe) let translationSession = session
+                let (translated, missingPack) = await Self.executeBatch(batch.texts, using: translationSession)
+                model.finishPending(batchID: batch.id, results: translated, missingPack: missingPack)
+            }
+    }
+
+    private nonisolated static func executeBatch(
+        _ texts: [String],
+        using session: TranslationSession
+    ) async -> ([String]?, Bool) {
+        do {
+            let requests = texts.enumerated().map { index, text in
+                TranslationSession.Request(sourceText: text, clientIdentifier: "\(index)")
+            }
+            let responses = try await session.translations(from: requests)
+            var output = texts
+            for response in responses {
+                if let idStr = response.clientIdentifier,
+                   let idx = Int(idStr),
+                   output.indices.contains(idx) {
+                    output[idx] = response.targetText
+                }
+            }
+            return (output, false)
+        } catch {
+            // Fall back to per-item translation in case one noisy OCR token caused batch failure.
+            var output = texts
+            var anySuccess = false
+            for (index, text) in texts.enumerated() {
+                if let single = try? await session.translate(text) {
+                    output[index] = single.targetText
+                    anySuccess = true
+                }
+            }
+            return anySuccess ? (output, false) : (nil, true)
+        }
+    }
+}
+
+/// Visible-hierarchy on-device Apple Translation bridge that attaches directly to a presented
+/// UIViewController (such as full-screen `CameraFrozenViewController` or `CameraTranslateViewController`),
+/// guaranteeing `.translationTask` executes even inside full-screen modals, grouping auto-detected
+/// languages cleanly, and enforcing a strict timeout so OCR overlays never hang.
+@MainActor
+final class LocalTranslationBridge {
+    private let model = LocalTranslationBridgeModel()
+    private var hostController: UIHostingController<LocalTranslationHostView>?
+
+    func attach(to parent: UIViewController) {
+        guard hostController == nil else { return }
+        let host = UIHostingController(rootView: LocalTranslationHostView(model: model))
+        host.view.backgroundColor = .clear
+        host.view.isUserInteractionEnabled = false
+        host.view.translatesAutoresizingMaskIntoConstraints = false
+        parent.addChild(host)
+        parent.view.addSubview(host.view)
+        NSLayoutConstraint.activate([
+            host.view.widthAnchor.constraint(equalToConstant: 1),
+            host.view.heightAnchor.constraint(equalToConstant: 1),
+            host.view.leadingAnchor.constraint(equalTo: parent.view.leadingAnchor),
+            host.view.topAnchor.constraint(equalTo: parent.view.topAnchor),
+        ])
+        host.didMove(toParent: parent)
+        hostController = host
+    }
+
+    func cancel() {
+        model.cancelPending()
+    }
+
+    func translate(
+        texts: [String],
+        source: TranslationLanguage,
+        target: TranslationLanguage,
+        timeoutPerGroupSeconds: Double = 4.0,
+        debugFixtureEnabled: Bool = false
+    ) async -> LocalBatchTranslationResult {
+        guard !texts.isEmpty else {
+            return LocalBatchTranslationResult(texts: [], translatedCount: 0, missingLanguagePack: false)
+        }
+        #if DEBUG
+        if debugFixtureEnabled {
+            let mapped = texts.map { "[\(target.shortName)] \($0)" }
+            return LocalBatchTranslationResult(texts: mapped, translatedCount: mapped.count, missingLanguagePack: false)
+        }
+        #endif
+
+        var output = texts
+        var translatedCount = 0
+        var anyMissingPack = false
+        let targetLocale = target.localeLanguage
+
+        if !source.isAutoDetect {
+            // Skip pure numeric/price tokens that don't need translation.
+            let translatableIndices = texts.indices.filter { Self.shouldTranslate(texts[$0]) }
+            guard !translatableIndices.isEmpty else {
+                return LocalBatchTranslationResult(texts: output, translatedCount: 0, missingLanguagePack: false)
+            }
+            let batchTexts = translatableIndices.map { texts[$0] }
+            let (results, missing) = await model.runBatch(
+                texts: batchTexts,
+                source: source.localeLanguage,
+                target: targetLocale,
+                timeoutSeconds: timeoutPerGroupSeconds
+            )
+            if let results, results.count == translatableIndices.count {
+                for (offset, idx) in translatableIndices.enumerated() {
+                    let translated = results[offset]
+                    output[idx] = translated
+                    if translated != texts[idx] {
+                        translatedCount += 1
+                    }
+                }
+            } else if missing {
+                anyMissingPack = true
+            }
+            return LocalBatchTranslationResult(
+                texts: output,
+                translatedCount: translatedCount,
+                missingLanguagePack: anyMissingPack && translatedCount == 0
+            )
+        }
+
+        // Auto-detect mode: detect each line's language with NLLanguageRecognizer so mixed-language
+        // menus (e.g. English + Vietnamese) translate cleanly per language group instead of failing
+        // Apple's single-language auto-identification.
+        let joinedSample = texts.filter { Self.shouldTranslate($0) }.joined(separator: "\n")
+        let fallbackDetected = Self.detectLocaleLanguage(for: joinedSample, excluding: target)
+
+        var groups: [String: (language: Locale.Language, indices: [Int])] = [:]
+        for index in texts.indices {
+            let line = texts[index]
+            guard Self.shouldTranslate(line) else { continue }
+            guard let detected = Self.detectLocaleLanguage(for: line, excluding: target) ?? fallbackDetected else {
+                continue
+            }
+            let key = detected.minimalIdentifier
+            if var existing = groups[key] {
+                existing.indices.append(index)
+                groups[key] = existing
+            } else {
+                groups[key] = (detected, [index])
+            }
+        }
+
+        // Limit to top 3 dominant language groups so camera latency stays snappy.
+        let orderedGroups = groups.values
+            .sorted { $0.indices.count > $1.indices.count }
+            .prefix(3)
+
+        for group in orderedGroups {
+            let batchTexts = group.indices.map { texts[$0] }
+            let (results, missing) = await model.runBatch(
+                texts: batchTexts,
+                source: group.language,
+                target: targetLocale,
+                timeoutSeconds: timeoutPerGroupSeconds
+            )
+            if let results, results.count == group.indices.count {
+                for (offset, idx) in group.indices.enumerated() {
+                    let translated = results[offset]
+                    output[idx] = translated
+                    if translated != texts[idx] {
+                        translatedCount += 1
+                    }
+                }
+            } else if missing {
+                anyMissingPack = true
+            }
+        }
+
+        return LocalBatchTranslationResult(
+            texts: output,
+            translatedCount: translatedCount,
+            missingLanguagePack: anyMissingPack && translatedCount == 0
+        )
+    }
+
+    private static func shouldTranslate(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return false }
+        let letters = trimmed.unicodeScalars.filter { CharacterSet.letters.contains($0) }
+        return letters.count >= 2
+    }
+
+    private static func detectLocaleLanguage(for text: String, excluding target: TranslationLanguage) -> Locale.Language? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(trimmed)
+        guard let dominant = recognizer.dominantLanguage, dominant != .undetermined else {
+            return nil
+        }
+        let targetPrefix = target.code.split(separator: "-").first.map(String.init)?.lowercased()
+        let detectedCode = dominant.rawValue
+        let detectedPrefix = detectedCode.split(separator: "-").first.map(String.init)?.lowercased()
+        if let targetPrefix, let detectedPrefix, targetPrefix == detectedPrefix {
+            // Already in target language (e.g. Simplified Chinese watermark/header).
+            return nil
+        }
+        return Locale.Language(identifier: detectedCode)
+    }
+}

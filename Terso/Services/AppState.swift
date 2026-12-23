@@ -80,6 +80,7 @@ final class AppState {
     var openRouterCatalog: [RemoteModelDescriptor] = []
     var isRefreshingOpenRouterModels: Bool = false
     var openRouterConnectionTest: ConnectionTestResult = .idle
+    var manualConnectionTest: ConnectionTestResult = .idle
 
     var lastAIErrorSummary: String?
     var preferredTargetCurrencyCode: String? {
@@ -522,6 +523,41 @@ final class AppState {
             return match
         }
         return modelProfiles.first
+    }
+
+    /// Short display label for the currently selected cloud AI model shown on the Settings "模型选择" row.
+    var activeModelDisplayName: String {
+        guard let channel = effectivePrimaryAIChannel else { return "未配置" }
+        switch channel {
+        case .chatGPT:
+            let slug = chatGPTModelSlug ?? chatGPTAvailableModels.first?.slug ?? "gpt-6.2-sol"
+            return chatGPTAvailableModels.first(where: { $0.slug == slug })?.displayName ?? slug
+        case .openRouter:
+            if let match = openRouterCatalog.first(where: { $0.id == openRouterTextModel }) {
+                return match.displayName
+            }
+            return OpenRouterModelOption.displayName(for: openRouterTextModel)
+        case .manualProfile:
+            return activeModelProfile?.modelName ?? "未配置"
+        }
+    }
+
+    func testManualProfileConnection() {
+        guard manualConnectionTest != .testing else { return }
+        manualConnectionTest = .testing
+        Task {
+            guard let credential = await self.resolveCredential(for: .manualProfile) else {
+                self.manualConnectionTest = .failure("未配置 API 密钥")
+                return
+            }
+            let result = await self.customModelService.testCredential(credential)
+            self.manualConnectionTest = result
+            if case .failure(let msg) = result {
+                self.lastAIErrorSummary = "\(credential.badgeLabel): \(msg)"
+            } else if case .success = result {
+                self.lastAIErrorSummary = nil
+            }
+        }
     }
 
     /// Active cloud AI channel that will be used first (respecting user preference when connected).

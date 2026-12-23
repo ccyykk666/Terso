@@ -219,34 +219,15 @@ nonisolated struct MenuAnalysisService: Sendable {
         }
 
         if let credential {
-            do {
-                let rawText = try await callCloudVision(
-                    jpegData: jpegData,
-                    prompt: prompt,
-                    credential: credential
-                )
-                if let parsed = MenuAnalysisParser.parse(rawText: rawText, engineLabel: credential.badgeLabel) {
-                    return parsed
-                }
-                throw MenuAnalysisFailure.requestFailed("菜单解析失败")
-            } catch let failure as MenuAnalysisFailure {
-                if allowAppleIntelligenceVision,
-                   let appleResult = await tryApplePrivateCloudVision(image: normalized, prompt: prompt) {
-                    return appleResult
-                }
-                throw failure
-            } catch {
-                if allowAppleIntelligenceVision,
-                   let appleResult = await tryApplePrivateCloudVision(image: normalized, prompt: prompt) {
-                    return appleResult
-                }
-                throw MenuAnalysisFailure.requestFailed("菜单解析失败")
+            let rawText = try await callCloudVision(
+                jpegData: jpegData,
+                prompt: prompt,
+                credential: credential
+            )
+            if let parsed = MenuAnalysisParser.parse(rawText: rawText, engineLabel: credential.badgeLabel) {
+                return parsed
             }
-        }
-
-        if allowAppleIntelligenceVision,
-           let appleResult = await tryApplePrivateCloudVision(image: normalized, prompt: prompt) {
-            return appleResult
+            throw MenuAnalysisFailure.requestFailed("菜单解析失败")
         }
 
         throw MenuAnalysisFailure.missingAICredential
@@ -427,25 +408,6 @@ nonisolated struct MenuAnalysisService: Sendable {
             return text
         }
         throw MenuAnalysisFailure.requestFailed("返回格式不兼容")
-    }
-
-    /// Uses iOS 27 Private Cloud Compute server vision model ONLY (not the 4K on-device small model,
-    /// which hallucinates dense multi-column menus).
-    private func tryApplePrivateCloudVision(image: UIImage, prompt: String) async -> MenuAnalysisResult? {
-        guard #available(iOS 27, *) else { return nil }
-        let cloud = PrivateCloudComputeLanguageModel()
-        if case .available = cloud.availability, !cloud.quotaUsage.isLimitReached, cloud.capabilities.contains(.vision) {
-            let session = LanguageModelSession(model: cloud)
-            let response = try? await session.respond {
-                prompt
-                Attachment(image)
-            }
-            if let response,
-               let parsed = MenuAnalysisParser.parse(rawText: response.content, engineLabel: "Apple 私密云端") {
-                return parsed
-            }
-        }
-        return nil
     }
 
     private static func buildMenuPrompt(targetLanguage: TranslationLanguage, ocrHints: [CameraTextBlock]) -> String {
