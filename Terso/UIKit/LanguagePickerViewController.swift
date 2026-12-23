@@ -41,6 +41,8 @@ final class LanguagePickerViewController: UITableViewController, UISearchResults
         searchController.searchResultsUpdater = self
         searchController.obscuresBackgroundDuringPresentation = false
         searchController.searchBar.placeholder = "搜索语言"
+        searchController.searchBar.searchTextField.accessibilityIdentifier = "terso.languageSearch"
+        tableView.keyboardDismissMode = .onDrag
         navigationItem.searchController = searchController
         navigationItem.hidesSearchBarWhenScrolling = false
         definesPresentationContext = true
@@ -64,6 +66,7 @@ final class LanguagePickerViewController: UITableViewController, UISearchResults
             }
         }
         tableView.reloadData()
+        contentUnavailableConfiguration = filteredLanguages.isEmpty ? UIContentUnavailableConfiguration.search() : nil
     }
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
@@ -87,7 +90,9 @@ final class LanguagePickerViewController: UITableViewController, UISearchResults
 
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         let language = filteredLanguages[indexPath.row]
-        onSelect(language)
-        dismiss(animated: true)
+        // Restore the source editor only after the search sheet has gone away.
+        let selection = onSelect
+        let sheet: UIViewController = navigationController ?? self
+        sheet.dismiss(animated: true) { selection(language) }
     }
 }
