@@ -186,8 +186,7 @@ nonisolated struct MenuAnalysisService: Sendable {
         targetLanguage: TranslationLanguage,
         customPrompt: String? = nil,
         ocrHints: [CameraTextBlock] = [],
-        credential: ResolvedAICredential?,
-        allowAppleIntelligenceVision: Bool,
+        credentials: [ResolvedAICredential],
         debugFixtureEnabled: Bool
     ) async throws -> MenuAnalysisResult {
         #if DEBUG
@@ -196,6 +195,10 @@ nonisolated struct MenuAnalysisService: Sendable {
             return Self.debugFixtureMenu()
         }
         #endif
+
+        guard !credentials.isEmpty else {
+            throw MenuAnalysisFailure.missingAICredential
+        }
 
         let normalized = image.tersoNormalizedUpright(maxDimension: 1500)
         guard let jpegData = normalized.jpegData(compressionQuality: 0.78) else {
@@ -218,19 +221,27 @@ nonisolated struct MenuAnalysisService: Sendable {
             prompt = basePrompt
         }
 
-        if let credential {
-            let rawText = try await callCloudVision(
-                jpegData: jpegData,
-                prompt: prompt,
-                credential: credential
-            )
-            if let parsed = MenuAnalysisParser.parse(rawText: rawText, engineLabel: credential.badgeLabel) {
-                return parsed
+        var lastFailure: MenuAnalysisFailure = .requestFailed("菜单解析失败")
+        for credential in credentials {
+            try Task.checkCancellation()
+            do {
+                let rawText = try await callCloudVision(
+                    jpegData: jpegData,
+                    prompt: prompt,
+                    credential: credential
+                )
+                if let parsed = MenuAnalysisParser.parse(rawText: rawText, engineLabel: credential.badgeLabel) {
+                    return parsed
+                }
+                lastFailure = .requestFailed("\(credential.badgeLabel) 返回格式不兼容")
+            } catch let failure as MenuAnalysisFailure {
+                lastFailure = failure
+            } catch {
+                lastFailure = .requestFailed(error.localizedDescription)
             }
-            throw MenuAnalysisFailure.requestFailed("菜单解析失败")
         }
 
-        throw MenuAnalysisFailure.missingAICredential
+        throw lastFailure
     }
 
     private func callCloudVision(

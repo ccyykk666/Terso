@@ -39,7 +39,11 @@ final class CameraTranslateViewController: UIViewController {
     private let previewView = CameraPreviewView()
     private let arOverlayContainer = UIView()
     private let topBar = UIView()
-    private let languagePill = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialDark))
+    private let languagePill: UIVisualEffectView = {
+        let glass = UIGlassEffect(style: .regular)
+        glass.isInteractive = true
+        return UIVisualEffectView(effect: glass)
+    }()
     private let sourceLangButton = UIButton(type: .system)
     private let swapLangButton = UIButton(type: .system)
     private let targetLangButton = UIButton(type: .system)
@@ -166,9 +170,7 @@ final class CameraTranslateViewController: UIViewController {
         pillStack.translatesAutoresizingMaskIntoConstraints = false
         languagePill.contentView.addSubview(pillStack)
 
-        var flashConfig = UIButton.Configuration.filled()
-        flashConfig.baseBackgroundColor = UIColor.black.withAlphaComponent(0.42)
-        flashConfig.baseForegroundColor = .white
+        var flashConfig = UIButton.Configuration.glass()
         flashConfig.cornerStyle = .capsule
         flashConfig.image = UIImage(systemName: "bolt.slash")
         flashButton.configuration = flashConfig
@@ -196,9 +198,7 @@ final class CameraTranslateViewController: UIViewController {
     }
 
     private func setupBottomControls() {
-        var albumConfig = UIButton.Configuration.filled()
-        albumConfig.baseBackgroundColor = UIColor.black.withAlphaComponent(0.46)
-        albumConfig.baseForegroundColor = .white
+        var albumConfig = UIButton.Configuration.glass()
         albumConfig.cornerStyle = .capsule
         albumConfig.image = UIImage(systemName: "photo.on.rectangle")
         albumButton.configuration = albumConfig
@@ -214,9 +214,7 @@ final class CameraTranslateViewController: UIViewController {
         shutterButton.addTarget(self, action: #selector(shutterTapped), for: .touchUpInside)
         bottomControls.addSubview(shutterButton)
 
-        var zoomConfig = UIButton.Configuration.filled()
-        zoomConfig.baseBackgroundColor = UIColor.black.withAlphaComponent(0.46)
-        zoomConfig.baseForegroundColor = .white
+        var zoomConfig = UIButton.Configuration.glass()
         zoomConfig.cornerStyle = .capsule
         zoomConfig.title = "1×"
         zoomConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
@@ -452,8 +450,13 @@ final class CameraTranslateViewController: UIViewController {
     @objc private func flashTapped() {
         isFlashOn.toggle()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        flashButton.configuration?.image = UIImage(systemName: isFlashOn ? "bolt.fill" : "bolt.slash")
-        flashButton.configuration?.baseForegroundColor = isFlashOn ? TersoTheme.uiFavoriteGold : .white
+        var cfg = isFlashOn ? UIButton.Configuration.prominentGlass() : UIButton.Configuration.glass()
+        cfg.cornerStyle = .capsule
+        cfg.image = UIImage(systemName: isFlashOn ? "bolt.fill" : "bolt.slash")
+        if isFlashOn {
+            cfg.baseBackgroundColor = TersoTheme.uiFavoriteGold
+        }
+        flashButton.configuration = cfg
 
         sessionQueue.async { [weak self] in
             guard let self, let device = self.videoInput?.device, device.hasTorch else { return }
@@ -560,8 +563,9 @@ final class CameraTranslateViewController: UIViewController {
             }
 
             let pill = UILabel()
-            pill.text = " \(block.translatedText) "
-            pill.font = .systemFont(ofSize: min(max(localRect.height * 0.62, 12), 20), weight: .semibold)
+            pill.text = block.translatedText
+            let targetHeight = max(localRect.height, 12)
+            pill.font = .systemFont(ofSize: min(max(targetHeight * 0.72, 9), 18), weight: .semibold)
             pill.textColor = block.usesLightText ? .white : UIColor(white: 0.08, alpha: 1)
             pill.backgroundColor = UIColor(
                 red: block.backgroundRed,
@@ -569,17 +573,17 @@ final class CameraTranslateViewController: UIViewController {
                 blue: block.backgroundBlue,
                 alpha: 0.92
             )
-            pill.layer.cornerRadius = 6
+            pill.layer.cornerRadius = min(5, targetHeight * 0.25)
             pill.clipsToBounds = true
             pill.textAlignment = .center
             pill.numberOfLines = 1
             pill.adjustsFontSizeToFitWidth = true
-            pill.minimumScaleFactor = 0.65
+            pill.minimumScaleFactor = 0.55
 
-            let fitted = pill.sizeThatFits(CGSize(width: arOverlayContainer.bounds.width - 24, height: max(localRect.height + 6, 24)))
-            let finalW = max(localRect.width, min(fitted.width + 8, arOverlayContainer.bounds.width - 16))
-            let finalH = max(localRect.height + 4, fitted.height + 4)
-            let clampedX = min(max(8, localRect.midX - finalW / 2), arOverlayContainer.bounds.width - finalW - 8)
+            let maxW = min(localRect.width * 1.15 + 6, arOverlayContainer.bounds.width - 12)
+            let finalW = max(localRect.width, min(maxW, arOverlayContainer.bounds.width - 12))
+            let finalH = targetHeight + 2
+            let clampedX = min(max(6, localRect.midX - finalW / 2), arOverlayContainer.bounds.width - finalW - 6)
             let clampedY = min(max(4, localRect.midY - finalH / 2), arOverlayContainer.bounds.height - finalH - 4)
             pill.frame = CGRect(x: clampedX, y: clampedY, width: finalW, height: finalH)
             arOverlayContainer.addSubview(pill)

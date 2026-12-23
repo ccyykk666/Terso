@@ -912,9 +912,10 @@ final class AppState {
         }
     }
 
-    /// Resolves the highest-priority ready cloud AI credential according to user preference.
-    func resolveActiveAICredential() async -> ResolvedAICredential? {
-        let ordered: [AIProviderChannel] = {
+    /// Resolves all ready cloud AI credentials in priority order so failure/quota-limit/timeout
+    /// on the first channel automatically cascades to the next connected channel.
+    func resolveOrderedAICredentials() async -> [ResolvedAICredential] {
+        let orderedChannels: [AIProviderChannel] = {
             var list = [preferredAIChannel]
             for ch in AIProviderChannel.allCases where !list.contains(ch) {
                 list.append(ch)
@@ -922,12 +923,48 @@ final class AppState {
             return list
         }()
 
-        for channel in ordered {
-            if let resolved = await resolveCredential(for: channel) {
-                return resolved
+        var results: [ResolvedAICredential] = []
+        for channel in orderedChannels {
+            switch channel {
+            case .chatGPT, .openRouter:
+                if let resolved = await resolveCredential(for: channel) {
+                    results.append(resolved)
+                }
+            case .manualProfile:
+                var orderedProfiles: [ModelProfile] = []
+                if let active = activeModelProfile {
+                    orderedProfiles.append(active)
+                }
+                for profile in modelProfiles where !orderedProfiles.contains(where: { $0.id == profile.id }) {
+                    orderedProfiles.append(profile)
+                }
+                for profile in orderedProfiles {
+                    if let key = keychain.loadKey(for: profile.id),
+                       !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let caps = ReasoningEffort.inferredLevels(forModelID: profile.modelName)
+                        let effort: ReasoningEffort? = caps.supported.isEmpty
+                            ? nil
+                            : (caps.supported.contains(reasoningEffort) ? reasoningEffort : (caps.defaultLevel ?? caps.supported.first))
+                        results.append(ResolvedAICredential(
+                            channel: .manualProfile,
+                            badgeLabel: profile.badgeText,
+                            transport: .openAIChatCompletions(baseURL: profile.baseURL),
+                            bearerToken: key,
+                            textModel: profile.modelName,
+                            visionModel: profile.effectiveVisionModelName,
+                            reasoningEffort: effort,
+                            extraHeaders: [:]
+                        ))
+                    }
+                }
             }
         }
-        return nil
+        return results
+    }
+
+    /// Resolves the highest-priority ready cloud AI credential according to user preference.
+    func resolveActiveAICredential() async -> ResolvedAICredential? {
+        await resolveOrderedAICredentials().first
     }
 
     // MARK: - Exchange Rates
@@ -1198,7 +1235,9 @@ final class AppState {
 
                 switch engine {
                 case .customModel:
-                    if let credential = await resolveActiveAICredential() {
+                    let credentials = await resolveOrderedAICredentials()
+                    for credential in credentials {
+                        guard !Task.isCancelled, self.activeRequestID == requestID else { return }
                         let succeeded = await runStreamWithFirstChunkTimeout(
                             timeoutSeconds: aiTimeout,
                             requestID: requestID,
@@ -1599,7 +1638,8 @@ final class AppState {
             for engine in order {
                 switch engine {
                 case .customModel:
-                    if let credential = await resolveActiveAICredential() {
+                    let credentials = await resolveOrderedAICredentials()
+                    for credential in credentials {
                         do {
                             let stream = customModelService.streamTranslate(
                                 text: text,

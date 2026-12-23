@@ -235,10 +235,10 @@ final class LocalTranslationBridge {
             }
         }
 
-        // Limit to top 3 dominant language groups so camera latency stays snappy.
+        // Support up to 6 dominant language groups so bilingual/multilingual menus translate completely.
         let orderedGroups = groups.values
             .sorted { $0.indices.count > $1.indices.count }
-            .prefix(3)
+            .prefix(6)
 
         for group in orderedGroups {
             let batchTexts = group.indices.map { texts[$0] }
@@ -271,7 +271,20 @@ final class LocalTranslationBridge {
     private static func shouldTranslate(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else { return false }
-        let letters = trimmed.unicodeScalars.filter { CharacterSet.letters.contains($0) }
+
+        // Skip pure prices & currency codes (e.g. "40.000VND", "50.000 - 60.000 VND", "$12.50", "¥1,280")
+        // so numbers stay crisp in place instead of expanding into "40,000 越南盾" and overlapping columns.
+        let strippedPrice = trimmed.replacingOccurrences(
+            of: #"(?i)\b(vnd|usd|jpy|krw|thb|eur|cny|rmb|hkd|twd|sgd|aud|cad|gbp|chf|php|myr|idr|nt|k|đ|d)\b"#,
+            with: "",
+            options: .regularExpression
+        )
+        let strippedMergedCurrency = strippedPrice.replacingOccurrences(
+            of: #"(?i)[0-9.,\s\-–~+/:]+(vnd|usd|jpy|krw|thb|eur|cny|rmb|hkd|twd|sgd|aud|cad|gbp|chf|k|đ)"#,
+            with: "",
+            options: .regularExpression
+        )
+        let letters = strippedMergedCurrency.unicodeScalars.filter { CharacterSet.letters.contains($0) }
         return letters.count >= 2
     }
 
