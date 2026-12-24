@@ -159,8 +159,8 @@ final class AppState {
     // MARK: - Conversation State (Tab 3)
     var topLanguage: TranslationLanguage = .japanese
     var bottomLanguage: TranslationLanguage = .chineseSimplified
-    var isTopFlipped: Bool = false
-    var autoSpeakConversation: Bool = true
+    var isTopFlipped: Bool = true
+    var autoSpeakConversation: Bool = false
     var conversationTurns: [ConversationTurn] = []
     var conversationFallbackBanner: String?
 

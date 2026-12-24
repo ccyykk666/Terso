@@ -1,3 +1,4 @@
+import NaturalLanguage
 import SwiftUI
 import UIKit
 
@@ -130,6 +131,9 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         highlightCalloutLabel.font = .systemFont(ofSize: 12, weight: .semibold)
         highlightCalloutLabel.textColor = .label
         highlightCalloutLabel.textAlignment = .center
+        highlightCalloutLabel.numberOfLines = 1
+        highlightCalloutLabel.lineBreakMode = .byTruncatingTail
+        highlightCalloutLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         highlightCalloutLabel.translatesAutoresizingMaskIntoConstraints = false
         highlightCalloutPill.contentView.addSubview(highlightCalloutLabel)
         NSLayoutConstraint.activate([
@@ -529,7 +533,6 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         focusedDish = dish
         focusedBox = resolvedBox
         ocrOverlayView.isHidden = true
-        applyHighlightLayers(for: dish, box: resolvedBox, animatePulse: true)
 
         let size = imageContainer.bounds.size
         guard size.width > 0, size.height > 0 else { return }
@@ -561,6 +564,14 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             self.scrollView.contentOffset = CGPoint(x: desiredOffsetX, y: desiredOffsetY)
         }
 
+        applyHighlightLayers(
+            for: dish,
+            box: resolvedBox,
+            animatePulse: true,
+            targetZoom: clampedZoom,
+            targetOffsetX: desiredOffsetX
+        )
+
         if UIAccessibility.isReduceMotionEnabled {
             applyCameraFocus()
         } else {
@@ -568,7 +579,13 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         }
     }
 
-    private func applyHighlightLayers(for dish: MenuDishItem, box: NormalizedBox?, animatePulse: Bool) {
+    private func applyHighlightLayers(
+        for dish: MenuDishItem,
+        box: NormalizedBox?,
+        animatePulse: Bool,
+        targetZoom: CGFloat? = nil,
+        targetOffsetX: CGFloat? = nil
+    ) {
         guard let box, box.isValid else { return }
         let size = imageContainer.bounds.size
         guard size.width > 0, size.height > 0 else { return }
@@ -590,11 +607,16 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         let title = dish.translatedName.trimmingCharacters(in: .whitespacesAndNewlines)
         if !title.isEmpty {
             highlightCalloutLabel.text = title
-            let maxPillW = max(80, size.width - 20)
-            let fitted = highlightCalloutLabel.sizeThatFits(CGSize(width: maxPillW - 20, height: 26))
+            let zoom = max(1.0, targetZoom ?? scrollView.zoomScale)
+            let offsetX = targetOffsetX ?? scrollView.contentOffset.x
+            let screenMargin: CGFloat = 16
+            let visibleMinX = max(8, (offsetX + screenMargin) / zoom)
+            let visibleMaxX = min(size.width - 8, (offsetX + scrollView.bounds.width - screenMargin) / zoom)
+            let maxPillW = max(72, visibleMaxX - visibleMinX)
+            let fitted = highlightCalloutLabel.sizeThatFits(CGSize(width: max(40, maxPillW - 20), height: 26))
             let pillW = min(maxPillW, fitted.width + 20)
             let pillH: CGFloat = 26
-            let pillX = min(max(10, clampedRect.midX - pillW / 2), size.width - pillW - 10)
+            let pillX = min(max(visibleMinX, clampedRect.midX - pillW / 2), max(visibleMinX, visibleMaxX - pillW))
             let aboveY = clampedRect.minY - pillH - 6
             let pillY = aboveY >= 6 ? aboveY : min(size.height - pillH - 6, clampedRect.maxY + 6)
             highlightCalloutPill.frame = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
@@ -824,6 +846,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
     private let onOpenSettings: () -> Void
     private let onCloseSheet: () -> Void
     private var analysisTask: Task<Void, Never>?
+    private let sheetTranslationBridge = LocalTranslationBridge()
 
     init(
         appState: AppState,
@@ -887,6 +910,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
             host.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
         ])
         host.didMove(toParent: self)
+        sheetTranslationBridge.attach(to: self)
 
         startAIAnalysis()
     }
@@ -931,7 +955,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
             }
 
             do {
-                let result = try await self.appState.menuAnalysisService.analyze(
+                let rawResult = try await self.appState.menuAnalysisService.analyze(
                     image: self.image,
                     targetLanguage: self.targetLanguage,
                     customPrompt: customMenuPrompt,
@@ -940,6 +964,9 @@ final class MenuAnalysisSheetViewController: UIViewController {
                     engineOrder: self.appState.engineOrder,
                     debugFixtureEnabled: fixtureOn
                 )
+                guard !Task.isCancelled else { return }
+
+                let result = await self.ensureDishesTranslated(rawResult, ocrHints: ocrHints)
                 guard !Task.isCancelled else { return }
 
                 var thumbs: [UUID: UIImage] = [:]
@@ -962,6 +989,200 @@ final class MenuAnalysisSheetViewController: UIViewController {
                 self.model.phase = .failure(.requestFailed("菜单解析失败"))
             }
         }
+    }
+
+    /// Hard post-check guaranteeing every menu dish has a real target-language translatedName
+    /// (backfilling from already-translated OCR lines first, then on-device Translation if needed)
+    /// and collapsing adjacent duplicate bilingual dish rows.
+    private func ensureDishesTranslated(
+        _ result: MenuAnalysisResult,
+        ocrHints: [CameraTextBlock]
+    ) async -> MenuAnalysisResult {
+        guard result.isMenu, !result.dishes.isEmpty else { return result }
+
+        var dishes = result.dishes
+        var indicesNeedingTranslation: [Int] = []
+
+        for idx in dishes.indices {
+            let dish = dishes[idx]
+            let cleanOrig = MenuAnalysisParser.sanitizeDishName(dish.originalName)
+            let cleanTrans = MenuAnalysisParser.sanitizeDishName(dish.translatedName)
+            var resolvedTrans = cleanTrans
+
+            if Self.needsTargetTranslation(resolvedTrans, original: cleanOrig, target: targetLanguage) {
+                // Step 1: Instant backfill from matching OCR line's already-computed system translation.
+                if let ocrMatch = Self.bestTranslatedOCRMatch(for: cleanOrig, in: ocrHints, target: targetLanguage) {
+                    resolvedTrans = ocrMatch
+                } else {
+                    indicesNeedingTranslation.append(idx)
+                }
+            }
+
+            if resolvedTrans != dish.translatedName || cleanOrig != dish.originalName {
+                dishes[idx] = MenuDishItem(
+                    id: dish.id,
+                    translatedName: resolvedTrans,
+                    originalName: cleanOrig.isEmpty ? dish.originalName : cleanOrig,
+                    summary: dish.summary,
+                    tags: dish.tags,
+                    originalPrice: dish.originalPrice,
+                    originalCurrency: dish.originalCurrency,
+                    dishImageBox: dish.dishImageBox,
+                    textBox: dish.textBox
+                )
+            }
+        }
+
+        // Step 2: Batch-translate any remaining untranslated dish names via on-device Apple Translation.
+        if !indicesNeedingTranslation.isEmpty {
+            let sourceTexts = indicesNeedingTranslation.map { dishes[$0].originalName }
+            let batch = await sheetTranslationBridge.translate(
+                texts: sourceTexts,
+                source: .autoDetect,
+                target: targetLanguage,
+                timeoutPerGroupSeconds: 4.0
+            )
+            if batch.texts.count == indicesNeedingTranslation.count {
+                for (offset, dishIdx) in indicesNeedingTranslation.enumerated() {
+                    let translated = MenuAnalysisParser.sanitizeDishName(batch.texts[offset])
+                    guard !translated.isEmpty else { continue }
+                    let dish = dishes[dishIdx]
+                    dishes[dishIdx] = MenuDishItem(
+                        id: dish.id,
+                        translatedName: translated,
+                        originalName: dish.originalName,
+                        summary: dish.summary,
+                        tags: dish.tags,
+                        originalPrice: dish.originalPrice,
+                        originalCurrency: dish.originalCurrency,
+                        dishImageBox: dish.dishImageBox,
+                        textBox: dish.textBox
+                    )
+                }
+            }
+        }
+
+        // Step 3: Deduplicate adjacent bilingual duplicate entries with identical translated names.
+        var deduped: [MenuDishItem] = []
+        for dish in dishes {
+            if let prev = deduped.last,
+               Self.normalizedCompareKey(prev.translatedName) == Self.normalizedCompareKey(dish.translatedName) {
+                if prev.originalPrice == nil, dish.originalPrice != nil {
+                    deduped[deduped.count - 1] = dish
+                }
+                continue
+            }
+            deduped.append(dish)
+        }
+
+        return MenuAnalysisResult(
+            isMenu: result.isMenu,
+            detectedLanguageCode: result.detectedLanguageCode,
+            detectedCurrencyCode: result.detectedCurrencyCode,
+            dishes: deduped,
+            fallbackParagraphs: result.fallbackParagraphs,
+            engineLabel: result.engineLabel,
+            isDebugFixture: result.isDebugFixture
+        )
+    }
+
+    private static func bestTranslatedOCRMatch(
+        for dishName: String,
+        in blocks: [CameraTextBlock],
+        target: TranslationLanguage
+    ) -> String? {
+        let key = normalizedCompareKey(dishName)
+        guard !key.isEmpty else { return nil }
+
+        var bestText: String?
+        var bestScore: Double = 0
+        let dishTokens = Set(key.split(separator: " ").map(String.init))
+
+        for block in blocks {
+            let trans = MenuAnalysisParser.sanitizeDishName(block.translatedText)
+            guard !trans.isEmpty,
+                  !needsTargetTranslation(trans, original: block.sourceText, target: target)
+            else { continue }
+
+            let blockKey = normalizedCompareKey(block.sourceText)
+            if blockKey == key {
+                return trans
+            }
+            if blockKey.contains(key) || key.contains(blockKey) {
+                let ratio = Double(min(blockKey.count, key.count)) / Double(max(1, max(blockKey.count, key.count)))
+                if ratio > bestScore && ratio >= 0.6 {
+                    bestScore = ratio
+                    bestText = trans
+                }
+                continue
+            }
+            let blockTokens = Set(blockKey.split(separator: " ").map(String.init))
+            let overlap = dishTokens.intersection(blockTokens).count
+            let union = max(1, dishTokens.union(blockTokens).count)
+            let score = Double(overlap) / Double(union)
+            if score > bestScore && score >= 0.55 {
+                bestScore = score
+                bestText = trans
+            }
+        }
+        return bestText
+    }
+
+    private static func needsTargetTranslation(
+        _ translated: String,
+        original: String,
+        target: TranslationLanguage
+    ) -> Bool {
+        let trimmed = translated.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+
+        let code = target.code.lowercased()
+        if code.hasPrefix("zh") {
+            let hasHan = trimmed.unicodeScalars.contains { scalar in
+                (0x4E00 ... 0x9FFF).contains(scalar.value) || (0x3400 ... 0x4DBF).contains(scalar.value)
+            }
+            return !hasHan
+        }
+        if code.hasPrefix("ja") {
+            let hasJapanese = trimmed.unicodeScalars.contains { scalar in
+                (0x3040 ... 0x30FF).contains(scalar.value) || (0x4E00 ... 0x9FFF).contains(scalar.value)
+            }
+            return !hasJapanese
+        }
+        if code.hasPrefix("ko") {
+            let hasHangul = trimmed.unicodeScalars.contains { scalar in
+                (0xAC00 ... 0xD7AF).contains(scalar.value)
+            }
+            return !hasHangul
+        }
+        if code.hasPrefix("ar") {
+            let hasArabic = trimmed.unicodeScalars.contains { scalar in
+                (0x0600 ... 0x06FF).contains(scalar.value)
+            }
+            return !hasArabic
+        }
+        if code.hasPrefix("th") {
+            let hasThai = trimmed.unicodeScalars.contains { scalar in
+                (0x0E00 ... 0x0E7F).contains(scalar.value)
+            }
+            return !hasThai
+        }
+        if code.hasPrefix("ru") {
+            let hasCyrillic = trimmed.unicodeScalars.contains { scalar in
+                (0x0400 ... 0x04FF).contains(scalar.value)
+            }
+            return !hasCyrillic
+        }
+
+        return normalizedCompareKey(trimmed) == normalizedCompareKey(original)
+    }
+
+    private static func normalizedCompareKey(_ text: String) -> String {
+        text
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
     }
 }
 
