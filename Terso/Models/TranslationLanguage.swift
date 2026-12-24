@@ -12,6 +12,14 @@ struct TranslationLanguage: Identifiable, Hashable, Codable, Sendable {
 
     var id: String { code }
 
+    func matchesSearch(_ query: String) -> Bool {
+        let normalized = query.replacingOccurrences(of: "_", with: "-")
+        let nativeName = locale?.localizedString(forIdentifier: code) ?? ""
+        return [displayName, englishName, keyboardShortName, code, nativeName].contains {
+            $0.localizedStandardContains(normalized)
+        }
+    }
+
     var locale: Locale? {
         guard !isAutoDetect else { return nil }
         return Locale(identifier: code)

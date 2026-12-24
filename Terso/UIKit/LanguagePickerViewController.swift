@@ -60,11 +60,7 @@ final class LanguagePickerViewController: UITableViewController, UISearchResults
         if query.isEmpty {
             filteredLanguages = languages
         } else {
-            filteredLanguages = languages.filter {
-                $0.displayName.localizedCaseInsensitiveContains(query)
-                    || $0.englishName.localizedCaseInsensitiveContains(query)
-                    || $0.code.localizedCaseInsensitiveContains(query)
-            }
+            filteredLanguages = languages.filter { $0.matchesSearch(query) }
         }
         tableView.reloadData()
         contentUnavailableConfiguration = filteredLanguages.isEmpty ? UIContentUnavailableConfiguration.search() : nil
