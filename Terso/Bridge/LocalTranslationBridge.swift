@@ -172,6 +172,13 @@ nonisolated final class LocalTranslationRuntimeCache: @unchecked Sendable {
 /// - Missing packs skip in 0ms and expose a dedicated interactive download sheet trigger (`prepareTranslation()`).
 @MainActor
 final class LocalTranslationBridge {
+    @MainActor
+    private final class StreamOverlayAccumulator {
+        var currentOutput: [String]
+        var lastEmitTime: CFAbsoluteTime = 0
+        init(_ initial: [String]) { self.currentOutput = initial }
+    }
+
     private weak var hostParent: UIViewController?
     private var activeDownloadHost: UIHostingController<DownloadPackTriggerView>?
 
@@ -344,31 +351,47 @@ final class LocalTranslationBridge {
             }
 
             let deduped = Self.deduplicateIndices(translatableIndices, texts: texts, language: srcLang)
-            let baseOutput = output
+            let textsSnapshot = texts
+            let incrementalCallback: (@Sendable ([(Int, String)]) -> Void)?
+            if let onPartialUpdate {
+                let accumulator = StreamOverlayAccumulator(output)
+                incrementalCallback = { pairs in
+                    Task { @MainActor in
+                        var didChange = false
+                        for (slot, translated) in pairs where deduped.slotToIndices.indices.contains(slot) {
+                            for origIdx in deduped.slotToIndices[slot] where accumulator.currentOutput.indices.contains(origIdx) {
+                                if translated.caseInsensitiveCompare(textsSnapshot[origIdx]) != ComparisonResult.orderedSame,
+                                   translated.caseInsensitiveCompare(deduped.uniqueInputs[slot]) != ComparisonResult.orderedSame,
+                                   accumulator.currentOutput[origIdx] != translated {
+                                    accumulator.currentOutput[origIdx] = translated
+                                    didChange = true
+                                }
+                            }
+                        }
+                        if didChange {
+                            let now = CFAbsoluteTimeGetCurrent()
+                            if now - accumulator.lastEmitTime >= 0.05 {
+                                accumulator.lastEmitTime = now
+                                onPartialUpdate(accumulator.currentOutput)
+                            }
+                        }
+                    }
+                }
+            } else {
+                incrementalCallback = nil
+            }
+
             let streamed = await Self.translateInstalledBatchStreaming(
                 deduped.uniqueInputs,
                 source: srcLang,
                 target: targetLocale,
-                onIncrementalPairs: onPartialUpdate == nil ? nil : { pairs in
-                    Task { @MainActor in
-                        var snapshot = baseOutput
-                        for (slot, translated) in pairs where deduped.slotToIndices.indices.contains(slot) {
-                            for origIdx in deduped.slotToIndices[slot] where snapshot.indices.contains(origIdx) {
-                                if translated.caseInsensitiveCompare(texts[origIdx]) != .orderedSame,
-                                   translated.caseInsensitiveCompare(deduped.uniqueInputs[slot]) != .orderedSame {
-                                    snapshot[origIdx] = translated
-                                }
-                            }
-                        }
-                        onPartialUpdate?(snapshot)
-                    }
-                }
+                onIncrementalPairs: incrementalCallback
             )
             if let streamed {
                 for (slot, translated) in streamed where deduped.slotToIndices.indices.contains(slot) {
                     for origIdx in deduped.slotToIndices[slot] where output.indices.contains(origIdx) {
-                        if translated.caseInsensitiveCompare(texts[origIdx]) != .orderedSame,
-                           translated.caseInsensitiveCompare(deduped.uniqueInputs[slot]) != .orderedSame {
+                        if translated.caseInsensitiveCompare(texts[origIdx]) != ComparisonResult.orderedSame,
+                           translated.caseInsensitiveCompare(deduped.uniqueInputs[slot]) != ComparisonResult.orderedSame {
                             output[origIdx] = translated
                             translatedCount += 1
                         }
@@ -428,11 +451,6 @@ final class LocalTranslationBridge {
         // Stream all installed language groups in parallel via `session.translate(batch:)` with deduplication.
         if !installedGroups.isEmpty {
             let textsSnapshot = texts
-            @MainActor final class StreamOverlayAccumulator {
-                var currentOutput: [String]
-                var lastEmitTime: CFAbsoluteTime = 0
-                init(_ initial: [String]) { self.currentOutput = initial }
-            }
             let accumulator = StreamOverlayAccumulator(output)
 
             let groupResults = await withTaskGroup(
@@ -442,33 +460,39 @@ final class LocalTranslationBridge {
                 for grp in installedGroups {
                     let lang = grp.language
                     let deduped = Self.deduplicateIndices(grp.indices, texts: textsSnapshot, language: lang)
+                    let groupCallback: (@Sendable ([(Int, String)]) -> Void)?
+                    if let onPartialUpdate {
+                        groupCallback = { pairs in
+                            Task { @MainActor in
+                                var didChange = false
+                                for (slot, out) in pairs where deduped.slotToIndices.indices.contains(slot) {
+                                    for origIdx in deduped.slotToIndices[slot] where accumulator.currentOutput.indices.contains(origIdx) {
+                                        if out.caseInsensitiveCompare(textsSnapshot[origIdx]) != ComparisonResult.orderedSame,
+                                           out.caseInsensitiveCompare(deduped.uniqueInputs[slot]) != ComparisonResult.orderedSame,
+                                           accumulator.currentOutput[origIdx] != out {
+                                            accumulator.currentOutput[origIdx] = out
+                                            didChange = true
+                                        }
+                                    }
+                                }
+                                if didChange {
+                                    let now = CFAbsoluteTimeGetCurrent()
+                                    if now - accumulator.lastEmitTime >= 0.05 {
+                                        accumulator.lastEmitTime = now
+                                        onPartialUpdate(accumulator.currentOutput)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        groupCallback = nil
+                    }
                     taskGroup.addTask {
                         let translatedMap = await Self.translateInstalledBatchStreaming(
                             deduped.uniqueInputs,
                             source: lang,
                             target: targetLocale,
-                            onIncrementalPairs: onPartialUpdate == nil ? nil : { pairs in
-                                Task { @MainActor in
-                                    var didChange = false
-                                    for (slot, out) in pairs where deduped.slotToIndices.indices.contains(slot) {
-                                        for origIdx in deduped.slotToIndices[slot] where accumulator.currentOutput.indices.contains(origIdx) {
-                                            if out.caseInsensitiveCompare(textsSnapshot[origIdx]) != .orderedSame,
-                                               out.caseInsensitiveCompare(deduped.uniqueInputs[slot]) != .orderedSame,
-                                               accumulator.currentOutput[origIdx] != out {
-                                                accumulator.currentOutput[origIdx] = out
-                                                didChange = true
-                                            }
-                                        }
-                                    }
-                                    if didChange {
-                                        let now = CFAbsoluteTimeGetCurrent()
-                                        if now - accumulator.lastEmitTime >= 0.05 {
-                                            accumulator.lastEmitTime = now
-                                            onPartialUpdate?(accumulator.currentOutput)
-                                        }
-                                    }
-                                }
-                            }
+                            onIncrementalPairs: groupCallback
                         )
                         guard let translatedMap else { return [] }
                         var pairs: [(Int, String)] = []
