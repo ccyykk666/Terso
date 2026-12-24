@@ -79,6 +79,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        overrideUserInterfaceStyle = .dark
         view.backgroundColor = .black
         localTranslationBridge.attach(to: self)
         setupCanvas()
@@ -870,6 +871,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                 self?.dismissMenuSheet()
             }
         )
+        sheet.overrideUserInterfaceStyle = view.window?.traitCollection.userInterfaceStyle ?? .unspecified
         sheet.isModalInPresentation = false
         if let presenter = sheet.sheetPresentationController {
             presenter.detents = [.medium(), .large()]

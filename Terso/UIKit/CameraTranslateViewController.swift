@@ -77,6 +77,7 @@ final class CameraTranslateViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        overrideUserInterfaceStyle = .dark
         view.backgroundColor = .black
         localTranslationBridge.attach(to: self)
         setupViews()
@@ -378,19 +379,18 @@ final class CameraTranslateViewController: UIViewController {
             hideUnavailableState()
             configureSessionIfNeededAndStart()
         case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if granted {
-                        self.hideUnavailableState()
-                        self.configureSessionIfNeededAndStart()
-                    } else {
-                        self.showUnavailableState(
-                            title: "需要相机权限",
-                            buttonTitle: "系统设置",
-                            action: { [weak self] in self?.appState.openSystemSettings() }
-                        )
-                    }
+            Task { @MainActor [weak self] in
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                guard let self else { return }
+                if granted {
+                    self.hideUnavailableState()
+                    self.configureSessionIfNeededAndStart()
+                } else {
+                    self.showUnavailableState(
+                        title: "需要相机权限",
+                        buttonTitle: "系统设置",
+                        action: { [weak self] in self?.appState.openSystemSettings() }
+                    )
                 }
             }
         case .denied, .restricted:
@@ -915,11 +915,20 @@ extension CameraTranslateViewController: AVCapturePhotoCaptureDelegate, PHPicker
         guard let provider = results.first?.itemProvider,
               provider.canLoadObject(ofClass: UIImage.self)
         else { return }
-        provider.loadObject(ofClass: UIImage.self) { [weak self] object, _ in
-            guard let image = object as? UIImage else { return }
+        Self.loadImage(from: provider) { [weak self] image in
+            guard let image else { return }
             Task { @MainActor [weak self] in
                 self?.presentFrozenPhoto(image)
             }
+        }
+    }
+
+    private nonisolated static func loadImage(
+        from provider: NSItemProvider,
+        completion: @escaping @Sendable (UIImage?) -> Void
+    ) {
+        provider.loadObject(ofClass: UIImage.self) { object, _ in
+            completion(object as? UIImage)
         }
     }
 }

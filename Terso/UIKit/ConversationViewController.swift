@@ -403,11 +403,20 @@ final class ConversationViewController: UIViewController {
         let language = (side == .bottom) ? appState.bottomLanguage : appState.topLanguage
         let tag = (side == .bottom) ? "conv.bottom" : "conv.top"
         let loc = language.locale ?? Locale(identifier: "zh-Hans")
-        appState.speechRecognizer.toggleRecording(locale: loc, tag: tag) { [weak self] transcript in
-            if !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                self?.appState.submitConversationText(transcript, from: side)
+        let bubble = (side == .bottom) ? bottomBubble : topBubble
+        appState.speechRecognizer.toggleRecording(
+            locale: loc,
+            tag: tag,
+            onPartialResult: { [weak bubble] transcript in
+                bubble?.setDraftText(transcript)
+            },
+            onFinalResult: { [weak self, weak bubble] transcript in
+                bubble?.clearInput()
+                if !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self?.appState.submitConversationText(transcript, from: side)
+                }
             }
-        }
+        )
     }
 }
 
@@ -814,11 +823,20 @@ final class FaceToFaceConversationViewController: UIViewController {
         let language = (side == .top) ? appState.topLanguage : appState.bottomLanguage
         let tag = (side == .top) ? "conv.top" : "conv.bottom"
         let loc = language.locale ?? Locale(identifier: "zh-Hans")
-        appState.speechRecognizer.toggleRecording(locale: loc, tag: tag) { [weak self] transcript in
-            if !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                self?.appState.submitConversationText(transcript, from: side)
+        let bubble = (side == .top) ? topBubble : bottomBubble
+        appState.speechRecognizer.toggleRecording(
+            locale: loc,
+            tag: tag,
+            onPartialResult: { [weak bubble] transcript in
+                bubble?.setDraftText(transcript)
+            },
+            onFinalResult: { [weak self, weak bubble] transcript in
+                bubble?.clearInput()
+                if !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self?.appState.submitConversationText(transcript, from: side)
+                }
             }
-        }
+        )
     }
 
     private func speak(side: ConversationTurn.SpeakerSide) {
@@ -1002,6 +1020,13 @@ private final class ConversationInputBubble: SpeechBubbleContainerView, UITextVi
         if !inputTextView.isFirstResponder {
             inputTextView.becomeFirstResponder()
         }
+    }
+
+    func setDraftText(_ text: String) {
+        inputTextView.text = text
+        inputTextView.updatePlaceholderVisibility()
+        inputTextView.updateScrollAndHeight()
+        onHeightChanged?()
     }
 
     func clearInput() {
@@ -1211,6 +1236,12 @@ private final class FaceToFaceBubble: SpeechBubbleContainerView, UITextViewDeleg
         if !inputTextView.isFirstResponder {
             inputTextView.becomeFirstResponder()
         }
+    }
+
+    func setDraftText(_ text: String) {
+        inputTextView.text = text
+        inputTextView.updatePlaceholderVisibility()
+        inputTextView.updateScrollAndHeight()
     }
 
     func clearInput() {
