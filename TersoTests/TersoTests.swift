@@ -95,6 +95,43 @@ struct TersoTests {
         #expect(decoded.effectiveVisionModelName == "gpt-4o")
     }
 
+    @Test("Language search accepts native names, keyboard names and locale codes")
+    func languageSearch() {
+        #expect(TranslationLanguage.japanese.matchesSearch("日本語"))
+        #expect(TranslationLanguage.english.matchesSearch("英文"))
+        #expect(TranslationLanguage.english.matchesSearch("en_US"))
+        #expect(!TranslationLanguage.french.matchesSearch("日本語"))
+    }
+
+    @Test("New input invalidates old output before debounce in both directions")
+    @MainActor
+    func editingTranslation() {
+        let suite = "terso.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let state = AppState(defaults: defaults, keychain: KeychainStore(service: suite))
+        state.selectSourceLanguage(.autoDetect)
+        state.selectTargetLanguage(.english)
+        state.selectSourceLanguage(.english)
+        #expect(state.targetLanguage == .chineseSimplified)
+
+        state.translatedText = "旧译文"
+        state.handleSourceTextChanged("Hello")
+        #expect(state.isTranslating)
+        #expect(state.activeOutputText.isEmpty)
+        #expect(!state.commitActiveTranslationToFeed())
+        state.cancelActiveTranslation()
+        #expect(!state.isTranslating)
+        #expect(state.sourceText == "Hello")
+
+        state.handleTargetTextChanged("你好")
+        #expect(state.activeOutputText.isEmpty)
+        #expect(state.translatedText == "你好")
+        state.clearSource()
+        #expect(!state.isTranslating)
+        #expect(state.translatedText.isEmpty)
+    }
+
     @Test("Language swap, localized placeholders, and keyboard locale resolution stay consistent")
     @MainActor
     func languageSwapAndKeyboardLocale() {

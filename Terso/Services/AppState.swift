@@ -1018,7 +1018,8 @@ final class AppState {
 
     func selectSourceLanguage(_ language: TranslationLanguage) {
         if !language.isAutoDetect && language == targetLanguage {
-            targetLanguage = sourceLanguage.isAutoDetect ? .english : sourceLanguage
+            let fallback: TranslationLanguage = language == .english ? .chineseSimplified : .english
+            targetLanguage = sourceLanguage.isAutoDetect ? fallback : sourceLanguage
         }
         sourceLanguage = language
         if !language.isAutoDetect {
@@ -1146,15 +1147,12 @@ final class AppState {
         resetTranslationResult()
     }
 
-    func pasteFromClipboard() {
-        guard let pasted = UIPasteboard.general.string,
-              !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else {
+    func pasteSource(_ pasted: String) {
+        guard !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showToast("剪贴板为空")
             return
         }
         handleSourceTextChanged(pasted)
-        triggerTranslation(immediate: true)
     }
 
     func copyTranslation() {
@@ -1207,24 +1205,11 @@ final class AppState {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
 
-        debounceTask?.cancel()
-        activeTranslationTask?.cancel()
-
-        let requestID = UUID()
-        activeRequestID = requestID
-
-        if immediate {
-            startAutoRoutedTranslation(text: text, direction: direction, requestID: requestID)
-        } else {
-            debounceTask = Task {
-                try? await Task.sleep(for: .milliseconds(150))
-                guard !Task.isCancelled, self.activeRequestID == requestID else { return }
-                self.startAutoRoutedTranslation(text: text, direction: direction, requestID: requestID)
-            }
-        }
-    }
-
-    private func startAutoRoutedTranslation(text: String, direction: InputSide, requestID: UUID) {
+        // Invalidate the previous result before the debounce delay, even if cancelled.
+        cancelActiveTranslation()
+        let requestID = activeRequestID
+        activeRecordID = nil
+        isCurrentFavorite = false
         currentFailure = nil
         isTranslating = true
         isUsingDebugFixtureOutput = false
@@ -1238,6 +1223,18 @@ final class AppState {
             sourceText = ""
         }
 
+        if immediate {
+            startAutoRoutedTranslation(text: text, direction: direction, requestID: requestID)
+        } else {
+            debounceTask = Task {
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled, self.activeRequestID == requestID else { return }
+                self.startAutoRoutedTranslation(text: text, direction: direction, requestID: requestID)
+            }
+        }
+    }
+
+    private func startAutoRoutedTranslation(text: String, direction: InputSide, requestID: UUID) {
         let src = direction == .source ? sourceLanguage : targetLanguage
         let dst = direction == .source ? targetLanguage : effectiveSourceLanguage
         let includeNote = includeUsageNote
