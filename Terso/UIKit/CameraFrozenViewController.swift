@@ -61,6 +61,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
 
     private var ocrBlocks: [CameraTextBlock] = []
     private var sheetVC: MenuAnalysisSheetViewController?
+    private var sheetNav: UINavigationController?
     private var isSheetPresented = false
     private var isShowingOriginalToggle = false
     private var isLongPressingOriginal = false
@@ -843,15 +844,27 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
 
     // MARK: - Dish Focus & Spotlight Linkage
 
-    func focusOnDish(_ dish: MenuDishItem?) {
+    func focusOnDish(_ dish: MenuDishItem?, at index: Int? = nil, in allDishes: [MenuDishItem] = []) {
         guard let dish else {
             clearDishHighlight()
             return
         }
 
-        let resolvedBox = MenuDishLocator.locateBox(for: dish, in: ocrBlocks)
+        let resolvedBox = MenuDishLocator.locateBox(
+            for: dish,
+            at: index,
+            in: allDishes,
+            ocrBlocks: ocrBlocks
+        )
         guard let resolvedBox, resolvedBox.isValid else {
-            clearDishHighlight()
+            // Keep clean original photo visible instead of flashing back raw AR overlays.
+            focusedDish = dish
+            focusedBox = nil
+            spotlightLayer.isHidden = true
+            highlightFillLayer.isHidden = true
+            highlightBorderLayer.isHidden = true
+            highlightCalloutPill.isHidden = true
+            ocrOverlayView.isHidden = true
             return
         }
 
@@ -861,7 +874,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
 
         let size = imageContainer.bounds.size
         guard size.width > 0, size.height > 0 else { return }
-        let clampedRect = resolvedBox.rect(in: size).insetBy(dx: -8, dy: -5).intersection(imageContainer.bounds)
+        let clampedRect = resolvedBox.rect(in: size).insetBy(dx: -5, dy: -2).intersection(imageContainer.bounds)
 
         let desiredZoom: CGFloat = clampedRect.width < size.width * 0.55 ? 1.35 : 1.05
         let clampedZoom = min(scrollView.maximumZoomScale, max(scrollView.minimumZoomScale, desiredZoom))
@@ -904,6 +917,31 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         }
     }
 
+    /// Backfills accurate AI-translated dish names into matching photo OCR overlays so dismissing
+    /// the menu sheet or clearing focus displays culinary translations instead of literal machine fragments.
+    func syncDishesToOCROverlays(_ dishes: [MenuDishItem]) {
+        guard !dishes.isEmpty, !ocrBlocks.isEmpty else { return }
+        var updated = ocrBlocks
+        var didChange = false
+        for dish in dishes {
+            let translated = dish.translatedName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !translated.isEmpty,
+                  translated.caseInsensitiveCompare(dish.originalName) != .orderedSame
+            else { continue }
+            if let match = MenuDishLocator.locateOCRMatch(for: dish, in: updated, minScore: 0.55),
+               updated.indices.contains(match.blockIndex),
+               updated[match.blockIndex].translatedText != translated {
+                updated[match.blockIndex].translatedText = translated
+                didChange = true
+            }
+        }
+        if didChange {
+            ocrBlocks = updated
+            sheetVC?.updateOCRBlocks(updated)
+            renderOCROverlays()
+        }
+    }
+
     private func applyHighlightLayers(
         for dish: MenuDishItem,
         box: NormalizedBox?,
@@ -914,7 +952,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         guard let box, box.isValid else { return }
         let size = imageContainer.bounds.size
         guard size.width > 0, size.height > 0 else { return }
-        let clampedRect = box.rect(in: size).insetBy(dx: -8, dy: -5).intersection(imageContainer.bounds)
+        let clampedRect = box.rect(in: size).insetBy(dx: -5, dy: -2).intersection(imageContainer.bounds)
 
         let fullPath = UIBezierPath(rect: imageContainer.bounds)
         let cutout = UIBezierPath(roundedRect: clampedRect, cornerRadius: 9)
@@ -1021,8 +1059,11 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             image: image,
             targetLanguage: targetLanguage,
             initialOCRBlocks: ocrBlocks,
-            onFocusDish: { [weak self] dish in
-                self?.focusOnDish(dish)
+            onFocusDish: { [weak self] dish, index, allDishes in
+                self?.focusOnDish(dish, at: index, in: allDishes)
+            },
+            onMenuDishesResolved: { [weak self] dishes in
+                self?.syncDishesToOCROverlays(dishes)
             },
             onOpenSettings: { [weak self] in
                 guard let self else { return }
@@ -1034,9 +1075,24 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                 self?.dismissMenuSheet()
             }
         )
-        sheet.overrideUserInterfaceStyle = view.window?.traitCollection.userInterfaceStyle ?? .unspecified
-        sheet.isModalInPresentation = false
-        if let presenter = sheet.sheetPresentationController {
+
+        // Wrap in a completely transparent native UINavigationController (NO SwiftUI NavigationStack)
+        // so iOS 26/27's native Liquid Glass sheet surface shines through unimpeded on `.medium()`.
+        let nav = UINavigationController(rootViewController: sheet)
+        nav.view.backgroundColor = .clear
+        nav.view.isOpaque = false
+        let navAppearance = UINavigationBarAppearance()
+        navAppearance.configureWithTransparentBackground()
+        navAppearance.backgroundColor = .clear
+        navAppearance.shadowColor = .clear
+        nav.navigationBar.standardAppearance = navAppearance
+        nav.navigationBar.scrollEdgeAppearance = navAppearance
+        nav.navigationBar.compactAppearance = navAppearance
+        nav.navigationBar.isTranslucent = true
+        nav.overrideUserInterfaceStyle = view.window?.traitCollection.userInterfaceStyle ?? .unspecified
+        nav.isModalInPresentation = false
+
+        if let presenter = nav.sheetPresentationController {
             presenter.detents = [.medium(), .large()]
             presenter.selectedDetentIdentifier = .medium
             presenter.largestUndimmedDetentIdentifier = .medium
@@ -1045,13 +1101,14 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             presenter.delegate = self
         }
         sheetVC = sheet
-        present(sheet, animated: true)
+        sheetNav = nav
+        present(nav, animated: true)
     }
 
     private func dismissMenuSheet() {
         guard isSheetPresented else { return }
-        if let sheet = sheetVC {
-            sheet.dismiss(animated: true) { [weak self] in
+        if let presented = sheetNav ?? sheetVC {
+            presented.dismiss(animated: true) { [weak self] in
                 self?.handleMenuSheetClosed()
             }
         } else {
@@ -1066,6 +1123,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     private func handleMenuSheetClosed() {
         isSheetPresented = false
         sheetVC = nil
+        sheetNav = nil
         clearDishHighlight()
 
         bottomActionBar.isHidden = false
@@ -1169,7 +1227,8 @@ final class MenuAnalysisSheetViewController: UIViewController {
     private let image: UIImage
     private let targetLanguage: TranslationLanguage
     private let model = MenuSheetModel()
-    private let onFocusDish: (MenuDishItem?) -> Void
+    private let onFocusDish: (MenuDishItem?, Int?, [MenuDishItem]) -> Void
+    private let onMenuDishesResolved: ([MenuDishItem]) -> Void
     private let onOpenSettings: () -> Void
     private let onCloseSheet: () -> Void
     private var analysisTask: Task<Void, Never>?
@@ -1180,7 +1239,8 @@ final class MenuAnalysisSheetViewController: UIViewController {
         image: UIImage,
         targetLanguage: TranslationLanguage,
         initialOCRBlocks: [CameraTextBlock],
-        onFocusDish: @escaping (MenuDishItem?) -> Void,
+        onFocusDish: @escaping (MenuDishItem?, Int?, [MenuDishItem]) -> Void,
+        onMenuDishesResolved: @escaping ([MenuDishItem]) -> Void,
         onOpenSettings: @escaping () -> Void,
         onCloseSheet: @escaping () -> Void
     ) {
@@ -1189,6 +1249,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
         self.targetLanguage = targetLanguage
         self.model.ocrBlocks = initialOCRBlocks
         self.onFocusDish = onFocusDish
+        self.onMenuDishesResolved = onMenuDishesResolved
         self.onOpenSettings = onOpenSettings
         self.onCloseSheet = onCloseSheet
         super.init(nibName: nil, bundle: nil)
@@ -1199,35 +1260,40 @@ final class MenuAnalysisSheetViewController: UIViewController {
         fatalError("init(coder:) has not been implemented")
     }
 
+    private var activeTargetCurrencyCode: String {
+        model.overrideCurrencyCode ?? appState.effectiveTargetCurrencyCode(for: targetLanguage)
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
-        // Keep root view completely clear so iOS 26's native translucent Liquid Glass sheet shines through.
+        // Keep every layer strictly transparent so iOS 26/27's native Liquid Glass sheet shows through cleanly.
         view.backgroundColor = .clear
+        view.isOpaque = false
+        navigationItem.largeTitleDisplayMode = .never
+        updateNavigationBar()
 
         let root = MenuAnalysisSheetView(
             appState: appState,
             model: model,
             targetLanguage: targetLanguage,
             onRetryAnalysis: { [weak self] in self?.startAIAnalysis() },
-            onCloseSheet: { [weak self] in
-                self?.analysisTask?.cancel()
-                self?.onCloseSheet()
-            },
             onOpenSettings: onOpenSettings,
-            onSelectDish: { [weak self] dish in
+            onSelectDish: { [weak self] dish, index, allDishes in
                 guard let self else { return }
                 self.model.selectedDishID = dish.id
-                if self.sheetPresentationController?.selectedDetentIdentifier == .large {
-                    self.sheetPresentationController?.animateChanges {
-                        self.sheetPresentationController?.selectedDetentIdentifier = .medium
+                let presenter = (self.navigationController ?? self).sheetPresentationController
+                if presenter?.selectedDetentIdentifier == .large {
+                    presenter?.animateChanges {
+                        presenter?.selectedDetentIdentifier = .medium
                     }
                 }
-                self.onFocusDish(dish)
+                self.onFocusDish(dish, index, allDishes)
             }
         )
 
         let host = UIHostingController(rootView: root)
         host.view.backgroundColor = .clear
+        host.view.isOpaque = false
         host.view.translatesAutoresizingMaskIntoConstraints = false
         addChild(host)
         view.addSubview(host.view)
@@ -1255,9 +1321,93 @@ final class MenuAnalysisSheetViewController: UIViewController {
         model.selectedDishID = nil
     }
 
+    private func updateNavigationBar() {
+        switch model.phase {
+        case .analyzing:
+            navigationItem.title = "解析中"
+            navigationItem.rightBarButtonItems = [
+                UIBarButtonItem(title: "关闭", style: .plain, target: self, action: #selector(closeBarTapped)),
+            ]
+        case .failure:
+            navigationItem.title = "解析失败"
+            navigationItem.rightBarButtonItems = [
+                UIBarButtonItem(title: "关闭", style: .plain, target: self, action: #selector(closeBarTapped)),
+            ]
+        case .result(let result):
+            if result.isMenu {
+                navigationItem.title = "菜单"
+                let currency = CurrencyInfo.info(for: activeTargetCurrencyCode)
+                let button = UIBarButtonItem(title: currency.compactTitle, menu: makeCurrencyMenu())
+                button.accessibilityLabel = "切换币种"
+                navigationItem.rightBarButtonItems = [button]
+            } else {
+                navigationItem.title = "翻译"
+                let combined = result.fallbackParagraphs.joined(separator: "\n")
+                if combined.isEmpty {
+                    navigationItem.rightBarButtonItems = [
+                        UIBarButtonItem(title: "关闭", style: .plain, target: self, action: #selector(closeBarTapped)),
+                    ]
+                } else {
+                    let copyItem = UIBarButtonItem(
+                        image: UIImage(systemName: "doc.on.doc"),
+                        primaryAction: UIAction(title: "复制") { [weak self] _ in
+                            UIPasteboard.general.string = combined
+                            self?.appState.showToast("已复制")
+                        }
+                    )
+                    let speakItem = UIBarButtonItem(
+                        image: UIImage(systemName: "speaker.wave.2"),
+                        primaryAction: UIAction(title: "朗读") { [weak self] _ in
+                            guard let self else { return }
+                            self.appState.speechSynthesizer.toggleSpeak(
+                                combined,
+                                language: self.targetLanguage,
+                                identifier: "camera.fallback"
+                            )
+                        }
+                    )
+                    navigationItem.rightBarButtonItems = [speakItem, copyItem]
+                }
+            }
+        }
+    }
+
+    private func makeCurrencyMenu() -> UIMenu {
+        let autoAction = UIAction(
+            title: "自动",
+            state: model.overrideCurrencyCode == nil ? .on : .off
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.model.overrideCurrencyCode = nil
+            self.updateNavigationBar()
+        }
+
+        let currencyActions = CurrencyInfo.supported.map { info in
+            UIAction(
+                title: info.menuTitle,
+                state: (activeTargetCurrencyCode == info.code && model.overrideCurrencyCode != nil) ? .on : .off
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.model.overrideCurrencyCode = info.code
+                self.updateNavigationBar()
+            }
+        }
+
+        return UIMenu(children: [
+            UIMenu(options: .displayInline, children: [autoAction]),
+            UIMenu(options: .displayInline, children: currencyActions),
+        ])
+    }
+
+    @objc private func closeBarTapped() {
+        analysisTask?.cancel()
+        onCloseSheet()
+    }
+
     private func startAIAnalysis() {
         analysisTask?.cancel()
         model.phase = .analyzing
+        updateNavigationBar()
 
         analysisTask = Task { [weak self] in
             guard let self else { return }
@@ -1305,16 +1455,21 @@ final class MenuAnalysisSheetViewController: UIViewController {
                 }
                 self.model.thumbnailCache = thumbs
                 self.model.phase = .result(result)
-                if let first = result.dishes.first {
+                self.updateNavigationBar()
+                if result.isMenu, !result.dishes.isEmpty {
+                    self.onMenuDishesResolved(result.dishes)
+                    let first = result.dishes[0]
                     self.model.selectedDishID = first.id
-                    self.onFocusDish(first)
+                    self.onFocusDish(first, 0, result.dishes)
                 }
             } catch let failure as MenuAnalysisFailure {
                 guard !Task.isCancelled else { return }
                 self.model.phase = .failure(failure)
+                self.updateNavigationBar()
             } catch {
                 guard !Task.isCancelled else { return }
                 self.model.phase = .failure(.requestFailed("菜单解析失败"))
+                self.updateNavigationBar()
             }
         }
     }
@@ -1514,107 +1669,37 @@ final class MenuAnalysisSheetViewController: UIViewController {
     }
 }
 
-// MARK: - SwiftUI Sheet Body
+// MARK: - SwiftUI Sheet Body (Strictly Transparent — Hosted Inside Native UIKit UINavigationController)
 
 private struct MenuAnalysisSheetView: View {
     @Bindable var appState: AppState
     @Bindable var model: MenuSheetModel
     let targetLanguage: TranslationLanguage
     let onRetryAnalysis: () -> Void
-    let onCloseSheet: () -> Void
     let onOpenSettings: () -> Void
-    let onSelectDish: (MenuDishItem) -> Void
+    let onSelectDish: (MenuDishItem, Int, [MenuDishItem]) -> Void
 
     private var activeTargetCurrencyCode: String {
         model.overrideCurrencyCode ?? appState.effectiveTargetCurrencyCode(for: targetLanguage)
     }
 
     var body: some View {
-        NavigationStack {
-            Group {
-                switch model.phase {
-                case .analyzing:
-                    analyzingView
-                case .failure(let failure):
-                    failureView(failure)
-                case .result(let result):
-                    if result.isMenu {
-                        menuResultView(result)
-                    } else {
-                        nonMenuFallbackView(result)
-                    }
-                }
-            }
-            .navigationTitle(navigationTitle)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
-            .background(Color.clear)
-            .toolbar {
-                if case .result(let result) = model.phase {
-                    if result.isMenu {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            currencyMenu
-                        }
-                    } else {
-                        let combined = result.fallbackParagraphs.joined(separator: "\n")
-                        if !combined.isEmpty {
-                            ToolbarItemGroup(placement: .topBarTrailing) {
-                                Button("复制", systemImage: "doc.on.doc") {
-                                    UIPasteboard.general.string = combined
-                                    appState.showToast("已复制")
-                                }
-                                Button("朗读", systemImage: "speaker.wave.2") {
-                                    appState.speechSynthesizer.toggleSpeak(combined, language: targetLanguage, identifier: "camera.fallback")
-                                }
-                            }
-                        }
-                    }
+        Group {
+            switch model.phase {
+            case .analyzing:
+                analyzingView
+            case .failure(let failure):
+                failureView(failure)
+            case .result(let result):
+                if result.isMenu {
+                    menuResultView(result)
                 } else {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("关闭", action: onCloseSheet)
-                    }
+                    nonMenuFallbackView(result)
                 }
             }
         }
-    }
-
-    private var navigationTitle: String {
-        switch model.phase {
-        case .analyzing: "解析中"
-        case .failure: "解析失败"
-        case .result(let result): result.isMenu ? "菜单" : "翻译"
-        }
-    }
-
-    private var currencyMenu: some View {
-        let targetCurrency = CurrencyInfo.info(for: activeTargetCurrencyCode)
-        return Menu {
-            Button {
-                model.overrideCurrencyCode = nil
-            } label: {
-                HStack {
-                    Text("自动")
-                    if model.overrideCurrencyCode == nil { Image(systemName: "checkmark") }
-                }
-            }
-            Divider()
-            ForEach(CurrencyInfo.supported) { info in
-                Button {
-                    model.overrideCurrencyCode = info.code
-                } label: {
-                    HStack {
-                        Text(info.menuTitle)
-                        if activeTargetCurrencyCode == info.code && model.overrideCurrencyCode != nil {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
-        } label: {
-            Text(targetCurrency.compactTitle)
-                .font(.subheadline.weight(.semibold))
-        }
-        .accessibilityLabel("切换币种")
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.clear)
     }
 
     private var analyzingView: some View {
@@ -1658,15 +1743,24 @@ private struct MenuAnalysisSheetView: View {
             if result.fallbackParagraphs.isEmpty {
                 ContentUnavailableView("未识别到文字", systemImage: "doc.text.magnifyingglass")
             } else {
-                List {
-                    ForEach(Array(result.fallbackParagraphs.enumerated()), id: \.offset) { _, paragraph in
-                        Text(paragraph)
-                            .font(.body)
-                            .textSelection(.enabled)
-                            .listRowBackground(Color.clear)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(result.fallbackParagraphs.enumerated()), id: \.offset) { offset, paragraph in
+                            Text(paragraph)
+                                .font(.body)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 12)
+                            if offset + 1 < result.fallbackParagraphs.count {
+                                Divider()
+                                    .opacity(0.35)
+                                    .padding(.leading, 18)
+                            }
+                        }
                     }
+                    .padding(.bottom, 24)
                 }
-                .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 .background(Color.clear)
                 .scrollEdgeEffectStyle(.soft, for: .top)
@@ -1678,28 +1772,57 @@ private struct MenuAnalysisSheetView: View {
         let targetCurrency = CurrencyInfo.info(for: activeTargetCurrencyCode)
         let footerText = compactAttributionText(engineLabel: result.engineLabel)
 
-        return List {
-            ForEach(result.dishes) { dish in
-                dishRow(dish: dish, resultCurrency: result.detectedCurrencyCode, targetCurrency: targetCurrency)
-                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
-                    .listRowBackground(model.selectedDishID == dish.id ? TersoTheme.accentSoft.opacity(0.6) : Color.clear)
-            }
+        return ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(Array(result.dishes.enumerated()), id: \.element.id) { index, dish in
+                    let isSelected = model.selectedDishID == dish.id
+                    dishRow(
+                        dish: dish,
+                        index: index,
+                        allDishes: result.dishes,
+                        resultCurrency: result.detectedCurrencyCode,
+                        targetCurrency: targetCurrency
+                    )
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 11)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(isSelected ? TersoTheme.accentSoft.opacity(0.65) : Color.clear)
+                            .padding(.horizontal, 8)
+                    )
 
-            if let footerText {
-                Text(footerText)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
+                    if index + 1 < result.dishes.count {
+                        Divider()
+                            .opacity(0.35)
+                            .padding(.leading, model.thumbnailCache[dish.id] != nil ? 86 : 18)
+                    }
+                }
+
+                if let footerText {
+                    HStack {
+                        Text(footerText)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 14)
+                    .padding(.bottom, 24)
+                }
             }
         }
-        .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(Color.clear)
         .scrollEdgeEffectStyle(.soft, for: .top)
     }
 
-    private func dishRow(dish: MenuDishItem, resultCurrency: String?, targetCurrency: CurrencyInfo) -> some View {
+    private func dishRow(
+        dish: MenuDishItem,
+        index: Int,
+        allDishes: [MenuDishItem],
+        resultCurrency: String?,
+        targetCurrency: CurrencyInfo
+    ) -> some View {
         let thumb = model.thumbnailCache[dish.id]
         let origCurrencyCode = dish.originalCurrency ?? resultCurrency
         let origInfo = origCurrencyCode.map { CurrencyInfo.info(for: $0) }
@@ -1750,7 +1873,7 @@ private struct MenuAnalysisSheetView: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
-            onSelectDish(dish)
+            onSelectDish(dish, index, allDishes)
         }
     }
 
