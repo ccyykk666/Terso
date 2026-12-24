@@ -47,14 +47,16 @@ final class ConversationViewController: UIViewController {
             target: self,
             action: #selector(flipTapped)
         )
+        flipBarButton.tintColor = .label
         flipBarButton.accessibilityIdentifier = "terso.flipTopButton"
 
         autoSpeakBarButton = UIBarButtonItem(
-            image: UIImage(systemName: "speaker.wave.2.fill"),
+            image: UIImage(systemName: "speaker.slash"),
             style: .plain,
             target: self,
             action: #selector(autoSpeakTapped)
         )
+        autoSpeakBarButton.tintColor = .label
         autoSpeakBarButton.accessibilityLabel = "自动朗读"
 
         clearBarButton = UIBarButtonItem(
@@ -63,6 +65,7 @@ final class ConversationViewController: UIViewController {
             target: self,
             action: #selector(clearTapped)
         )
+        clearBarButton.tintColor = .label
         clearBarButton.accessibilityLabel = "清空"
 
         doneBarButton = UIBarButtonItem(
@@ -163,11 +166,11 @@ final class ConversationViewController: UIViewController {
             fallbackLabel.isHidden = true
         }
 
-        flipBarButton.isSelected = appState.isTopFlipped
         flipBarButton.accessibilityLabel = appState.isTopFlipped ? "恢复方向" : "翻转"
 
         autoSpeakBarButton.image = UIImage(systemName: appState.autoSpeakConversation ? "speaker.wave.2.fill" : "speaker.slash")
-        autoSpeakBarButton.isSelected = appState.autoSpeakConversation
+        autoSpeakBarButton.tintColor = appState.autoSpeakConversation ? TersoTheme.uiAccent : .label
+        autoSpeakBarButton.accessibilityLabel = appState.autoSpeakConversation ? "关闭自动朗读" : "开启自动朗读"
 
         updateRightBarItems()
 
@@ -300,43 +303,33 @@ private final class SpeakerPane: UIView, UITextViewDelegate {
         self.side = side
         super.init(frame: .zero)
 
-        backgroundColor = .secondarySystemGroupedBackground
-        layer.cornerRadius = 24
+        layer.cornerRadius = 26
         layer.cornerCurve = .continuous
         clipsToBounds = true
+        applyCardSurface()
 
         var langConfig = UIButton.Configuration.plain()
         langConfig.titleLineBreakMode = .byTruncatingTail
         langConfig.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 2, bottom: 6, trailing: 6)
         langConfig.baseForegroundColor = side == .top ? .label : TersoTheme.uiAccent
+        langConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 16, weight: .semibold)
+            return out
+        }
         languageButton.configuration = langConfig
         languageButton.showsMenuAsPrimaryAction = true
         languageButton.changesSelectionAsPrimaryAction = true
         languageButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        micButton.configuration?.preferredSymbolConfigurationForImage = .init(textStyle: .title2)
-        for button in [speakButton, micButton] {
-            let hitWidth = button.widthAnchor.constraint(greaterThanOrEqualToConstant: 44)
-            hitWidth.priority = .defaultHigh
-            hitWidth.isActive = true
-        }
-
-        let controls = UIStackView(arrangedSubviews: [languageButton, UIView(), speakButton, micButton])
-        controls.alignment = .center
-        controls.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(controls)
-
-        let topDivider = UIView()
-        topDivider.backgroundColor = .separator
-        topDivider.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(topDivider)
+        languageButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(languageButton)
 
         transcript.backgroundColor = .clear
         transcript.topEdgeEffect.style = .soft
         transcript.isEditable = false
         transcript.isSelectable = true
         transcript.scrollsToTop = false
-        transcript.textContainerInset = UIEdgeInsets(top: 4, left: 0, bottom: 4, right: 0)
+        transcript.textContainerInset = UIEdgeInsets(top: 2, left: 0, bottom: 2, right: 0)
         transcript.textContainer.lineFragmentPadding = 0
         transcript.setContentHuggingPriority(.defaultLow, for: .vertical)
         transcript.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
@@ -345,7 +338,7 @@ private final class SpeakerPane: UIView, UITextViewDelegate {
 
         inputTextView.delegate = self
         inputTextView.backgroundColor = .clear
-        inputTextView.font = .systemFont(ofSize: 20, weight: .medium)
+        inputTextView.font = .systemFont(ofSize: 24, weight: .medium)
         inputTextView.textColor = side == .top ? .label : TersoTheme.uiAccent
         inputTextView.tintColor = side == .top ? .label : TersoTheme.uiAccent
         inputTextView.placeholderColor = side == .top ? .tertiaryLabel : TersoTheme.uiTargetPlaceholder
@@ -370,30 +363,84 @@ private final class SpeakerPane: UIView, UITextViewDelegate {
         addSubview(bodyStack)
         inputTextView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
 
+        micButton.translatesAutoresizingMaskIntoConstraints = false
+        speakButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(micButton)
+        addSubview(speakButton)
+        configureActionButtons(isRecording: false, isSpeaking: false, hasText: false)
+
         let tapFocus = UITapGestureRecognizer(target: self, action: #selector(focusInputTapped))
         tapFocus.cancelsTouchesInView = false
         bodyStack.addGestureRecognizer(tapFocus)
 
         NSLayoutConstraint.activate([
-            controls.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-            controls.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            controls.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            controls.heightAnchor.constraint(greaterThanOrEqualToConstant: 40),
+            languageButton.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+            languageButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            languageButton.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
 
-            topDivider.topAnchor.constraint(equalTo: controls.bottomAnchor, constant: 4),
-            topDivider.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            topDivider.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            topDivider.heightAnchor.constraint(equalToConstant: 0.5),
+            bodyStack.topAnchor.constraint(equalTo: languageButton.bottomAnchor, constant: 8),
+            bodyStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+            bodyStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
+            bodyStack.bottomAnchor.constraint(equalTo: micButton.topAnchor, constant: -10),
 
-            bodyStack.topAnchor.constraint(equalTo: topDivider.bottomAnchor, constant: 10),
-            bodyStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            bodyStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            bodyStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
+            micButton.centerXAnchor.constraint(equalTo: centerXAnchor),
+            micButton.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
+            micButton.widthAnchor.constraint(equalToConstant: 52),
+            micButton.heightAnchor.constraint(equalToConstant: 52),
+
+            speakButton.leadingAnchor.constraint(equalTo: micButton.trailingAnchor, constant: 14),
+            speakButton.centerYAnchor.constraint(equalTo: micButton.centerYAnchor),
+            speakButton.widthAnchor.constraint(equalToConstant: 40),
+            speakButton.heightAnchor.constraint(equalToConstant: 40),
         ])
 
-        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (pane: SpeakerPane, _) in
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self, UITraitUserInterfaceStyle.self]) { (pane: SpeakerPane, _) in
+            pane.applyCardSurface()
             pane.renderTranscript()
         }
+    }
+
+    private func applyCardSurface() {
+        backgroundColor = side == .top ? TersoTheme.uiConversationTopCard : TersoTheme.uiConversationBottomCard
+        layer.borderWidth = 0.5
+        let borderColor = side == .top
+            ? UIColor.separator.withAlphaComponent(0.30)
+            : TersoTheme.uiAccent.withAlphaComponent(0.24)
+        layer.borderColor = borderColor.resolvedColor(with: traitCollection).cgColor
+    }
+
+    private func configureActionButtons(isRecording: Bool, isSpeaking: Bool, hasText: Bool) {
+        var micConfig: UIButton.Configuration
+        if isRecording {
+            micConfig = UIButton.Configuration.prominentGlass()
+            micConfig.baseBackgroundColor = .systemRed
+            micConfig.baseForegroundColor = .white
+        } else if side == .bottom {
+            micConfig = UIButton.Configuration.prominentGlass()
+            micConfig.baseBackgroundColor = TersoTheme.uiAccent
+            micConfig.baseForegroundColor = .white
+        } else {
+            micConfig = UIButton.Configuration.glass()
+            micConfig.baseForegroundColor = .label
+        }
+        micConfig.cornerStyle = .capsule
+        micConfig.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 20, weight: .semibold)
+        micConfig.image = UIImage(systemName: isRecording ? "stop.fill" : "mic.fill")
+        micButton.configuration = micConfig
+        micButton.accessibilityLabel = isRecording ? "停止" : "说话"
+
+        var speakConfig = isSpeaking ? UIButton.Configuration.prominentGlass() : UIButton.Configuration.glass()
+        speakConfig.cornerStyle = .capsule
+        speakConfig.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+        speakConfig.image = UIImage(systemName: isSpeaking ? "waveform" : "speaker.wave.2")
+        if isSpeaking {
+            speakConfig.baseBackgroundColor = side == .bottom ? TersoTheme.uiAccent : .label
+        } else {
+            speakConfig.baseForegroundColor = side == .bottom ? TersoTheme.uiAccent : .label
+        }
+        speakButton.configuration = speakConfig
+        speakButton.isHidden = !hasText
+        speakButton.accessibilityLabel = isSpeaking ? "停止朗读" : "朗读"
     }
 
     @available(*, unavailable)
@@ -430,12 +477,7 @@ private final class SpeakerPane: UIView, UITextViewDelegate {
         }
 
         let text = turn.map { $0.side == side ? $0.sourceText : $0.translatedText } ?? ""
-        speakButton.isHidden = text.isEmpty
-        speakButton.configuration?.image = UIImage(systemName: isSpeaking ? "waveform" : "speaker.wave.2")
-        speakButton.accessibilityLabel = isSpeaking ? "停止朗读" : "朗读"
-        micButton.configuration?.image = UIImage(systemName: isRecording ? "stop.fill" : "mic.fill")
-        micButton.tintColor = isRecording ? .systemRed : nil
-        micButton.accessibilityLabel = isRecording ? "停止" : "说话"
+        configureActionButtons(isRecording: isRecording, isSpeaking: isSpeaking, hasText: !text.isEmpty)
 
         guard self.turn != turn || self.isRecording != isRecording else { return }
         let newTurn = self.turn?.id != turn?.id
@@ -468,8 +510,9 @@ private final class SpeakerPane: UIView, UITextViewDelegate {
                     .font: UIFont.preferredFont(forTextStyle: .footnote), .foregroundColor: UIColor.secondaryLabel,
                 ]))
             }
+            let primaryColor: UIColor = side == .top ? .label : TersoTheme.uiAccent
             content.append(NSAttributedString(string: primary, attributes: [
-                .font: UIFont.preferredFont(forTextStyle: .title3), .foregroundColor: UIColor.label,
+                .font: UIFont.systemFont(ofSize: 24, weight: .semibold), .foregroundColor: primaryColor,
             ]))
             transcript.isHidden = false
             emptySpacer.isHidden = true

@@ -69,6 +69,18 @@ enum TersoTheme {
             : UIColor(red: 250/255, green: 249/255, blue: 246/255, alpha: 1) // #FAF9F6
     }
 
+    static let uiConversationTopCard = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 22/255, green: 23/255, blue: 26/255, alpha: 1)    // #16171A deeper graphite
+            : UIColor(red: 247/255, green: 245/255, blue: 240/255, alpha: 1) // #F7F5F0 warm paper
+    }
+
+    static let uiConversationBottomCard = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 21/255, green: 34/255, blue: 39/255, alpha: 1)    // #152227 subtle teal-tinted elevated dark
+            : UIColor(red: 255/255, green: 255/255, blue: 255/255, alpha: 1) // crisp pure white
+    }
+
     static let uiEngineAppleAI = UIColor { traits in
         traits.userInterfaceStyle == .dark
             ? UIColor(red: 142/255, green: 125/255, blue: 255/255, alpha: 1)
