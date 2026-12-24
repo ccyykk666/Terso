@@ -23,6 +23,7 @@ final class LocalizedTextView: UITextView {
             placeholderLabel.text = placeholderText
             accessibilityLabel = placeholderText
             updatePlaceholderVisibility()
+            invalidateIntrinsicContentSize()
         }
     }
 
@@ -37,9 +38,12 @@ final class LocalizedTextView: UITextView {
 
     var onActiveKeyboardModeChange: ((String?) -> Void)?
 
+    private var lastMeasuredWidth: CGFloat = 0
+
     private let placeholderLabel: UILabel = {
         let label = UILabel()
         label.numberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
         label.textColor = .tertiaryLabel
         label.translatesAutoresizingMaskIntoConstraints = false
         label.isUserInteractionEnabled = false
@@ -58,6 +62,7 @@ final class LocalizedTextView: UITextView {
 
     private func setupAppearance() {
         backgroundColor = .clear
+        clipsToBounds = true
         textColor = .label
         tintColor = TersoTheme.uiCobalt
         textContainerInset = UIEdgeInsets(top: 2, left: 0, bottom: 2, right: 0)
@@ -66,11 +71,14 @@ final class LocalizedTextView: UITextView {
         isScrollEnabled = false
         returnKeyType = .default
 
+        // Pin placeholderLabel to `frameLayoutGuide` (not `self` / `contentLayoutGuide`)
+        // so it strictly wraps inside the visible viewport width and never overflows a bubble.
         addSubview(placeholderLabel)
         NSLayoutConstraint.activate([
-            placeholderLabel.topAnchor.constraint(equalTo: topAnchor, constant: 2),
-            placeholderLabel.leadingAnchor.constraint(equalTo: leadingAnchor),
-            placeholderLabel.trailingAnchor.constraint(equalTo: trailingAnchor),
+            placeholderLabel.topAnchor.constraint(equalTo: frameLayoutGuide.topAnchor, constant: 2),
+            placeholderLabel.leadingAnchor.constraint(equalTo: frameLayoutGuide.leadingAnchor),
+            placeholderLabel.trailingAnchor.constraint(equalTo: frameLayoutGuide.trailingAnchor),
+            placeholderLabel.bottomAnchor.constraint(lessThanOrEqualTo: frameLayoutGuide.bottomAnchor, constant: -2),
         ])
         placeholderLabel.font = font
         updatePlaceholderVisibility()
@@ -94,10 +102,20 @@ final class LocalizedTextView: UITextView {
         placeholderLabel.isHidden = !(text ?? "").isEmpty
     }
 
+    private func measuredContentHeight(forWidth width: CGFloat) -> CGFloat {
+        let safeWidth = max(40, width)
+        let textHeight = sizeThatFits(CGSize(width: safeWidth, height: .greatestFiniteMagnitude)).height
+        if (text ?? "").isEmpty && !placeholderText.isEmpty {
+            let phHeight = placeholderLabel.sizeThatFits(CGSize(width: safeWidth, height: .greatestFiniteMagnitude)).height + 4
+            return max(textHeight, phHeight)
+        }
+        return textHeight
+    }
+
     func updateScrollAndHeight() {
-        let targetWidth = bounds.width > 0 ? bounds.width : 300
-        let fitted = sizeThatFits(CGSize(width: targetWidth, height: .greatestFiniteMagnitude))
-        let needsScroll = fitted.height > maxHeight
+        let targetWidth = bounds.width > 0 ? bounds.width : (lastMeasuredWidth > 0 ? lastMeasuredWidth : 260)
+        let needed = measuredContentHeight(forWidth: targetWidth)
+        let needsScroll = needed > maxHeight
         if isScrollEnabled != needsScroll {
             isScrollEnabled = needsScroll
         }
@@ -108,8 +126,13 @@ final class LocalizedTextView: UITextView {
         super.layoutSubviews()
         let targetWidth = bounds.width
         if targetWidth > 0 {
-            let fitted = sizeThatFits(CGSize(width: targetWidth, height: .greatestFiniteMagnitude))
-            let needsScroll = fitted.height > maxHeight
+            let widthChanged = abs(targetWidth - lastMeasuredWidth) > 0.5
+            if widthChanged {
+                lastMeasuredWidth = targetWidth
+                invalidateIntrinsicContentSize()
+            }
+            let needed = measuredContentHeight(forWidth: targetWidth)
+            let needsScroll = needed > maxHeight
             if isScrollEnabled != needsScroll {
                 isScrollEnabled = needsScroll
             }
@@ -156,9 +179,9 @@ final class LocalizedTextView: UITextView {
     }
 
     override var intrinsicContentSize: CGSize {
-        let targetWidth = bounds.width > 0 ? bounds.width : 300
-        let fitted = sizeThatFits(CGSize(width: targetWidth, height: .greatestFiniteMagnitude))
-        let clamped = min(max(minHeight, fitted.height), maxHeight)
+        let targetWidth = bounds.width > 0 ? bounds.width : (lastMeasuredWidth > 0 ? lastMeasuredWidth : 260)
+        let needed = measuredContentHeight(forWidth: targetWidth)
+        let clamped = min(max(minHeight, needed), maxHeight)
         return CGSize(width: UIView.noIntrinsicMetric, height: clamped)
     }
 }

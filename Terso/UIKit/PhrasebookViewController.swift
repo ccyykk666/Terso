@@ -14,6 +14,7 @@ final class PhrasebookViewController: UIViewController {
     private let segmentedControl = UISegmentedControl(items: ["全部", "收藏"])
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<Int, UUID>!
+    private var emptyStateView: UIContentUnavailableView?
 
     private struct RowState: Equatable {
         let sourceText: String
@@ -46,7 +47,7 @@ final class PhrasebookViewController: UIViewController {
         view.backgroundColor = .systemGroupedBackground
 
         setupNavigation()
-        setupControlsAndCollection()
+        setupCollectionView()
         bindState()
     }
 
@@ -69,14 +70,14 @@ final class PhrasebookViewController: UIViewController {
         searchController.obscuresBackgroundDuringPresentation = false
         searchController.searchBar.placeholder = "搜索"
         navigationItem.searchController = searchController
-        navigationItem.hidesSearchBarWhenScrolling = false
+        // Collapse search bar & large title naturally when scrolling up.
+        navigationItem.hidesSearchBarWhenScrolling = true
         definesPresentationContext = true
     }
 
-    private func setupControlsAndCollection() {
+    private func setupCollectionView() {
         segmentedControl.selectedSegmentIndex = 0
         segmentedControl.addTarget(self, action: #selector(segmentChanged), for: .valueChanged)
-        segmentedControl.translatesAutoresizingMaskIntoConstraints = false
 
         var listConfig = UICollectionLayoutListConfiguration(appearance: .insetGrouped)
         listConfig.backgroundColor = .systemGroupedBackground
@@ -100,27 +101,38 @@ final class PhrasebookViewController: UIViewController {
             return UISwipeActionsConfiguration(actions: [fav])
         }
 
+        // Scrollable (non-pinned) segmented filter header inside the collection view
+        // so scrolling up smoothly collapses the large title, search bar, and segment control together.
         let layout = UICollectionViewCompositionalLayout { _, layoutEnvironment in
             let section = NSCollectionLayoutSection.list(using: listConfig, layoutEnvironment: layoutEnvironment)
-            section.contentInsets.top = 10
+            section.contentInsets.top = 4
+            let headerSize = NSCollectionLayoutSize(
+                widthDimension: .fractionalWidth(1.0),
+                heightDimension: .estimated(46)
+            )
+            let headerItem = NSCollectionLayoutBoundarySupplementaryItem(
+                layoutSize: headerSize,
+                elementKind: UICollectionView.elementKindSectionHeader,
+                alignment: .top
+            )
+            headerItem.pinToVisibleBounds = false
+            section.boundarySupplementaryItems = [headerItem]
             return section
         }
+
+        // Full-bleed root scroll view so UINavigationController automatically tracks scroll
+        // to collapse the large title and apply iOS 26 `.soft` top edge effect.
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
         collectionView.backgroundColor = .systemGroupedBackground
         collectionView.topEdgeEffect.style = .soft
+        collectionView.alwaysBounceVertical = true
         collectionView.delegate = self
         collectionView.keyboardDismissMode = .onDrag
         collectionView.translatesAutoresizingMaskIntoConstraints = false
-
-        view.addSubview(segmentedControl)
         view.addSubview(collectionView)
 
         NSLayoutConstraint.activate([
-            segmentedControl.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 2),
-            segmentedControl.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
-            segmentedControl.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
-
-            collectionView.topAnchor.constraint(equalTo: segmentedControl.bottomAnchor, constant: 2),
+            collectionView.topAnchor.constraint(equalTo: view.topAnchor),
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -157,8 +169,19 @@ final class PhrasebookViewController: UIViewController {
             .margins(.vertical, 12)
         }
 
+        let headerRegistration = UICollectionView.SupplementaryRegistration<HistorySegmentHeaderView>(
+            elementKind: UICollectionView.elementKindSectionHeader
+        ) { [weak self] headerView, _, _ in
+            guard let self else { return }
+            headerView.embed(self.segmentedControl)
+        }
+
         dataSource = UICollectionViewDiffableDataSource<Int, UUID>(collectionView: collectionView) { collectionView, indexPath, recordID in
             collectionView.dequeueConfiguredReusableCell(using: cellRegistration, for: indexPath, item: recordID)
+        }
+        dataSource.supplementaryViewProvider = { collectionView, kind, indexPath in
+            guard kind == UICollectionView.elementKindSectionHeader else { return nil }
+            return collectionView.dequeueConfiguredReusableSupplementary(using: headerRegistration, for: indexPath)
         }
     }
 
@@ -214,9 +237,10 @@ final class PhrasebookViewController: UIViewController {
         renderedRowStates = nextStates
 
         let membershipChanged = (newIDs != previousIDs)
+        // Always keep section 0 so the "全部 / 收藏" segmented header stays reachable even when empty.
         var snapshot = NSDiffableDataSourceSnapshot<Int, UUID>()
+        snapshot.appendSections([0])
         if !newIDs.isEmpty {
-            snapshot.appendSections([0])
             snapshot.appendItems(newIDs, toSection: 0)
             if !changedIDs.isEmpty {
                 snapshot.reconfigureItems(changedIDs)
@@ -229,7 +253,9 @@ final class PhrasebookViewController: UIViewController {
 
     private func updateEmptyState() {
         guard filteredRecords.isEmpty else {
-            contentUnavailableConfiguration = nil
+            emptyStateView?.removeFromSuperview()
+            emptyStateView = nil
+            collectionView.backgroundView = nil
             return
         }
 
@@ -253,7 +279,14 @@ final class PhrasebookViewController: UIViewController {
             config.image = UIImage(systemName: "clock")
             config.text = "暂无历史"
         }
-        contentUnavailableConfiguration = config
+
+        if let existing = emptyStateView {
+            existing.configuration = config
+        } else {
+            let unavailable = UIContentUnavailableView(configuration: config)
+            collectionView.backgroundView = unavailable
+            emptyStateView = unavailable
+        }
     }
 
     private func record(at indexPath: IndexPath) -> TranslationRecord? {
@@ -271,6 +304,22 @@ final class PhrasebookViewController: UIViewController {
     @objc private func segmentChanged() {
         selectedSegment = Segment(rawValue: segmentedControl.selectedSegmentIndex) ?? .history
         applyFilters()
+    }
+}
+
+private final class HistorySegmentHeaderView: UICollectionReusableView {
+    func embed(_ control: UISegmentedControl) {
+        if control.superview !== self {
+            control.removeFromSuperview()
+            control.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(control)
+            NSLayoutConstraint.activate([
+                control.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+                control.leadingAnchor.constraint(equalTo: leadingAnchor),
+                control.trailingAnchor.constraint(equalTo: trailingAnchor),
+                control.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+            ])
+        }
     }
 }
 

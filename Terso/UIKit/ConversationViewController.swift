@@ -5,8 +5,8 @@ import UIKit
 ///    with direct inline localized typing, top-left "显示方式" menu, top-right "..." menu,
 ///    and a single centered Apple-teal circular microphone button.
 /// 2. Face-to-Face (`面对面`, full-screen modal): hides nav & tab bars, opponent half rotated 180°
-///    with top-center teal mic + inverted bubble, hairline center divider + circular glass swap button,
-///    bottom user bubble + bottom-center teal mic, bottom-left "..." menu, bottom-right "×" exit.
+///    with top-center teal mic + inverted scrollable bubble, hairline center divider + circular glass swap button,
+///    bottom user scrollable bubble + bottom-center teal mic, bottom-left "..." menu, bottom-right "×" exit.
 final class ConversationViewController: UIViewController {
     private let appState: AppState
     private let observer = StateObserver()
@@ -17,6 +17,9 @@ final class ConversationViewController: UIViewController {
     private let bottomBubble = ConversationInputBubble(side: .bottom, alignment: .trailing)
     private let topBubble = ConversationInputBubble(side: .top, alignment: .leading)
     private let micButton = UIButton(type: .system)
+
+    private var scrollRestingBottom: NSLayoutConstraint!
+    private var scrollKeyboardBottom: NSLayoutConstraint!
 
     private var viewModeBarButton: UIBarButtonItem!
     private var moreBarButton: UIBarButtonItem!
@@ -109,6 +112,7 @@ final class ConversationViewController: UIViewController {
 
     private func setupLayout() {
         scrollView.backgroundColor = .clear
+        scrollView.clipsToBounds = true
         scrollView.topEdgeEffect.style = .soft
         scrollView.alwaysBounceVertical = true
         scrollView.keyboardDismissMode = .interactive
@@ -127,9 +131,10 @@ final class ConversationViewController: UIViewController {
 
         historyStack.axis = .vertical
         historyStack.spacing = 12
+        historyStack.isHidden = true
 
-        let rightWrap = wrapBubble(bottomBubble, alignment: .trailing)
-        let leftWrap = wrapBubble(topBubble, alignment: .leading)
+        let rightWrap = wrapInputBubble(bottomBubble, alignment: .trailing)
+        let leftWrap = wrapInputBubble(topBubble, alignment: .leading)
 
         contentStack.addArrangedSubview(topFlexibleSpacer)
         contentStack.addArrangedSubview(historyStack)
@@ -143,32 +148,37 @@ final class ConversationViewController: UIViewController {
         micButton.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(micButton)
 
-        let micRestingBottom = micButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16)
-        micRestingBottom.priority = .defaultHigh
+        scrollRestingBottom = scrollView.bottomAnchor.constraint(equalTo: micButton.topAnchor, constant: -16)
+        scrollKeyboardBottom = scrollView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -10)
+        scrollKeyboardBottom.isActive = false
+
+        let minContentHeight = contentStack.heightAnchor.constraint(
+            greaterThanOrEqualTo: scrollView.frameLayoutGuide.heightAnchor,
+            constant: -20
+        )
+        minContentHeight.priority = UILayoutPriority(999)
 
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: micButton.topAnchor, constant: -16),
+            scrollRestingBottom,
 
             contentStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 12),
             contentStack.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 16),
             contentStack.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -16),
             contentStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -8),
             contentStack.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -32),
-            contentStack.heightAnchor.constraint(greaterThanOrEqualTo: scrollView.frameLayoutGuide.heightAnchor, constant: -20),
+            minContentHeight,
 
             micButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             micButton.widthAnchor.constraint(equalToConstant: 64),
             micButton.heightAnchor.constraint(equalToConstant: 64),
-            micButton.bottomAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16),
-            micButton.bottomAnchor.constraint(lessThanOrEqualTo: view.keyboardLayoutGuide.topAnchor, constant: -12),
-            micRestingBottom,
+            micButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16),
         ])
     }
 
-    private func wrapBubble(_ bubble: UIView, alignment: BubbleHorizontalAlignment) -> UIView {
+    private func wrapInputBubble(_ bubble: UIView, alignment: BubbleHorizontalAlignment) -> UIView {
         let container = UIView()
         container.backgroundColor = .clear
         bubble.translatesAutoresizingMaskIntoConstraints = false
@@ -177,8 +187,29 @@ final class ConversationViewController: UIViewController {
         var constraints: [NSLayoutConstraint] = [
             bubble.topAnchor.constraint(equalTo: container.topAnchor),
             bubble.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            bubble.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, multiplier: 0.78),
-            bubble.widthAnchor.constraint(greaterThanOrEqualToConstant: 156),
+            bubble.widthAnchor.constraint(equalTo: container.widthAnchor, multiplier: 0.78),
+        ]
+        switch alignment {
+        case .leading:
+            constraints.append(bubble.leadingAnchor.constraint(equalTo: container.leadingAnchor))
+        case .trailing:
+            constraints.append(bubble.trailingAnchor.constraint(equalTo: container.trailingAnchor))
+        }
+        NSLayoutConstraint.activate(constraints)
+        return container
+    }
+
+    private func wrapHistoryBubble(_ bubble: UIView, alignment: BubbleHorizontalAlignment) -> UIView {
+        let container = UIView()
+        container.backgroundColor = .clear
+        bubble.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(bubble)
+
+        var constraints: [NSLayoutConstraint] = [
+            bubble.topAnchor.constraint(equalTo: container.topAnchor),
+            bubble.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            bubble.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, multiplier: 0.82),
+            bubble.widthAnchor.constraint(greaterThanOrEqualToConstant: 180),
         ]
         switch alignment {
         case .leading:
@@ -201,11 +232,19 @@ final class ConversationViewController: UIViewController {
         }
         bottomBubble.onEditingChanged = { [weak self] editing in
             if editing { self?.activeVoiceSide = .bottom }
-            self?.updateRightNavItem()
+            self?.updateEditingPresentation(focusedBubble: editing ? self?.bottomBubble : nil)
         }
         topBubble.onEditingChanged = { [weak self] editing in
             if editing { self?.activeVoiceSide = .top }
-            self?.updateRightNavItem()
+            self?.updateEditingPresentation(focusedBubble: editing ? self?.topBubble : nil)
+        }
+        bottomBubble.onHeightChanged = { [weak self] in
+            guard let self, self.bottomBubble.isEditingText else { return }
+            self.scrollBubbleIntoView(self.bottomBubble)
+        }
+        topBubble.onHeightChanged = { [weak self] in
+            guard let self, self.topBubble.isEditingText else { return }
+            self.scrollBubbleIntoView(self.topBubble)
         }
     }
 
@@ -213,6 +252,30 @@ final class ConversationViewController: UIViewController {
         observer.start { [weak self] in
             self?.syncUI()
         }
+    }
+
+    private func updateEditingPresentation(focusedBubble: UIView?) {
+        let editing = bottomBubble.isEditingText || topBubble.isEditingText
+        updateRightNavItem()
+
+        scrollRestingBottom.isActive = !editing
+        scrollKeyboardBottom.isActive = editing
+        micButton.isUserInteractionEnabled = !editing
+
+        UIView.animate(withDuration: 0.24, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
+            self.micButton.alpha = editing ? 0 : 1
+            self.view.layoutIfNeeded()
+        } completion: { _ in
+            if let focusedBubble, editing {
+                self.scrollBubbleIntoView(focusedBubble)
+            }
+        }
+    }
+
+    private func scrollBubbleIntoView(_ bubble: UIView) {
+        view.layoutIfNeeded()
+        let rect = bubble.convert(bubble.bounds, to: scrollView).insetBy(dx: 0, dy: -8)
+        scrollView.scrollRectToVisible(rect, animated: !UIAccessibility.isReduceMotionEnabled)
     }
 
     private func updateRightNavItem() {
@@ -262,6 +325,7 @@ final class ConversationViewController: UIViewController {
             historyStack.removeArrangedSubview($0)
             $0.removeFromSuperview()
         }
+        historyStack.isHidden = turns.isEmpty
 
         for turn in turns {
             let align: BubbleHorizontalAlignment = (turn.side == .bottom) ? .trailing : .leading
@@ -284,12 +348,13 @@ final class ConversationViewController: UIViewController {
                     )
                 }
             )
-            historyStack.addArrangedSubview(wrapBubble(bubble, alignment: align))
+            historyStack.addArrangedSubview(wrapHistoryBubble(bubble, alignment: align))
         }
 
         if countIncreased {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.view.layoutIfNeeded()
                 let maxY = max(0, self.scrollView.contentSize.height - self.scrollView.bounds.height)
                 self.scrollView.setContentOffset(CGPoint(x: 0, y: maxY), animated: !UIAccessibility.isReduceMotionEnabled)
             }
@@ -354,7 +419,10 @@ final class FaceToFaceConversationViewController: UIViewController {
 
     private let topContainer = UIView()
     private let topHalfView = UIView()
+    private let topScrollView = UIScrollView()
+
     private let bottomHalfView = UIView()
+    private let bottomScrollView = UIScrollView()
 
     private let topMicButton = UIButton(type: .system)
     private let bottomMicButton = UIButton(type: .system)
@@ -365,6 +433,12 @@ final class FaceToFaceConversationViewController: UIViewController {
     private let swapButton = UIButton(type: .system)
     private let moreButton = UIButton(type: .system)
     private let closeButton = UIButton(type: .system)
+    private let doneEditingButton = UIButton(type: .system)
+
+    private var bottomScrollRestingBottom: NSLayoutConstraint!
+    private var bottomScrollKeyboardBottom: NSLayoutConstraint!
+    private var bottomHalfRestingTop: NSLayoutConstraint!
+    private var bottomHalfEditingTop: NSLayoutConstraint!
 
     private var isOpponentInverted = true
 
@@ -388,15 +462,19 @@ final class FaceToFaceConversationViewController: UIViewController {
     }
 
     private func setupLayout() {
+        // Hard clip each half so text can NEVER bleed across centerLine or into swapButton.
         topContainer.backgroundColor = .clear
+        topContainer.clipsToBounds = true
         topContainer.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(topContainer)
 
         topHalfView.backgroundColor = .clear
+        topHalfView.clipsToBounds = true
         topHalfView.translatesAutoresizingMaskIntoConstraints = false
         topContainer.addSubview(topHalfView)
 
         bottomHalfView.backgroundColor = .clear
+        bottomHalfView.clipsToBounds = true
         bottomHalfView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(bottomHalfView)
 
@@ -409,29 +487,29 @@ final class FaceToFaceConversationViewController: UIViewController {
         swapConfig.image = UIImage(systemName: "arrow.up.arrow.down")
         swapConfig.baseForegroundColor = .label
         swapButton.configuration = swapConfig
-        swapButton.accessibilityLabel = "互换方向与语言"
+        swapButton.accessibilityLabel = "互换语言"
         swapButton.accessibilityIdentifier = "terso.flipTopButton"
         swapButton.addTarget(self, action: #selector(swapOrFlipTapped), for: .touchUpInside)
         swapButton.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(swapButton)
 
-        // Top half (rotated 180° for opponent): bubble toward middle-right (top-left on screen), mic at outer edge (top-center on screen).
-        topBubble.translatesAutoresizingMaskIntoConstraints = false
-        topHalfView.addSubview(topBubble)
+        // Top half (rotated 180° for opponent): own clipped scrollView + topMicButton
         configureCircularTealMicButton(topMicButton, isRecording: false)
         topMicButton.accessibilityLabel = "对方说话"
         topMicButton.addTarget(self, action: #selector(topMicTapped), for: .touchUpInside)
         topMicButton.translatesAutoresizingMaskIntoConstraints = false
         topHalfView.addSubview(topMicButton)
 
-        // Bottom half (upright for user): bubble right-aligned, mic bottom-center, "..." bottom-left, "×" bottom-right.
-        bottomBubble.translatesAutoresizingMaskIntoConstraints = false
-        bottomHalfView.addSubview(bottomBubble)
+        setupHalfScrollView(topScrollView, in: topHalfView, holding: topBubble)
+
+        // Bottom half (upright for user): own clipped scrollView + bottomMicButton + "..." + "×"
         configureCircularTealMicButton(bottomMicButton, isRecording: false)
         bottomMicButton.accessibilityLabel = "我方说话"
         bottomMicButton.addTarget(self, action: #selector(bottomMicTapped), for: .touchUpInside)
         bottomMicButton.translatesAutoresizingMaskIntoConstraints = false
         bottomHalfView.addSubview(bottomMicButton)
+
+        setupHalfScrollView(bottomScrollView, in: bottomHalfView, holding: bottomBubble)
 
         var moreConfig = UIButton.Configuration.glass()
         moreConfig.cornerStyle = .capsule
@@ -452,6 +530,27 @@ final class FaceToFaceConversationViewController: UIViewController {
         closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
         closeButton.translatesAutoresizingMaskIntoConstraints = false
         bottomHalfView.addSubview(closeButton)
+
+        var doneCfg = UIButton.Configuration.prominentGlass()
+        doneCfg.cornerStyle = .capsule
+        doneCfg.title = "完成"
+        doneCfg.baseBackgroundColor = TersoTheme.uiConversationTeal
+        doneCfg.baseForegroundColor = .white
+        doneCfg.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 14, bottom: 7, trailing: 14)
+        doneEditingButton.configuration = doneCfg
+        doneEditingButton.alpha = 0
+        doneEditingButton.isUserInteractionEnabled = false
+        doneEditingButton.addTarget(self, action: #selector(dismissKeyboardTapped), for: .touchUpInside)
+        doneEditingButton.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(doneEditingButton)
+
+        bottomHalfRestingTop = bottomHalfView.topAnchor.constraint(equalTo: centerLine.bottomAnchor)
+        bottomHalfEditingTop = bottomHalfView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 48)
+        bottomHalfEditingTop.isActive = false
+
+        bottomScrollRestingBottom = bottomScrollView.bottomAnchor.constraint(equalTo: bottomMicButton.topAnchor, constant: -16)
+        bottomScrollKeyboardBottom = bottomScrollView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -10)
+        bottomScrollKeyboardBottom.isActive = false
 
         NSLayoutConstraint.activate([
             centerLine.centerYAnchor.constraint(equalTo: view.centerYAnchor),
@@ -474,44 +573,85 @@ final class FaceToFaceConversationViewController: UIViewController {
             topHalfView.widthAnchor.constraint(equalTo: topContainer.widthAnchor),
             topHalfView.heightAnchor.constraint(equalTo: topContainer.heightAnchor),
 
-            bottomHalfView.topAnchor.constraint(equalTo: centerLine.bottomAnchor),
+            bottomHalfRestingTop,
             bottomHalfView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             bottomHalfView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bottomHalfView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+            bottomHalfView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            // Inside topHalfView (upright coordinates before 180° rotation: bottom = top edge of screen!)
+            // Inside topHalfView (upright coordinates before 180° rotation: bottom = top edge of screen)
             topMicButton.centerXAnchor.constraint(equalTo: topHalfView.centerXAnchor),
-            topMicButton.bottomAnchor.constraint(equalTo: topHalfView.bottomAnchor, constant: -16),
+            topMicButton.bottomAnchor.constraint(equalTo: topHalfView.bottomAnchor, constant: -14),
             topMicButton.widthAnchor.constraint(equalToConstant: 64),
             topMicButton.heightAnchor.constraint(equalToConstant: 64),
 
-            topBubble.trailingAnchor.constraint(equalTo: topHalfView.trailingAnchor, constant: -18),
-            topBubble.bottomAnchor.constraint(equalTo: topMicButton.topAnchor, constant: -24),
-            topBubble.widthAnchor.constraint(lessThanOrEqualTo: topHalfView.widthAnchor, multiplier: 0.78),
-            topBubble.widthAnchor.constraint(greaterThanOrEqualToConstant: 170),
-            topBubble.topAnchor.constraint(greaterThanOrEqualTo: topHalfView.topAnchor, constant: 28),
+            // 32pt clearance from topHalfView.topAnchor guarantees zero overlap with the 44pt center swapButton
+            topScrollView.topAnchor.constraint(equalTo: topHalfView.topAnchor, constant: 32),
+            topScrollView.leadingAnchor.constraint(equalTo: topHalfView.leadingAnchor),
+            topScrollView.trailingAnchor.constraint(equalTo: topHalfView.trailingAnchor),
+            topScrollView.bottomAnchor.constraint(equalTo: topMicButton.topAnchor, constant: -16),
 
             // Inside bottomHalfView
             bottomMicButton.centerXAnchor.constraint(equalTo: bottomHalfView.centerXAnchor),
-            bottomMicButton.bottomAnchor.constraint(equalTo: bottomHalfView.safeAreaLayoutGuide.bottomAnchor, constant: -16),
+            bottomMicButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16),
             bottomMicButton.widthAnchor.constraint(equalToConstant: 64),
             bottomMicButton.heightAnchor.constraint(equalToConstant: 64),
 
-            bottomBubble.trailingAnchor.constraint(equalTo: bottomHalfView.trailingAnchor, constant: -18),
-            bottomBubble.bottomAnchor.constraint(equalTo: bottomMicButton.topAnchor, constant: -24),
-            bottomBubble.widthAnchor.constraint(lessThanOrEqualTo: bottomHalfView.widthAnchor, multiplier: 0.78),
-            bottomBubble.widthAnchor.constraint(greaterThanOrEqualToConstant: 170),
-            bottomBubble.topAnchor.constraint(greaterThanOrEqualTo: bottomHalfView.topAnchor, constant: 28),
+            bottomScrollView.topAnchor.constraint(equalTo: bottomHalfView.topAnchor, constant: 32),
+            bottomScrollView.leadingAnchor.constraint(equalTo: bottomHalfView.leadingAnchor),
+            bottomScrollView.trailingAnchor.constraint(equalTo: bottomHalfView.trailingAnchor),
+            bottomScrollRestingBottom,
 
+            // Vertically centered on the same axis as bottomMicButton
             moreButton.leadingAnchor.constraint(equalTo: bottomHalfView.leadingAnchor, constant: 24),
-            moreButton.bottomAnchor.constraint(equalTo: bottomHalfView.safeAreaLayoutGuide.bottomAnchor, constant: -10),
+            moreButton.centerYAnchor.constraint(equalTo: bottomMicButton.centerYAnchor),
             moreButton.widthAnchor.constraint(equalToConstant: 44),
             moreButton.heightAnchor.constraint(equalToConstant: 44),
 
             closeButton.trailingAnchor.constraint(equalTo: bottomHalfView.trailingAnchor, constant: -24),
-            closeButton.bottomAnchor.constraint(equalTo: bottomHalfView.safeAreaLayoutGuide.bottomAnchor, constant: -10),
+            closeButton.centerYAnchor.constraint(equalTo: bottomMicButton.centerYAnchor),
             closeButton.widthAnchor.constraint(equalToConstant: 44),
             closeButton.heightAnchor.constraint(equalToConstant: 44),
+
+            doneEditingButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            doneEditingButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -18),
+        ])
+    }
+
+    private func setupHalfScrollView(_ scrollView: UIScrollView, in container: UIView, holding bubble: UIView) {
+        scrollView.backgroundColor = .clear
+        scrollView.clipsToBounds = true
+        scrollView.alwaysBounceVertical = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.keyboardDismissMode = .interactive
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(scrollView)
+
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.alignment = .trailing
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.addSubview(stack)
+
+        let flexSpacer = UIView()
+        flexSpacer.backgroundColor = .clear
+        flexSpacer.setContentHuggingPriority(.fittingSizeLevel, for: .vertical)
+        flexSpacer.setContentCompressionResistancePriority(.fittingSizeLevel, for: .vertical)
+
+        stack.addArrangedSubview(flexSpacer)
+        stack.addArrangedSubview(bubble)
+
+        let minHeight = stack.heightAnchor.constraint(greaterThanOrEqualTo: scrollView.frameLayoutGuide.heightAnchor, constant: -8)
+        minHeight.priority = UILayoutPriority(999)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 4),
+            stack.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 18),
+            stack.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -18),
+            stack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -4),
+            stack.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor, constant: -36),
+            minHeight,
+
+            bubble.widthAnchor.constraint(equalTo: stack.widthAnchor, multiplier: 0.78),
         ])
     }
 
@@ -527,6 +667,40 @@ final class FaceToFaceConversationViewController: UIViewController {
         }
         bottomBubble.onSpeak = { [weak self] in
             self?.speak(side: .bottom)
+        }
+        topBubble.onEditingChanged = { [weak self] _ in
+            self?.updateKeyboardPresentation()
+        }
+        bottomBubble.onEditingChanged = { [weak self] _ in
+            self?.updateKeyboardPresentation()
+        }
+    }
+
+    private func updateKeyboardPresentation() {
+        let editingBottom = bottomBubble.isEditingText
+        let editingTop = topBubble.isEditingText
+        let anyEditing = editingBottom || editingTop
+
+        bottomHalfRestingTop.isActive = !editingBottom
+        bottomHalfEditingTop.isActive = editingBottom
+        bottomScrollRestingBottom.isActive = !editingBottom
+        bottomScrollKeyboardBottom.isActive = editingBottom
+
+        doneEditingButton.isUserInteractionEnabled = anyEditing
+        bottomMicButton.isUserInteractionEnabled = !anyEditing
+        moreButton.isUserInteractionEnabled = !anyEditing
+        closeButton.isUserInteractionEnabled = !anyEditing
+        swapButton.isUserInteractionEnabled = !anyEditing
+
+        UIView.animate(withDuration: 0.24, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
+            self.doneEditingButton.alpha = anyEditing ? 1 : 0
+            self.bottomMicButton.alpha = anyEditing ? 0 : 1
+            self.moreButton.alpha = anyEditing ? 0 : 1
+            self.closeButton.alpha = anyEditing ? 0 : 1
+            self.centerLine.alpha = editingBottom ? 0 : 1
+            self.swapButton.alpha = editingBottom ? 0 : 1
+            self.topContainer.alpha = editingBottom ? 0.08 : 1
+            self.view.layoutIfNeeded()
         }
     }
 
@@ -628,6 +802,10 @@ final class FaceToFaceConversationViewController: UIViewController {
         appState.bottomLanguage = oldTop
     }
 
+    @objc private func dismissKeyboardTapped() {
+        view.endEditing(true)
+    }
+
     @objc private func topMicTapped() { toggleMic(side: .top) }
     @objc private func bottomMicTapped() { toggleMic(side: .bottom) }
 
@@ -678,12 +856,28 @@ private func configureCircularTealMicButton(_ button: UIButton, isRecording: Boo
 private class SpeechBubbleContainerView: UIView {
     private let alignment: BubbleHorizontalAlignment
     private let shapeLayer = CAShapeLayer()
+    private let maskShapeLayer = CAShapeLayer()
+    let bubbleContentView = UIView()
 
     init(alignment: BubbleHorizontalAlignment) {
         self.alignment = alignment
         super.init(frame: .zero)
         backgroundColor = .clear
         layer.insertSublayer(shapeLayer, at: 0)
+
+        // Strict bubble-shaped clip container guarantees NO text or control can ever bleed outside.
+        bubbleContentView.backgroundColor = .clear
+        bubbleContentView.clipsToBounds = true
+        bubbleContentView.layer.mask = maskShapeLayer
+        bubbleContentView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(bubbleContentView)
+        NSLayoutConstraint.activate([
+            bubbleContentView.topAnchor.constraint(equalTo: topAnchor),
+            bubbleContentView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            bubbleContentView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            bubbleContentView.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
         applyColors()
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (v: SpeechBubbleContainerView, _) in
             v.applyColors()
@@ -697,8 +891,11 @@ private class SpeechBubbleContainerView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        let cgPath = makeBubblePath(in: bounds).cgPath
         shapeLayer.frame = bounds
-        shapeLayer.path = makeBubblePath(in: bounds).cgPath
+        shapeLayer.path = cgPath
+        maskShapeLayer.frame = bounds
+        maskShapeLayer.path = cgPath
     }
 
     private func applyColors() {
@@ -715,8 +912,9 @@ private class SpeechBubbleContainerView: UIView {
 
     /// Crisp Apple Translate rounded speech bubble with a subtle tail corner on the speaker's side.
     private func makeBubblePath(in rect: CGRect) -> UIBezierPath {
-        let r: CGFloat = 20
-        let tailR: CGFloat = 5
+        guard rect.width > 2, rect.height > 2 else { return UIBezierPath(rect: rect) }
+        let r = min(20, rect.width / 2, rect.height / 2)
+        let tailR = min(5, r)
         let path = UIBezierPath()
         let minX = rect.minX, maxX = rect.maxX, minY = rect.minY, maxY = rect.maxY
         let blR = (alignment == .leading) ? tailR : r
@@ -742,6 +940,7 @@ private final class ConversationInputBubble: SpeechBubbleContainerView, UITextVi
 
     var onSubmitText: ((String) -> Void)?
     var onEditingChanged: ((Bool) -> Void)?
+    var onHeightChanged: (() -> Void)?
     var isEditingText: Bool { inputTextView.isFirstResponder }
 
     init(side: ConversationTurn.SpeakerSide, alignment: BubbleHorizontalAlignment) {
@@ -750,7 +949,13 @@ private final class ConversationInputBubble: SpeechBubbleContainerView, UITextVi
         var langConfig = UIButton.Configuration.plain()
         langConfig.titleLineBreakMode = .byTruncatingTail
         langConfig.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)
-        langConfig.baseForegroundColor = .label
+        langConfig.baseForegroundColor = .secondaryLabel
+        langConfig.image = UIImage(
+            systemName: "chevron.up.chevron.down",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+        )
+        langConfig.imagePlacement = .trailing
+        langConfig.imagePadding = 4
         langConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var out = incoming
             out.font = .systemFont(ofSize: 15, weight: .medium)
@@ -760,12 +965,13 @@ private final class ConversationInputBubble: SpeechBubbleContainerView, UITextVi
         languageButton.showsMenuAsPrimaryAction = true
         languageButton.changesSelectionAsPrimaryAction = true
         languageButton.contentHorizontalAlignment = .leading
+        languageButton.setContentCompressionResistancePriority(.required, for: .vertical)
         languageButton.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(languageButton)
+        bubbleContentView.addSubview(languageButton)
 
         inputTextView.delegate = self
         inputTextView.backgroundColor = .clear
-        inputTextView.font = .systemFont(ofSize: 22, weight: .semibold)
+        inputTextView.font = .systemFont(ofSize: 21, weight: .semibold)
         inputTextView.textColor = .label
         inputTextView.tintColor = TersoTheme.uiConversationTeal
         inputTextView.placeholderColor = .tertiaryLabel
@@ -774,21 +980,21 @@ private final class ConversationInputBubble: SpeechBubbleContainerView, UITextVi
         inputTextView.maxHeight = 110
         inputTextView.accessibilityIdentifier = (side == .top) ? "terso.convTopInput" : "terso.convBottomInput"
         inputTextView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(inputTextView)
+        bubbleContentView.addSubview(inputTextView)
 
         let tapFocus = UITapGestureRecognizer(target: self, action: #selector(focusTapped))
         tapFocus.cancelsTouchesInView = false
-        addGestureRecognizer(tapFocus)
+        bubbleContentView.addGestureRecognizer(tapFocus)
 
         NSLayoutConstraint.activate([
-            languageButton.topAnchor.constraint(equalTo: topAnchor, constant: 14),
-            languageButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            languageButton.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
+            languageButton.topAnchor.constraint(equalTo: bubbleContentView.topAnchor, constant: 14),
+            languageButton.leadingAnchor.constraint(equalTo: bubbleContentView.leadingAnchor, constant: 16),
+            languageButton.trailingAnchor.constraint(lessThanOrEqualTo: bubbleContentView.trailingAnchor, constant: -16),
 
             inputTextView.topAnchor.constraint(equalTo: languageButton.bottomAnchor, constant: 6),
-            inputTextView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            inputTextView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            inputTextView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
+            inputTextView.leadingAnchor.constraint(equalTo: bubbleContentView.leadingAnchor, constant: 16),
+            inputTextView.trailingAnchor.constraint(equalTo: bubbleContentView.trailingAnchor, constant: -16),
+            inputTextView.bottomAnchor.constraint(equalTo: bubbleContentView.bottomAnchor, constant: -14),
         ])
     }
 
@@ -806,6 +1012,7 @@ private final class ConversationInputBubble: SpeechBubbleContainerView, UITextVi
 
     func update(language: TranslationLanguage, autoSwitchKeyboard: Bool, menu: UIMenu) {
         languageButton.menu = menu
+        languageButton.configuration?.title = language.displayName
         inputTextView.autoSwitchKeyboardEnabled = autoSwitchKeyboard
         inputTextView.locale = autoSwitchKeyboard ? language.locale : nil
         inputTextView.placeholderText = language.inputPlaceholder
@@ -829,6 +1036,7 @@ private final class ConversationInputBubble: SpeechBubbleContainerView, UITextVi
     func textViewDidChange(_ textView: UITextView) {
         inputTextView.updatePlaceholderVisibility()
         inputTextView.updateScrollAndHeight()
+        onHeightChanged?()
     }
 
     func textViewDidBeginEditing(_ textView: UITextView) { onEditingChanged?(true) }
@@ -849,20 +1057,30 @@ private final class ConversationHistoryBubble: SpeechBubbleContainerView {
 
         let sourceLabel = UILabel()
         sourceLabel.text = sourceText
-        sourceLabel.font = .systemFont(ofSize: 16, weight: .medium)
+        sourceLabel.font = .systemFont(ofSize: 15, weight: .medium)
         sourceLabel.textColor = .secondaryLabel
         sourceLabel.numberOfLines = 0
+        sourceLabel.lineBreakMode = .byWordWrapping
+        sourceLabel.setContentCompressionResistancePriority(.required, for: .vertical)
 
         let translatedLabel = UILabel()
         translatedLabel.text = translatedText
-        translatedLabel.font = .systemFont(ofSize: 20, weight: .semibold)
+        translatedLabel.font = .systemFont(ofSize: 19, weight: .semibold)
         translatedLabel.textColor = .label
         translatedLabel.numberOfLines = 0
+        translatedLabel.lineBreakMode = .byWordWrapping
+        translatedLabel.setContentCompressionResistancePriority(.required, for: .vertical)
 
         let metaLabel = UILabel()
         metaLabel.text = "\(sourceLanguageName) → \(targetLanguageName)"
         metaLabel.font = .preferredFont(forTextStyle: .caption2)
         metaLabel.textColor = .tertiaryLabel
+        metaLabel.lineBreakMode = .byTruncatingTail
+        metaLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let spacer = UIView()
+        spacer.setContentHuggingPriority(.fittingSizeLevel, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.fittingSizeLevel, for: .horizontal)
 
         var speakCfg = UIButton.Configuration.plain()
         speakCfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 2)
@@ -871,23 +1089,25 @@ private final class ConversationHistoryBubble: SpeechBubbleContainerView {
         speakCfg.baseForegroundColor = isSpeaking ? TersoTheme.uiConversationTeal : .secondaryLabel
         let speakBtn = UIButton(configuration: speakCfg)
         speakBtn.accessibilityLabel = isSpeaking ? "停止朗读" : "朗读"
+        speakBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         speakBtn.addAction(UIAction { _ in onSpeak() }, for: .primaryActionTriggered)
 
-        let footerRow = UIStackView(arrangedSubviews: [metaLabel, UIView(), speakBtn])
+        let footerRow = UIStackView(arrangedSubviews: [metaLabel, spacer, speakBtn])
         footerRow.axis = .horizontal
         footerRow.alignment = .center
+        footerRow.spacing = 6
 
         let stack = UIStackView(arrangedSubviews: [sourceLabel, translatedLabel, footerRow])
         stack.axis = .vertical
-        stack.spacing = 4
+        stack.spacing = 5
         stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
+        bubbleContentView.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 12),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
+            stack.topAnchor.constraint(equalTo: bubbleContentView.topAnchor, constant: 12),
+            stack.leadingAnchor.constraint(equalTo: bubbleContentView.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: bubbleContentView.trailingAnchor, constant: -14),
+            stack.bottomAnchor.constraint(equalTo: bubbleContentView.bottomAnchor, constant: -10),
         ])
     }
 }
@@ -897,10 +1117,13 @@ private final class FaceToFaceBubble: SpeechBubbleContainerView, UITextViewDeleg
     private let languageButton = UIButton(configuration: .plain())
     private let speakButton = UIButton(configuration: .plain())
     private let transcriptLabel = UILabel()
+    private let inputDivider = UIView()
     private let inputTextView = LocalizedTextView()
 
     var onSubmitText: ((String) -> Void)?
     var onSpeak: (() -> Void)?
+    var onEditingChanged: ((Bool) -> Void)?
+    var isEditingText: Bool { inputTextView.isFirstResponder }
 
     init(side: ConversationTurn.SpeakerSide, alignment: BubbleHorizontalAlignment) {
         self.side = side
@@ -909,7 +1132,13 @@ private final class FaceToFaceBubble: SpeechBubbleContainerView, UITextViewDeleg
         var langConfig = UIButton.Configuration.plain()
         langConfig.titleLineBreakMode = .byTruncatingTail
         langConfig.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)
-        langConfig.baseForegroundColor = .label
+        langConfig.baseForegroundColor = .secondaryLabel
+        langConfig.image = UIImage(
+            systemName: "chevron.up.chevron.down",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+        )
+        langConfig.imagePlacement = .trailing
+        langConfig.imagePadding = 4
         langConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var out = incoming
             out.font = .systemFont(ofSize: 15, weight: .medium)
@@ -918,6 +1147,12 @@ private final class FaceToFaceBubble: SpeechBubbleContainerView, UITextViewDeleg
         languageButton.configuration = langConfig
         languageButton.showsMenuAsPrimaryAction = true
         languageButton.changesSelectionAsPrimaryAction = true
+        languageButton.contentHorizontalAlignment = .leading
+        languageButton.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+
+        let headerSpacer = UIView()
+        headerSpacer.setContentHuggingPriority(.fittingSizeLevel, for: .horizontal)
+        headerSpacer.setContentCompressionResistancePriority(.fittingSizeLevel, for: .horizontal)
 
         var speakCfg = UIButton.Configuration.plain()
         speakCfg.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 0)
@@ -925,42 +1160,50 @@ private final class FaceToFaceBubble: SpeechBubbleContainerView, UITextViewDeleg
         speakCfg.image = UIImage(systemName: "speaker.wave.2")
         speakButton.configuration = speakCfg
         speakButton.isHidden = true
+        speakButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         speakButton.addAction(UIAction { [weak self] _ in self?.onSpeak?() }, for: .primaryActionTriggered)
 
-        let header = UIStackView(arrangedSubviews: [languageButton, UIView(), speakButton])
+        let header = UIStackView(arrangedSubviews: [languageButton, headerSpacer, speakButton])
         header.axis = .horizontal
         header.alignment = .center
+        header.spacing = 6
 
-        transcriptLabel.font = .systemFont(ofSize: 22, weight: .semibold)
+        transcriptLabel.font = .systemFont(ofSize: 21, weight: .semibold)
         transcriptLabel.textColor = .label
-        transcriptLabel.numberOfLines = 4
+        transcriptLabel.numberOfLines = 0
+        transcriptLabel.lineBreakMode = .byWordWrapping
+        transcriptLabel.setContentCompressionResistancePriority(.required, for: .vertical)
         transcriptLabel.isHidden = true
+
+        inputDivider.backgroundColor = .separator.withAlphaComponent(0.35)
+        inputDivider.isHidden = true
+        inputDivider.heightAnchor.constraint(equalToConstant: 0.5).isActive = true
 
         inputTextView.delegate = self
         inputTextView.backgroundColor = .clear
-        inputTextView.font = .systemFont(ofSize: 21, weight: .semibold)
+        inputTextView.font = .systemFont(ofSize: 20, weight: .semibold)
         inputTextView.textColor = .label
         inputTextView.tintColor = TersoTheme.uiConversationTeal
         inputTextView.placeholderColor = .tertiaryLabel
         inputTextView.returnKeyType = .send
-        inputTextView.minHeight = 32
-        inputTextView.maxHeight = 96
+        inputTextView.minHeight = 30
+        inputTextView.maxHeight = 84
 
-        let stack = UIStackView(arrangedSubviews: [header, transcriptLabel, inputTextView])
+        let stack = UIStackView(arrangedSubviews: [header, transcriptLabel, inputDivider, inputTextView])
         stack.axis = .vertical
         stack.spacing = 6
         stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
+        bubbleContentView.addSubview(stack)
 
         let tapFocus = UITapGestureRecognizer(target: self, action: #selector(focusTapped))
         tapFocus.cancelsTouchesInView = false
-        addGestureRecognizer(tapFocus)
+        bubbleContentView.addGestureRecognizer(tapFocus)
 
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 14),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
+            stack.topAnchor.constraint(equalTo: bubbleContentView.topAnchor, constant: 14),
+            stack.leadingAnchor.constraint(equalTo: bubbleContentView.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: bubbleContentView.trailingAnchor, constant: -16),
+            stack.bottomAnchor.constraint(equalTo: bubbleContentView.bottomAnchor, constant: -14),
         ])
     }
 
@@ -985,6 +1228,7 @@ private final class FaceToFaceBubble: SpeechBubbleContainerView, UITextViewDeleg
         isSpeaking: Bool
     ) {
         languageButton.menu = menu
+        languageButton.configuration?.title = language.displayName
         inputTextView.autoSwitchKeyboardEnabled = autoSwitchKeyboard
         inputTextView.locale = autoSwitchKeyboard ? language.locale : nil
         inputTextView.placeholderText = language.inputPlaceholder
@@ -996,18 +1240,22 @@ private final class FaceToFaceBubble: SpeechBubbleContainerView, UITextViewDeleg
             transcriptLabel.text = "聆听中…"
             transcriptLabel.textColor = .systemRed
             transcriptLabel.isHidden = false
+            inputDivider.isHidden = false
             speakButton.isHidden = true
         } else if let turn {
             let translation = turn.isStreaming && turn.translatedText.isEmpty ? "翻译中…" : turn.translatedText
             let primary = (turn.side == side) ? turn.sourceText : translation
             transcriptLabel.text = primary
             transcriptLabel.textColor = .label
-            transcriptLabel.isHidden = primary.isEmpty
-            speakButton.isHidden = primary.isEmpty
+            let hasPrimary = !primary.isEmpty
+            transcriptLabel.isHidden = !hasPrimary
+            inputDivider.isHidden = !hasPrimary
+            speakButton.isHidden = !hasPrimary
             speakButton.configuration?.image = UIImage(systemName: isSpeaking ? "waveform" : "speaker.wave.2")
             speakButton.configuration?.baseForegroundColor = isSpeaking ? TersoTheme.uiConversationTeal : .secondaryLabel
         } else {
             transcriptLabel.isHidden = true
+            inputDivider.isHidden = true
             speakButton.isHidden = true
         }
     }
@@ -1028,4 +1276,7 @@ private final class FaceToFaceBubble: SpeechBubbleContainerView, UITextViewDeleg
         inputTextView.updatePlaceholderVisibility()
         inputTextView.updateScrollAndHeight()
     }
+
+    func textViewDidBeginEditing(_ textView: UITextView) { onEditingChanged?(true) }
+    func textViewDidEndEditing(_ textView: UITextView) { onEditingChanged?(false) }
 }
