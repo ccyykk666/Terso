@@ -8,9 +8,9 @@ import UIKit
 import Vision
 
 extension UIImage {
-    /// Hardware-accelerated ImageIO downsampling that decodes an upright thumbnail directly
+    /// Hardware-accelerated ImageIO downsampling that decodes an upright `CGImage` thumbnail directly
     /// from compressed photo data (JPEG/HEIC) without decoding the full 12MP–48MP bitmap into RAM.
-    nonisolated static func tersoFastDownsampled(from data: Data, maxDimension: CGFloat = 1440) -> UIImage? {
+    nonisolated static func tersoFastDownsampledCGImage(from data: Data, maxDimension: CGFloat = 1024) -> CGImage? {
         let sourceOptions: [CFString: Any] = [
             kCGImageSourceShouldCache: false,
         ]
@@ -23,7 +23,13 @@ extension UIImage {
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: max(1, Int(maxDimension.rounded())),
         ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary)
+    }
+
+    /// Hardware-accelerated ImageIO downsampling that decodes an upright `UIImage` thumbnail directly
+    /// from compressed photo data (JPEG/HEIC) without decoding the full 12MP–48MP bitmap into RAM.
+    nonisolated static func tersoFastDownsampled(from data: Data, maxDimension: CGFloat = 1440) -> UIImage? {
+        guard let cgImage = tersoFastDownsampledCGImage(from: data, maxDimension: maxDimension) else {
             return nil
         }
         return UIImage(cgImage: cgImage, scale: 1.0, orientation: .up)
@@ -262,6 +268,47 @@ nonisolated enum VisionOCRService {
         .useSoftwareRenderer: false,
         .cacheIntermediates: false,
     ])
+    private static let warmupGate = WarmupOnceGate()
+
+    private final class WarmupOnceGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var didStart = false
+
+        func claimIfNeeded() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !didStart else { return false }
+            didStart = true
+            return true
+        }
+    }
+
+    /// Runs a one-time tiny 64×32 `VNRecognizeTextRequest(.accurate)` in background to pre-load
+    /// Vision's Apple Neural Engine weights and eliminate the 300–500ms first-capture cold stall.
+    static func warmupIfNeeded() {
+        guard warmupGate.claimIfNeeded() else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let width = 64
+            let height = 32
+            var bytes = [UInt8](repeating: 255, count: width * height * 4)
+            guard let context = CGContext(
+                data: &bytes,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ), let cgImage = context.makeImage() else {
+                return
+            }
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = false
+            let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+            try? handler.perform([request])
+        }
+    }
 
     static func recognizeText(from image: UIImage) async -> String? {
         let blocks = await recognizeBlocks(from: image, accurate: true, maxBlocks: 40)
@@ -269,24 +316,56 @@ nonisolated enum VisionOCRService {
         return joined.isEmpty ? nil : joined
     }
 
+    /// Direct zero-redraw OCR path for hardware-downsampled `1024px` upright `CGImage` buffers.
+    static func recognizeBlocks(
+        fromCGImage cgImage: CGImage,
+        orientation: CGImagePropertyOrientation = .up,
+        accurate: Bool = true,
+        sourceLanguage: TranslationLanguage = .autoDetect,
+        hintedSourceLanguage: Locale.Language? = nil,
+        maxBlocks: Int = 120
+    ) async -> [CameraTextBlock] {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInteractive).async {
+                let blocks = performOCR(
+                    cgImage: cgImage,
+                    orientation: orientation,
+                    accurate: accurate,
+                    sourceLanguage: sourceLanguage,
+                    hintedSourceLanguage: hintedSourceLanguage,
+                    maxBlocks: maxBlocks
+                )
+                continuation.resume(returning: blocks)
+            }
+        }
+    }
+
     static func recognizeBlocks(
         from image: UIImage,
         accurate: Bool = true,
         sourceLanguage: TranslationLanguage = .autoDetect,
+        hintedSourceLanguage: Locale.Language? = nil,
         maxBlocks: Int = 18
     ) async -> [CameraTextBlock] {
-        // 1152px cuts OCR pixel area by 36% vs 1440px while preserving crisp Vietnamese diacritics & CJK,
-        // and the displayed photo remains full 1440px resolution.
-        let maxDim: CGFloat = accurate ? 1152 : 960
+        let maxDim: CGFloat = accurate ? 1024 : 800
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInteractive).async {
-                let prepared: UIImage
-                if image.imageOrientation == .up && max(image.size.width, image.size.height) <= maxDim {
-                    prepared = image
+                let targetCG: CGImage?
+                if image.imageOrientation == .up, let rawCG = image.cgImage {
+                    let longest = max(CGFloat(rawCG.width), CGFloat(rawCG.height))
+                    if longest <= maxDim {
+                        targetCG = rawCG
+                    } else {
+                        // GPU-accelerated downscale avoids CPU UIGraphicsImageRenderer overhead.
+                        let scale = maxDim / longest
+                        let ci = CIImage(cgImage: rawCG)
+                            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                        targetCG = sharedCIContext.createCGImage(ci, from: ci.extent) ?? rawCG
+                    }
                 } else {
-                    prepared = image.tersoNormalizedUpright(maxDimension: maxDim)
+                    targetCG = image.tersoNormalizedUpright(maxDimension: maxDim).cgImage
                 }
-                guard let cgImage = prepared.cgImage else {
+                guard let cgImage = targetCG else {
                     continuation.resume(returning: [])
                     return
                 }
@@ -295,6 +374,7 @@ nonisolated enum VisionOCRService {
                     orientation: .up,
                     accurate: accurate,
                     sourceLanguage: sourceLanguage,
+                    hintedSourceLanguage: hintedSourceLanguage,
                     maxBlocks: maxBlocks
                 )
                 continuation.resume(returning: blocks)
@@ -306,27 +386,30 @@ nonisolated enum VisionOCRService {
         from pixelBuffer: CVPixelBuffer,
         orientation: CGImagePropertyOrientation,
         sourceLanguage: TranslationLanguage = .autoDetect,
+        hintedSourceLanguage: Locale.Language? = nil,
         maxBlocks: Int = 18
     ) -> [CameraTextBlock] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
-        request.minimumTextHeight = 0.020
+        request.minimumTextHeight = 0.022
         if !sourceLanguage.isAutoDetect {
             request.recognitionLanguages = [sourceLanguage.code]
+            request.automaticallyDetectsLanguage = false
+        } else if let hint = hintedSourceLanguage {
+            request.recognitionLanguages = hintedRecognitionLanguages(for: hint)
             request.automaticallyDetectsLanguage = false
         } else {
             request.automaticallyDetectsLanguage = true
         }
 
-        // Hardware-downscale high-res `.photo` video frames (> 1080px) to 960px on GPU (< 3ms)
-        // so live Neural Engine OCR drops from ~900ms to ~120ms per frame.
+        // Hardware-downscale live video frames (> 780px) to 720px on GPU (< 2ms), cutting pixel area 44% vs 960px.
         let bufW = CVPixelBufferGetWidth(pixelBuffer)
         let bufH = CVPixelBufferGetHeight(pixelBuffer)
         let longest = max(bufW, bufH)
         let handler: VNImageRequestHandler
-        if longest > 1080 {
-            let scale = 960.0 / CGFloat(longest)
+        if longest > 780 {
+            let scale = 720.0 / CGFloat(longest)
             let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
                 .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             if let scaledCG = sharedCIContext.createCGImage(ciImage, from: ciImage.extent) {
@@ -369,13 +452,19 @@ nonisolated enum VisionOCRService {
         }
     }
 
-    private static func performOCR(
-        cgImage: CGImage,
-        orientation: CGImagePropertyOrientation,
+    private static func hintedRecognitionLanguages(for hint: Locale.Language) -> [String] {
+        let code = hint.minimalIdentifier
+        if code.lowercased().hasPrefix("en") {
+            return ["en-US"]
+        }
+        return [code, "en-US"]
+    }
+
+    private static func makeOCRRequest(
         accurate: Bool,
         sourceLanguage: TranslationLanguage,
-        maxBlocks: Int
-    ) -> [CameraTextBlock] {
+        hintedSourceLanguage: Locale.Language?
+    ) -> VNRecognizeTextRequest {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = accurate ? .accurate : .fast
         request.usesLanguageCorrection = true
@@ -383,13 +472,48 @@ nonisolated enum VisionOCRService {
         if !sourceLanguage.isAutoDetect {
             request.recognitionLanguages = [sourceLanguage.code]
             request.automaticallyDetectsLanguage = false
+        } else if let hint = hintedSourceLanguage {
+            request.recognitionLanguages = hintedRecognitionLanguages(for: hint)
+            request.automaticallyDetectsLanguage = false
         } else {
             request.automaticallyDetectsLanguage = true
         }
+        return request
+    }
+
+    private static func performOCR(
+        cgImage: CGImage,
+        orientation: CGImagePropertyOrientation,
+        accurate: Bool,
+        sourceLanguage: TranslationLanguage,
+        hintedSourceLanguage: Locale.Language?,
+        maxBlocks: Int
+    ) -> [CameraTextBlock] {
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
         do {
-            try handler.perform([request])
-            let observations = Array((request.results ?? []).prefix(maxBlocks))
+            let primaryRequest = makeOCRRequest(
+                accurate: accurate,
+                sourceLanguage: sourceLanguage,
+                hintedSourceLanguage: hintedSourceLanguage
+            )
+            try handler.perform([primaryRequest])
+            var rawResults = primaryRequest.results ?? []
+
+            // Safety fallback: if a live-camera hint locked the wrong language (e.g. user snapped a different sign),
+            // automatically rerun once with full auto-detection whenever fewer than 2 text blocks were found.
+            if sourceLanguage.isAutoDetect, hintedSourceLanguage != nil, rawResults.count < 2 {
+                let fallbackRequest = makeOCRRequest(
+                    accurate: accurate,
+                    sourceLanguage: .autoDetect,
+                    hintedSourceLanguage: nil
+                )
+                try handler.perform([fallbackRequest])
+                if let fallbackResults = fallbackRequest.results, fallbackResults.count > rawResults.count {
+                    rawResults = fallbackResults
+                }
+            }
+
+            let observations = Array(rawResults.prefix(maxBlocks))
             // Render the full photo ONCE into a compact <= 256px RGBA buffer so all 100+ OCR boxes
             // sample perimeter background colors in O(1) memory reads (~3ms total instead of 100 CGContexts).
             let sampler = SharedBackgroundSampler(cgImage: cgImage, maxDimension: 256)

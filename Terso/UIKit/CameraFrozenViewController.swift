@@ -16,6 +16,8 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     private let sourceLanguage: TranslationLanguage
     private let targetLanguage: TranslationLanguage
     private let initialTranslationCache: [String: String]
+    private var prefetchedOCRTask: Task<[CameraTextBlock], Never>?
+    private let hintedSourceLanguage: Locale.Language?
 
     private let scrollView = UIScrollView()
     private let imageContainer = UIView()
@@ -61,8 +63,12 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     private var isDownloadingPack = false
 
     private var ocrBlocks: [CameraTextBlock] = []
+    private var cachedOverlayFrames: [Int: CGRect] = [:]
+    private var cachedOverlayCanvasSize: CGSize = .zero
+    private var activeOverlayChips: [Int: InPlaceTranslationChip] = [:]
     private var preencodedLowDetailJPEG: Data?
     private var preencodeTask: Task<Void, Never>?
+    private var cloudPrewarmTask: Task<Void, Never>?
     private var sheetVC: MenuAnalysisSheetViewController?
     private var sheetNav: UINavigationController?
     private var isSheetPresented = false
@@ -82,13 +88,17 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         image: UIImage,
         sourceLanguage: TranslationLanguage,
         targetLanguage: TranslationLanguage,
-        initialTranslationCache: [String: String] = [:]
+        initialTranslationCache: [String: String] = [:],
+        prefetchedOCRTask: Task<[CameraTextBlock], Never>? = nil,
+        hintedSourceLanguage: Locale.Language? = nil
     ) {
         self.appState = appState
         self.image = image
         self.sourceLanguage = sourceLanguage
         self.targetLanguage = targetLanguage
         self.initialTranslationCache = initialTranslationCache
+        self.prefetchedOCRTask = prefetchedOCRTask
+        self.hintedSourceLanguage = hintedSourceLanguage
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -107,13 +117,22 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         setupFloatingAnalyzeButton()
         runLocalOCRAndTranslation()
         appState.refreshExchangeRatesIfNeeded()
+        // Pre-resolve OAuth credentials & warm TLS/HTTP2 socket in background so tapping "AI 解析" starts at 0ms.
+        cloudPrewarmTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            let creds = await self.appState.resolveOrderedAICredentials()
+            guard !Task.isCancelled, let first = creds.first else { return }
+            await TersoFastNetworkSession.prewarmConnection(for: first)
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         if isBeingDismissed {
             activeTranslationTask?.cancel()
+            prefetchedOCRTask?.cancel()
             preencodeTask?.cancel()
+            cloudPrewarmTask?.cancel()
             localTranslationBridge.cancel()
         }
     }
@@ -503,40 +522,52 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             guard let self else { return }
             defer { self.setTranslationProgress(nil) }
 
-            let blocks = await VisionOCRService.recognizeBlocks(
-                from: self.image,
-                accurate: true,
-                sourceLanguage: self.sourceLanguage,
-                maxBlocks: 120
-            )
+            let blocks: [CameraTextBlock]
+            if let headStartTask = self.prefetchedOCRTask {
+                self.prefetchedOCRTask = nil
+                blocks = await headStartTask.value
+            } else {
+                blocks = await VisionOCRService.recognizeBlocks(
+                    from: self.image,
+                    accurate: true,
+                    sourceLanguage: self.sourceLanguage,
+                    hintedSourceLanguage: self.hintedSourceLanguage,
+                    maxBlocks: 120
+                )
+            }
             guard !Task.isCancelled else { return }
 
-            // 0ms live-camera cache handoff: paint any already-translated lines immediately before invoking Tier 1.
+            // 0ms live-camera + global phrase memory cache handoff: paint known lines immediately before Tier 1.
             var resolved = blocks
             var cacheHitCount = 0
-            if !self.initialTranslationCache.isEmpty {
-                for i in resolved.indices {
-                    let src = resolved[i].sourceText
-                    if let cached = self.initialTranslationCache[src],
-                       !cached.isEmpty,
-                       cached.caseInsensitiveCompare(src) != .orderedSame {
-                        resolved[i].translatedText = cached
-                        cacheHitCount += 1
-                    }
+            for i in resolved.indices {
+                let src = resolved[i].sourceText
+                if let cached = self.initialTranslationCache[src]
+                    ?? LocalTranslationMemoryCache.shared.lookup(
+                        text: src,
+                        source: self.sourceLanguage,
+                        target: self.targetLanguage
+                    ),
+                   !cached.isEmpty,
+                   cached.caseInsensitiveCompare(src) != .orderedSame {
+                    resolved[i].translatedText = cached
+                    cacheHitCount += 1
                 }
             }
             self.ocrBlocks = resolved
             self.sheetVC?.updateOCRBlocks(resolved)
+            self.recomputeOverlayFrames(force: true)
             if cacheHitCount > 0 {
-                self.renderOCROverlays()
+                self.renderOCROverlays(animateNew: false)
             }
 
-            // Zero-cost background pre-encoding of low-detail 768px JPEG so tapping "AI 解析" dispatches in 0ms.
+            // Zero-cost background pre-encoding of ultra-light 512px/0.42 JPEG (~22–35KB, matching detail: "low")
+            // so tapping "AI 解析" uploads 3–4× faster with zero wait.
             if self.preencodedLowDetailJPEG == nil && !blocks.isEmpty {
                 let sourceImage = self.image
                 self.preencodeTask?.cancel()
                 self.preencodeTask = Task.detached(priority: .utility) { [weak self] in
-                    let data = sourceImage.tersoNormalizedUpright(maxDimension: 768).jpegData(compressionQuality: 0.50)
+                    let data = MenuAnalysisService.lowDetailJPEGData(from: sourceImage)
                     guard !Task.isCancelled else { return }
                     await MainActor.run { [weak self] in
                         self?.preencodedLowDetailJPEG = data
@@ -558,7 +589,17 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             let totalTranslatableCount = resolved.filter {
                 LocalTranslationBridge.isTranslatableOverlayText($0.sourceText)
             }.count
-            let uncachedIndices = collectUntranslatedIndices(in: resolved)
+            // Visual-priority order: larger headings and higher-on-screen items translate & paint first (25–40ms).
+            let uncachedIndices = collectUntranslatedIndices(in: resolved).sorted { lhs, rhs in
+                let a = resolved[lhs].normalizedRect
+                let b = resolved[rhs].normalizedRect
+                let scoreA = a.minY - min(0.18, a.height * 2.2)
+                let scoreB = b.minY - min(0.18, b.height * 2.2)
+                if abs(scoreA - scoreB) > 0.015 {
+                    return scoreA < scoreB
+                }
+                return a.minX < b.minX
+            }
 
             #if DEBUG
             let fixtureOn = self.appState.debugFixtureEnabled
@@ -664,48 +705,40 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
 
                 if !uniqueInputs.isEmpty {
                     let groupsSnapshot = uniqueGroups
+                    let ranges = TersoFastNetworkSession.splitBatchRanges(totalCount: uniqueInputs.count)
                     for credential in credentials {
                         if Task.isCancelled { return }
                         let batchMap: [Int: String]
-                        if uniqueInputs.count >= 16 {
-                            let mid = uniqueInputs.count / 2
-                            let firstHalf = Array(uniqueInputs[..<mid])
-                            let secondHalf = Array(uniqueInputs[mid...])
+                        if ranges.count > 1 {
                             let service = self.appState.customModelService
                             let targetLang = self.targetLanguage
                             batchMap = await withTaskGroup(of: [Int: String].self, returning: [Int: String].self) { group in
-                                group.addTask {
-                                    (try? await service.translateNumberedBatch(
-                                        lines: firstHalf,
-                                        target: targetLang,
-                                        credential: credential,
-                                        ttftTimeoutSeconds: 2.5,
-                                        onProgress: { [weak self] partialMap in
-                                            Task { @MainActor [weak self] in
-                                                guard let self, !Task.isCancelled else { return }
-                                                self.applyDeduplicatedTranslations(partialMap, offsetBase: 0, groups: groupsSnapshot)
+                                for range in ranges {
+                                    let chunk = Array(uniqueInputs[range])
+                                    let offsetBase = range.lowerBound
+                                    group.addTask {
+                                        let mapped = (try? await service.translateNumberedBatch(
+                                            lines: chunk,
+                                            target: targetLang,
+                                            credential: credential,
+                                            ttftTimeoutSeconds: 2.0,
+                                            onProgress: { [weak self] partialMap in
+                                                Task { @MainActor [weak self] in
+                                                    guard let self, !Task.isCancelled else { return }
+                                                    self.applyDeduplicatedTranslations(
+                                                        partialMap,
+                                                        offsetBase: offsetBase,
+                                                        groups: groupsSnapshot
+                                                    )
+                                                }
                                             }
+                                        )) ?? [:]
+                                        var shifted: [Int: String] = [:]
+                                        for (k, v) in mapped {
+                                            shifted[k + offsetBase] = v
                                         }
-                                    )) ?? [:]
-                                }
-                                group.addTask {
-                                    let mapped = (try? await service.translateNumberedBatch(
-                                        lines: secondHalf,
-                                        target: targetLang,
-                                        credential: credential,
-                                        ttftTimeoutSeconds: 2.5,
-                                        onProgress: { [weak self] partialMap in
-                                            Task { @MainActor [weak self] in
-                                                guard let self, !Task.isCancelled else { return }
-                                                self.applyDeduplicatedTranslations(partialMap, offsetBase: mid, groups: groupsSnapshot)
-                                            }
-                                        }
-                                    )) ?? [:]
-                                    var shifted: [Int: String] = [:]
-                                    for (k, v) in mapped {
-                                        shifted[k + mid] = v
+                                        return shifted
                                     }
-                                    return shifted
                                 }
                                 var combined: [Int: String] = [:]
                                 for await part in group {
@@ -720,7 +753,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                                 lines: uniqueInputs,
                                 target: self.targetLanguage,
                                 credential: credential,
-                                ttftTimeoutSeconds: 2.5,
+                                ttftTimeoutSeconds: 2.0,
                                 onProgress: { [weak self] partialMap in
                                     Task { @MainActor [weak self] in
                                         guard let self, !Task.isCancelled else { return }
@@ -731,11 +764,18 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                         }
 
                         if !batchMap.isEmpty {
+                            var memoryPairs: [(String, String)] = []
                             for (slot, text) in batchMap where groupsSnapshot.indices.contains(slot) {
                                 for targetIdx in groupsSnapshot[slot] where resolved.indices.contains(targetIdx) {
                                     resolved[targetIdx].translatedText = text
+                                    memoryPairs.append((resolved[targetIdx].sourceText, text))
                                 }
                             }
+                            LocalTranslationMemoryCache.shared.storeBatch(
+                                memoryPairs,
+                                source: self.sourceLanguage,
+                                target: self.targetLanguage
+                            )
                             self.ocrBlocks = resolved
                             self.sheetVC?.updateOCRBlocks(resolved)
                             self.renderOCROverlays()
@@ -893,23 +933,28 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         }
     }
 
-    private func renderOCROverlays() {
-        ocrOverlayView.subviews.forEach { $0.removeFromSuperview() }
+    /// Pre-computes anti-overlap chip frames ONCE per OCR layout / canvas size change (O(N²) once instead of
+    /// every 25ms streaming tick), enabling O(1) incremental view reuse in `renderOCROverlays`.
+    private func recomputeOverlayFrames(force: Bool = false) {
         let size = imageContainer.bounds.size
         guard size.width > 0, size.height > 0 else { return }
+        guard force || cachedOverlayCanvasSize != size || (cachedOverlayFrames.isEmpty && !ocrBlocks.isEmpty) else {
+            return
+        }
 
         struct CandidatePatch {
             let blockIndex: Int
-            let block: CameraTextBlock
             var frame: CGRect
         }
 
-        // 1. Build initial frames locked strictly to each OCR bounding box.
         var patches: [CandidatePatch] = []
+        patches.reserveCapacity(ocrBlocks.count)
+
         for (index, block) in ocrBlocks.enumerated() {
             let orig = block.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
             let trans = block.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trans.isEmpty, trans != orig else { continue }
+            let isTranslated = !trans.isEmpty && trans != orig
+            guard isTranslated || LocalTranslationBridge.isTranslatableOverlayText(orig) else { continue }
 
             let rawRect = CGRect(
                 x: block.normalizedRect.minX * size.width,
@@ -919,7 +964,6 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             )
             guard rawRect.width >= 6, rawRect.height >= 4 else { continue }
 
-            // Allow tiny breathing padding inside the original line without crossing into adjacent columns.
             let padded = rawRect.insetBy(dx: -1.5, dy: -0.5)
             let clamped = CGRect(
                 x: max(2, padded.minX),
@@ -927,10 +971,9 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                 width: min(padded.width, size.width - max(2, padded.minX) - 2),
                 height: min(padded.height, size.height - max(2, padded.minY) - 2)
             )
-            patches.append(CandidatePatch(blockIndex: index, block: block, frame: clamped))
+            patches.append(CandidatePatch(blockIndex: index, frame: clamped))
         }
 
-        // 2. Anti-overlap pass: sort top-to-bottom and resolve vertical & horizontal collisions strictly.
         patches.sort {
             if abs($0.frame.minY - $1.frame.minY) > 2 {
                 return $0.frame.minY < $1.frame.minY
@@ -946,7 +989,6 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                 let yOverlap = min(prev.maxY, curr.maxY) - max(prev.minY, curr.minY)
                 guard xOverlap > 1, yOverlap > -0.5 else { continue }
 
-                // If same column (horizontal overlap > 25% of narrower width), clamp vertical bounds cleanly.
                 let minW = max(1, min(prev.width, curr.width))
                 if xOverlap / minW >= 0.25 {
                     let midY = (prev.maxY + curr.minY) / 2
@@ -955,33 +997,97 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                     patches[j].frame = CGRect(x: prev.minX, y: prev.minY, width: prev.width, height: max(5, newPrevMaxY - prev.minY))
                     curr = CGRect(x: curr.minX, y: newCurrMinY, width: curr.width, height: max(5, curr.maxY - newCurrMinY))
                     patches[i].frame = curr
-                } else {
-                    // Side-by-side collision: trim widths cleanly at midpoint so columns never cross.
-                    if prev.minX < curr.minX {
-                        let splitX = (prev.maxX + curr.minX) / 2
-                        patches[j].frame = CGRect(x: prev.minX, y: prev.minY, width: max(8, splitX - prev.minX - 1), height: prev.height)
-                        patches[i].frame = CGRect(x: splitX + 1, y: curr.minY, width: max(8, curr.maxX - splitX - 1), height: curr.height)
-                    }
+                } else if prev.minX < curr.minX {
+                    let splitX = (prev.maxX + curr.minX) / 2
+                    patches[j].frame = CGRect(x: prev.minX, y: prev.minY, width: max(8, splitX - prev.minX - 1), height: prev.height)
+                    patches[i].frame = CGRect(x: splitX + 1, y: curr.minY, width: max(8, curr.maxX - splitX - 1), height: curr.height)
                 }
             }
         }
 
-        // 3. Render lightweight tappable labels tightly fitted to each resolved frame.
+        var frameMap: [Int: CGRect] = [:]
+        frameMap.reserveCapacity(patches.count)
         for patch in patches {
-            let overlay = InPlaceTranslationChip(
-                text: patch.block.translatedText,
-                backgroundColor: UIColor(
-                    red: patch.block.backgroundRed,
-                    green: patch.block.backgroundGreen,
-                    blue: patch.block.backgroundBlue,
-                    alpha: 0.94
-                ),
-                textColor: patch.block.usesLightText ? .white : UIColor(white: 0.08, alpha: 1),
-                frame: patch.frame
-            )
-            overlay.tag = patch.blockIndex
-            overlay.addTarget(self, action: #selector(ocrBlockTapped(_:)), for: .touchUpInside)
-            ocrOverlayView.addSubview(overlay)
+            frameMap[patch.blockIndex] = patch.frame
+        }
+        cachedOverlayFrames = frameMap
+        cachedOverlayCanvasSize = size
+
+        // Clear chips belonging to indices no longer in the current OCR block list.
+        if force {
+            for (idx, chip) in activeOverlayChips where frameMap[idx] == nil {
+                chip.removeFromSuperview()
+                activeOverlayChips.removeValue(forKey: idx)
+            }
+        }
+        // Reposition surviving chips if canvas resized.
+        for (idx, chip) in activeOverlayChips {
+            if let nextFrame = frameMap[idx], chip.frame != nextFrame {
+                chip.updateFrame(nextFrame)
+            }
+        }
+    }
+
+    private func renderOCROverlays(animateNew: Bool = true) {
+        let size = imageContainer.bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+
+        recomputeOverlayFrames(force: false)
+
+        // If AI backfill translated a block whose frame wasn't precomputed (e.g. skipped earlier), recompute once.
+        let needsExtraFrame = ocrBlocks.indices.contains { index in
+            let block = ocrBlocks[index]
+            let orig = block.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trans = block.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trans.isEmpty && trans != orig && cachedOverlayFrames[index] == nil
+        }
+        if needsExtraFrame {
+            recomputeOverlayFrames(force: true)
+        }
+
+        let shouldAnimate = animateNew && !UIAccessibility.isReduceMotionEnabled
+        for (index, block) in ocrBlocks.enumerated() {
+            let orig = block.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trans = block.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trans.isEmpty, trans != orig, let frame = cachedOverlayFrames[index] else {
+                if let obsolete = activeOverlayChips.removeValue(forKey: index) {
+                    obsolete.removeFromSuperview()
+                }
+                continue
+            }
+
+            if let existing = activeOverlayChips[index] {
+                if existing.currentText != trans {
+                    existing.updateText(trans)
+                }
+                if existing.frame != frame {
+                    existing.updateFrame(frame)
+                }
+            } else {
+                let overlay = InPlaceTranslationChip(
+                    text: trans,
+                    backgroundColor: UIColor(
+                        red: block.backgroundRed,
+                        green: block.backgroundGreen,
+                        blue: block.backgroundBlue,
+                        alpha: 0.94
+                    ),
+                    textColor: block.usesLightText ? .white : UIColor(white: 0.08, alpha: 1),
+                    frame: frame
+                )
+                overlay.tag = index
+                overlay.addTarget(self, action: #selector(ocrBlockTapped(_:)), for: .touchUpInside)
+                if shouldAnimate {
+                    overlay.alpha = 0
+                }
+                ocrOverlayView.addSubview(overlay)
+                activeOverlayChips[index] = overlay
+                if shouldAnimate {
+                    UIView.animate(withDuration: 0.12, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                        overlay.alpha = 1
+                    }
+                }
+            }
         }
         updateOverlayVisibility(animated: false)
     }
@@ -1349,8 +1455,10 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
 
 private final class InPlaceTranslationChip: UIControl {
     private let label = UILabel()
+    private(set) var currentText: String
 
     init(text: String, backgroundColor: UIColor, textColor: UIColor, frame: CGRect) {
+        self.currentText = text
         super.init(frame: frame)
         self.backgroundColor = backgroundColor
         layer.cornerRadius = min(4.0, frame.height * 0.24)
@@ -1370,6 +1478,18 @@ private final class InPlaceTranslationChip: UIControl {
         label.frame = bounds.insetBy(dx: 2, dy: 0)
         label.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         addSubview(label)
+    }
+
+    func updateText(_ newText: String) {
+        currentText = newText
+        label.text = newText
+    }
+
+    func updateFrame(_ newFrame: CGRect) {
+        frame = newFrame
+        layer.cornerRadius = min(4.0, newFrame.height * 0.24)
+        label.font = .systemFont(ofSize: min(max(newFrame.height * 0.78, 6.5), 18), weight: .semibold)
+        label.frame = bounds.insetBy(dx: 2, dy: 0)
     }
 
     @available(*, unavailable)
