@@ -692,18 +692,26 @@ nonisolated struct CustomModelService: Sendable {
             return finalMap
         }
 
-        // Real TTFT watchdog: if no token arrives within `ttftTimeoutSeconds`, cancel so caller fails over immediately.
+        // Real TTFT watchdog: if no token arrives within `ttftTimeoutSeconds`, cancel and surface explicit timeout.
         let watchdog = Task {
             try? await Task.sleep(for: .milliseconds(Int(ttftTimeoutSeconds * 1000)))
             guard !Task.isCancelled else { return }
             if !firstTokenFlag.hasReceived {
+                firstTokenFlag.markTimedOut()
                 streamTask.cancel()
             }
         }
         defer { watchdog.cancel() }
 
         return try await withTaskCancellationHandler {
-            try await streamTask.value
+            do {
+                return try await streamTask.value
+            } catch {
+                if firstTokenFlag.didTimeOut {
+                    throw TranslationFailure.networkTimeout
+                }
+                throw error
+            }
         } onCancel: {
             watchdog.cancel()
             streamTask.cancel()
@@ -713,6 +721,7 @@ nonisolated struct CustomModelService: Sendable {
     private final class StreamFirstTokenFlag: @unchecked Sendable {
         private let lock = NSLock()
         private var received = false
+        private var timedOut = false
 
         var hasReceived: Bool {
             lock.lock()
@@ -720,9 +729,23 @@ nonisolated struct CustomModelService: Sendable {
             return received
         }
 
+        var didTimeOut: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return timedOut
+        }
+
         func markReceived() {
             lock.lock()
             received = true
+            lock.unlock()
+        }
+
+        func markTimedOut() {
+            lock.lock()
+            if !received {
+                timedOut = true
+            }
             lock.unlock()
         }
     }

@@ -61,14 +61,47 @@ struct PhotoOverlayTranslationStore: Sendable {
     }
 }
 
-/// Pure, unit-testable planner for visual-priority ordering and deduplication of photo OCR lines
-/// prior to parallel streaming AI in-place translation.
+/// Ordered AI execution stage shared by on-demand in-place photo "AI 翻译" and "菜单识别",
+/// strictly respecting the user's Settings -> 翻译顺序 (`appState.engineOrder`).
+enum AIEngineStage: Equatable, Sendable {
+    case cloudAI
+    case appleIntelligence
+}
+
+/// Pure, unit-testable planner for visual-priority ordering, deduplication, engine priority,
+/// and timeout calculation of photo AI translation & menu recognition.
 struct PhotoAITranslationBatchPlan: Equatable, Sendable {
     let uniqueInputs: [String]
     let uniqueGroups: [[Int]]
 }
 
 enum PhotoAITranslationPlanner {
+    static func orderedAIStages(from engineOrder: [TranslationEngine]) -> [AIEngineStage] {
+        var stages: [AIEngineStage] = []
+        for engine in engineOrder {
+            let mapped: AIEngineStage?
+            switch engine {
+            case .customModel:
+                mapped = .cloudAI
+            case .appleIntelligence:
+                mapped = .appleIntelligence
+            case .systemTranslation:
+                mapped = nil
+            }
+            if let mapped, !stages.contains(mapped) {
+                stages.append(mapped)
+            }
+        }
+        for fallback in [AIEngineStage.cloudAI, .appleIntelligence] where !stages.contains(fallback) {
+            stages.append(fallback)
+        }
+        return stages
+    }
+
+    static func effectivePhotoAITimeout(configured: Double) -> Double {
+        max(6.0, configured)
+    }
+
     static func visualPriorityIndices(in blocks: [CameraTextBlock], filter: (Int) -> Bool) -> [Int] {
         blocks.indices.filter(filter).sorted { lhs, rhs in
             let a = blocks[lhs].normalizedRect
@@ -935,108 +968,124 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                 return
             }
 
-            var cloudSucceeded = false
-            var lastCloudError: String?
+            let stages = PhotoAITranslationPlanner.orderedAIStages(from: self.appState.engineOrder)
+            let cloudTTFTTimeout = PhotoAITranslationPlanner.effectivePhotoAITimeout(
+                configured: self.appState.aiTimeoutSeconds
+            )
             let credentials = await self.appState.resolveOrderedAICredentials()
             guard !Task.isCancelled else { return }
 
-            if !credentials.isEmpty {
-                let groupsSnapshot = plan.uniqueGroups
-                let ranges = TersoFastNetworkSession.splitBatchRanges(totalCount: plan.uniqueInputs.count)
+            let cloudIsFirst = (stages.first == .cloudAI)
+            var succeeded = false
+            var cloudAttemptedAndFailed = false
+            var lastCloudError: String?
 
-                for credential in credentials {
-                    if Task.isCancelled { return }
-                    let (batchMap, chunkError): ([Int: String], String?)
-                    if ranges.count > 1 {
-                        let service = self.appState.customModelService
-                        let targetLang = self.targetLanguage
-                        (batchMap, chunkError) = await withTaskGroup(
-                            of: ([Int: String], String?).self,
-                            returning: ([Int: String], String?).self
-                        ) { group in
-                            for range in ranges {
-                                let chunk = Array(plan.uniqueInputs[range])
-                                let offsetBase = range.lowerBound
-                                group.addTask {
-                                    do {
-                                        let mapped = try await service.translateNumberedBatch(
-                                            lines: chunk,
-                                            target: targetLang,
-                                            credential: credential,
-                                            ttftTimeoutSeconds: 2.5,
-                                            onProgress: { [weak self] partialMap in
-                                                Task { @MainActor [weak self] in
-                                                    guard let self, !Task.isCancelled else { return }
-                                                    self.applyDeduplicatedAITranslations(
-                                                        partialMap,
-                                                        offsetBase: offsetBase,
-                                                        groups: groupsSnapshot
-                                                    )
+            for stage in stages {
+                if Task.isCancelled { return }
+                switch stage {
+                case .cloudAI:
+                    guard !credentials.isEmpty else { continue }
+                    let groupsSnapshot = plan.uniqueGroups
+                    let ranges = TersoFastNetworkSession.splitBatchRanges(totalCount: plan.uniqueInputs.count)
+
+                    for credential in credentials {
+                        if Task.isCancelled { return }
+                        self.setTranslationProgress("\(credential.badgeLabel) 翻译中…")
+
+                        let (batchMap, chunkError): ([Int: String], String?)
+                        if ranges.count > 1 {
+                            let service = self.appState.customModelService
+                            let targetLang = self.targetLanguage
+                            (batchMap, chunkError) = await withTaskGroup(
+                                of: ([Int: String], String?).self,
+                                returning: ([Int: String], String?).self
+                            ) { group in
+                                for range in ranges {
+                                    let chunk = Array(plan.uniqueInputs[range])
+                                    let offsetBase = range.lowerBound
+                                    group.addTask {
+                                        do {
+                                            let mapped = try await service.translateNumberedBatch(
+                                                lines: chunk,
+                                                target: targetLang,
+                                                credential: credential,
+                                                ttftTimeoutSeconds: cloudTTFTTimeout,
+                                                onProgress: { [weak self] partialMap in
+                                                    Task { @MainActor [weak self] in
+                                                        guard let self, !Task.isCancelled else { return }
+                                                        self.applyDeduplicatedAITranslations(
+                                                            partialMap,
+                                                            offsetBase: offsetBase,
+                                                            groups: groupsSnapshot
+                                                        )
+                                                    }
                                                 }
+                                            )
+                                            var shifted: [Int: String] = [:]
+                                            for (k, v) in mapped {
+                                                shifted[k + offsetBase] = v
                                             }
-                                        )
-                                        var shifted: [Int: String] = [:]
-                                        for (k, v) in mapped {
-                                            shifted[k + offsetBase] = v
+                                            return (shifted, nil)
+                                        } catch {
+                                            return ([:], error.localizedDescription)
                                         }
-                                        return (shifted, nil)
-                                    } catch {
-                                        return ([:], error.localizedDescription)
                                     }
                                 }
-                            }
-                            var combined: [Int: String] = [:]
-                            var firstError: String?
-                            for await (part, err) in group {
-                                for (k, v) in part {
-                                    combined[k] = v
+                                var combined: [Int: String] = [:]
+                                var firstError: String?
+                                for await (part, err) in group {
+                                    for (k, v) in part {
+                                        combined[k] = v
+                                    }
+                                    if firstError == nil, let err, !err.isEmpty {
+                                        firstError = err
+                                    }
                                 }
-                                if firstError == nil, let err, !err.isEmpty {
-                                    firstError = err
-                                }
+                                return (combined, firstError)
                             }
-                            return (combined, firstError)
+                        } else {
+                            do {
+                                let mapped = try await self.appState.customModelService.translateNumberedBatch(
+                                    lines: plan.uniqueInputs,
+                                    target: self.targetLanguage,
+                                    credential: credential,
+                                    ttftTimeoutSeconds: cloudTTFTTimeout,
+                                    onProgress: { [weak self] partialMap in
+                                        Task { @MainActor [weak self] in
+                                            guard let self, !Task.isCancelled else { return }
+                                            self.applyDeduplicatedAITranslations(
+                                                partialMap,
+                                                offsetBase: 0,
+                                                groups: groupsSnapshot
+                                            )
+                                        }
+                                    }
+                                )
+                                (batchMap, chunkError) = (mapped, nil)
+                            } catch {
+                                (batchMap, chunkError) = ([:], error.localizedDescription)
+                            }
                         }
-                    } else {
-                        do {
-                            let mapped = try await self.appState.customModelService.translateNumberedBatch(
-                                lines: plan.uniqueInputs,
-                                target: self.targetLanguage,
-                                credential: credential,
-                                ttftTimeoutSeconds: 2.5,
-                                onProgress: { [weak self] partialMap in
-                                    Task { @MainActor [weak self] in
-                                        guard let self, !Task.isCancelled else { return }
-                                        self.applyDeduplicatedAITranslations(
-                                            partialMap,
-                                            offsetBase: 0,
-                                            groups: groupsSnapshot
-                                        )
-                                    }
-                                }
-                            )
-                            (batchMap, chunkError) = (mapped, nil)
-                        } catch {
-                            (batchMap, chunkError) = ([:], error.localizedDescription)
+
+                        if !batchMap.isEmpty {
+                            self.applyDeduplicatedAITranslations(batchMap, offsetBase: 0, groups: groupsSnapshot)
+                            succeeded = true
+                            break
+                        } else if let chunkError, !chunkError.isEmpty {
+                            lastCloudError = chunkError
                         }
                     }
 
-                    if !batchMap.isEmpty {
-                        self.applyDeduplicatedAITranslations(batchMap, offsetBase: 0, groups: groupsSnapshot)
-                        cloudSucceeded = true
+                    if succeeded {
                         break
-                    } else if let chunkError, !chunkError.isEmpty {
-                        lastCloudError = chunkError
+                    } else {
+                        cloudAttemptedAndFailed = true
                     }
-                }
-            }
 
-            // Explicit bounded fallback to on-device Apple Intelligence ONLY when user tapped "AI 翻译"
-            // and Cloud AI is unconfigured or unavailable (max 30 unique lines in one streaming pass).
-            if !cloudSucceeded, !Task.isCancelled {
-                let model = SystemLanguageModel.default
-                if case .available = model.availability {
-                    self.setTranslationProgress("本地智能翻译中…")
+                case .appleIntelligence:
+                    let model = SystemLanguageModel.default
+                    guard case .available = model.availability else { continue }
+                    self.setTranslationProgress("Apple 智能翻译中…")
                     let cappedCount = min(30, plan.uniqueInputs.count)
                     let cappedInputs = Array(plan.uniqueInputs.prefix(cappedCount))
                     let cappedGroups = Array(plan.uniqueGroups.prefix(cappedCount))
@@ -1052,8 +1101,14 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                     )
                     if !aiMap.isEmpty, !Task.isCancelled {
                         self.applyDeduplicatedAITranslations(aiMap, offsetBase: 0, groups: cappedGroups)
+                        succeeded = true
+                        if cloudIsFirst && cloudAttemptedAndFailed {
+                            self.appState.showToast("云端暂不可用，已切换 Apple 智能")
+                        }
+                        break
                     }
                 }
+                if succeeded { break }
             }
 
             guard !Task.isCancelled else { return }

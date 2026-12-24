@@ -739,17 +739,8 @@ nonisolated struct MenuAnalysisService: Sendable {
             prompt = basePrompt
         }
 
-        // Always try Cloud Vision first whenever any Cloud AI credential is configured
-        // because vision models read layout, shared-price brackets, and small-language dishes far more accurately than on-device 3B.
-        enum MenuEngineStage {
-            case cloudAI
-            case appleIntelligence
-        }
-        var stages: [MenuEngineStage] = []
-        if !credentials.isEmpty {
-            stages.append(.cloudAI)
-        }
-        stages.append(.appleIntelligence)
+        // Strictly follow the user's Settings -> 翻译顺序 (`engineOrder`) for AI menu recognition.
+        let stages = PhotoAITranslationPlanner.orderedAIStages(from: engineOrder)
 
         var lastFailure: MenuAnalysisFailure?
 

@@ -909,4 +909,33 @@ struct TersoTests {
         #expect(PromptTarget.menuVision.displayName == "菜单识别")
         #expect(PromptTarget.menuVision.shortName == "菜单识别")
     }
+
+    @Test("Photo AI translation and menu recognition strictly honor user engineOrder and photo AI timeout floor")
+    func photoAIEngineOrderAndTimeoutConfiguration() {
+        #expect(
+            PhotoAITranslationPlanner.orderedAIStages(from: [.customModel, .appleIntelligence, .systemTranslation])
+                == [.cloudAI, .appleIntelligence]
+        )
+        #expect(
+            PhotoAITranslationPlanner.orderedAIStages(from: [.appleIntelligence, .customModel, .systemTranslation])
+                == [.appleIntelligence, .cloudAI]
+        )
+        #expect(
+            PhotoAITranslationPlanner.orderedAIStages(from: [.systemTranslation, .appleIntelligence, .customModel])
+                == [.appleIntelligence, .cloudAI]
+        )
+        #expect(
+            PhotoAITranslationPlanner.orderedAIStages(from: [.systemTranslation, .customModel, .appleIntelligence])
+                == [.cloudAI, .appleIntelligence]
+        )
+        #expect(
+            PhotoAITranslationPlanner.orderedAIStages(from: [.systemTranslation])
+                == [.cloudAI, .appleIntelligence]
+        )
+
+        #expect(PhotoAITranslationPlanner.effectivePhotoAITimeout(configured: 3.5) == 6.0)
+        #expect(PhotoAITranslationPlanner.effectivePhotoAITimeout(configured: 6.0) == 6.0)
+        #expect(PhotoAITranslationPlanner.effectivePhotoAITimeout(configured: 8.0) == 8.0)
+        #expect(PhotoAITranslationPlanner.effectivePhotoAITimeout(configured: 12.0) == 12.0)
+    }
 }
