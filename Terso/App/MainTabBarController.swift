@@ -112,6 +112,10 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
         fatalError("init(coder:) has not been implemented")
     }
 
+    override var childForStatusBarStyle: UIViewController? {
+        selectedViewController
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         delegate = self
@@ -138,6 +142,7 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
 
         let cameraVC = CameraTranslateViewController(appState: appState)
         let cameraNav = UINavigationController(rootViewController: cameraVC)
+        cameraNav.overrideUserInterfaceStyle = .dark
         cameraNav.setNavigationBarHidden(true, animated: false)
         let cameraItem = UITabBarItem(
             title: "相机",
@@ -171,6 +176,13 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
 
         viewControllers = [translateNav, cameraNav, conversationNav, historyNav]
         selectedIndex = appState.selectedTab.rawValue
+        syncTabBarAppearanceForSelectedTab()
+    }
+
+    private func syncTabBarAppearanceForSelectedTab() {
+        let isCameraTab = (selectedIndex == TersoTab.camera.rawValue)
+        tabBar.overrideUserInterfaceStyle = isCameraTab ? .dark : .unspecified
+        setNeedsStatusBarAppearanceUpdate()
     }
 
     private func installSystemTranslationBridge() {
@@ -196,6 +208,7 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
             let desiredTab = self.appState.selectedTab.rawValue
             if self.selectedIndex != desiredTab {
                 self.selectedIndex = desiredTab
+                self.syncTabBarAppearanceForSelectedTab()
             }
 
             if self.appState.isSettingsPresented {
@@ -224,6 +237,7 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
         if let tab = TersoTab(rawValue: selectedIndex) {
             appState.selectedTab = tab
         }
+        syncTabBarAppearanceForSelectedTab()
     }
 
     func tabBarController(
