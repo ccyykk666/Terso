@@ -882,7 +882,56 @@ final class ModelSelectionViewController: UITableViewController {
             _ = self.appState.reasoningEffort
             _ = self.appState.lastAIErrorSummary
             self.updateEmptyState()
+            self.updateRefreshBarButton()
             self.tableView.reloadData()
+        }
+    }
+
+    private func updateRefreshBarButton() {
+        switch appState.effectivePrimaryAIChannel {
+        case .chatGPT:
+            if appState.isRefreshingChatGPTModels {
+                let spinner = UIActivityIndicatorView(style: .medium)
+                spinner.startAnimating()
+                navigationItem.rightBarButtonItem = UIBarButtonItem(customView: spinner)
+            } else {
+                let item = UIBarButtonItem(
+                    image: UIImage(systemName: "arrow.clockwise"),
+                    style: .plain,
+                    target: self,
+                    action: #selector(refreshModelsTapped)
+                )
+                item.accessibilityLabel = "刷新模型列表"
+                navigationItem.rightBarButtonItem = item
+            }
+        case .openRouter:
+            if appState.isRefreshingOpenRouterModels {
+                let spinner = UIActivityIndicatorView(style: .medium)
+                spinner.startAnimating()
+                navigationItem.rightBarButtonItem = UIBarButtonItem(customView: spinner)
+            } else {
+                let item = UIBarButtonItem(
+                    image: UIImage(systemName: "arrow.clockwise"),
+                    style: .plain,
+                    target: self,
+                    action: #selector(refreshModelsTapped)
+                )
+                item.accessibilityLabel = "刷新模型列表"
+                navigationItem.rightBarButtonItem = item
+            }
+        case .manualProfile, nil:
+            navigationItem.rightBarButtonItem = nil
+        }
+    }
+
+    @objc private func refreshModelsTapped() {
+        switch appState.effectivePrimaryAIChannel {
+        case .chatGPT:
+            Task { await appState.refreshChatGPTModels() }
+        case .openRouter:
+            Task { await appState.refreshOpenRouterModels() }
+        case .manualProfile, nil:
+            break
         }
     }
 
@@ -1002,18 +1051,11 @@ final class ModelSelectionViewController: UITableViewController {
                 ]
                 : appState.chatGPTAvailableModels
             let activeSlug = appState.chatGPTModelSlug ?? models.first?.slug ?? "gpt-6.2-sol"
-            var actions = models.map { option in
+            let actions = models.map { option in
                 UIAction(title: option.displayName, state: option.slug == activeSlug ? .on : .off) { [weak self] _ in
                     self?.appState.chatGPTModelSlug = option.slug
                 }
             }
-            actions.append(UIAction(
-                title: appState.isRefreshingChatGPTModels ? "正在刷新…" : "在线刷新模型列表",
-                image: UIImage(systemName: "arrow.clockwise")
-            ) { [weak self] _ in
-                guard let self else { return }
-                Task { await self.appState.refreshChatGPTModels() }
-            })
             cell.accessoryView = makePopUpButton(label: "模型", actions: actions, maxWidth: 200)
 
         case .openRouterTextModel:
@@ -1022,18 +1064,11 @@ final class ModelSelectionViewController: UITableViewController {
             config.textProperties.numberOfLines = 1
             cell.contentConfiguration = config
             let options = resolvedOpenRouterOptions(visionOnly: false)
-            var actions = options.map { option in
+            let actions = options.map { option in
                 UIAction(title: option.displayName, state: option.id == appState.openRouterTextModel ? .on : .off) { [weak self] _ in
                     self?.appState.openRouterTextModel = option.id
                 }
             }
-            actions.append(UIAction(
-                title: appState.isRefreshingOpenRouterModels ? "正在刷新…" : "在线刷新模型列表",
-                image: UIImage(systemName: "arrow.clockwise")
-            ) { [weak self] _ in
-                guard let self else { return }
-                Task { await self.appState.refreshOpenRouterModels() }
-            })
             cell.accessoryView = makePopUpButton(label: "文字模型", actions: actions, maxWidth: 200)
 
         case .openRouterVisionModel:
@@ -1042,18 +1077,11 @@ final class ModelSelectionViewController: UITableViewController {
             config.textProperties.numberOfLines = 1
             cell.contentConfiguration = config
             let options = resolvedOpenRouterOptions(visionOnly: true)
-            var actions = options.map { option in
+            let actions = options.map { option in
                 UIAction(title: option.displayName, state: option.id == appState.openRouterVisionModel ? .on : .off) { [weak self] _ in
                     self?.appState.openRouterVisionModel = option.id
                 }
             }
-            actions.append(UIAction(
-                title: appState.isRefreshingOpenRouterModels ? "正在刷新…" : "在线刷新模型列表",
-                image: UIImage(systemName: "arrow.clockwise")
-            ) { [weak self] _ in
-                guard let self else { return }
-                Task { await self.appState.refreshOpenRouterModels() }
-            })
             cell.accessoryView = makePopUpButton(label: "识图模型", actions: actions, maxWidth: 200)
 
         case .manualTextModel:
@@ -1275,7 +1303,7 @@ final class ManualModelsListViewController: UITableViewController {
 
 // MARK: - Native UIKit Model Configuration Editor (Zero Footers + Live Model Fetch)
 
-final class ModelConfigEditorViewController: UITableViewController {
+final class ModelConfigEditorViewController: UITableViewController, UITextViewDelegate {
     private let appState: AppState
     private let editingProfile: ModelProfile?
 
@@ -1286,6 +1314,7 @@ final class ModelConfigEditorViewController: UITableViewController {
     private var visionModelName: String
     private var apiKey: String
     private var revealKey = false
+    private var isURLExpanded = false
     private var testResult: ConnectionTestResult = .idle
     private var isFetchingModels = false
     private var fetchModelsMessage: String?
@@ -1293,7 +1322,7 @@ final class ModelConfigEditorViewController: UITableViewController {
     private var saveError: String?
 
     private let nameField = UITextField()
-    private let urlField = UITextField()
+    private let urlTextView = UITextView()
     private let modelField = UITextField()
     private let visionField = UITextField()
     private let keyField = UITextField()
@@ -1362,15 +1391,18 @@ final class ModelConfigEditorViewController: UITableViewController {
         nameField.accessibilityIdentifier = "terso.modelNameField"
         nameField.addTarget(self, action: #selector(fieldsChanged), for: .editingChanged)
 
-        urlField.placeholder = "https://api.openai.com/v1"
-        urlField.text = baseURL
-        urlField.textAlignment = .right
-        urlField.keyboardType = .URL
-        urlField.autocapitalizationType = .none
-        urlField.autocorrectionType = .no
-        urlField.font = .monospacedSystemFont(ofSize: 15, weight: .regular)
-        urlField.accessibilityIdentifier = "terso.modelURLField"
-        urlField.addTarget(self, action: #selector(fieldsChanged), for: .editingChanged)
+        urlTextView.text = baseURL
+        urlTextView.keyboardType = .URL
+        urlTextView.autocapitalizationType = .none
+        urlTextView.autocorrectionType = .no
+        urlTextView.backgroundColor = .clear
+        urlTextView.textColor = .label
+        urlTextView.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
+        urlTextView.isScrollEnabled = false
+        urlTextView.textContainerInset = UIEdgeInsets(top: 4, left: 0, bottom: 6, right: 0)
+        urlTextView.textContainer.lineFragmentPadding = 0
+        urlTextView.accessibilityIdentifier = "terso.modelURLField"
+        urlTextView.delegate = self
 
         modelField.placeholder = "gpt-6.2-sol"
         modelField.text = modelName
@@ -1414,7 +1446,7 @@ final class ModelConfigEditorViewController: UITableViewController {
             baseURL = newPreset.defaultBaseURL
             modelName = newPreset.defaultModelName
             visionModelName = newPreset.defaultVisionModelName
-            urlField.text = baseURL
+            urlTextView.text = baseURL
             modelField.text = modelName
             visionField.text = visionModelName
             if editingProfile == nil {
@@ -1423,7 +1455,7 @@ final class ModelConfigEditorViewController: UITableViewController {
             }
         }
         updateSaveEnabled()
-        tableView.reloadRows(at: [IndexPath(row: 0, section: 0)], with: .none)
+        tableView.reloadRows(at: [IndexPath(row: 0, section: 0), IndexPath(row: 2, section: 0)], with: .none)
         tableView.reloadSections(IndexSet(integer: 1), with: .none)
     }
 
@@ -1440,12 +1472,29 @@ final class ModelConfigEditorViewController: UITableViewController {
 
     @objc private func fieldsChanged() {
         name = nameField.text ?? ""
-        baseURL = urlField.text ?? ""
         modelName = modelField.text ?? ""
         visionModelName = visionField.text ?? ""
         apiKey = keyField.text ?? ""
         updateSaveEnabled()
         tableView.reloadSections(IndexSet(integer: 1), with: .none)
+    }
+
+    func textViewDidChange(_ textView: UITextView) {
+        guard textView === urlTextView else { return }
+        baseURL = textView.text ?? ""
+        updateSaveEnabled()
+        tableView.performBatchUpdates(nil)
+        tableView.reloadSections(IndexSet(integer: 1), with: .none)
+    }
+
+    func textViewDidEndEditing(_ textView: UITextView) {
+        guard textView === urlTextView else { return }
+        baseURL = (textView.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        textView.text = baseURL
+        if isURLExpanded {
+            isURLExpanded = false
+            tableView.reloadRows(at: [IndexPath(row: 2, section: 0)], with: .automatic)
+        }
     }
 
     @objc private func toggleRevealKey() {
@@ -1581,7 +1630,7 @@ final class ModelConfigEditorViewController: UITableViewController {
                 }, maxWidth: 185)
                 return cell
             case 1: return makeFieldCell(title: "名称", field: nameField)
-            case 2: return makeFieldCell(title: "接口地址", field: urlField)
+            case 2: return makeExpandableURLCell()
             case 3: return makeFieldCell(title: "文字模型", field: modelField)
             case 4: return makeFieldCell(title: "识图模型", field: visionField)
             default: return makeFieldCell(title: "访问密钥", field: keyField, trailing: revealButton)
@@ -1656,6 +1705,18 @@ final class ModelConfigEditorViewController: UITableViewController {
 
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
+        if indexPath.section == 0 && indexPath.row == 2 {
+            isURLExpanded.toggle()
+            tableView.reloadRows(at: [indexPath], with: .automatic)
+            if isURLExpanded {
+                DispatchQueue.main.async { [weak self] in
+                    self?.urlTextView.becomeFirstResponder()
+                }
+            } else {
+                urlTextView.resignFirstResponder()
+            }
+            return
+        }
         if indexPath.section == 1 {
             if indexPath.row == 0 {
                 runFetchAvailableModels()
@@ -1666,6 +1727,48 @@ final class ModelConfigEditorViewController: UITableViewController {
             appState.deleteModelProfile(editingProfile)
             navigationController?.popViewController(animated: true)
         }
+    }
+
+    private func makeExpandableURLCell() -> UITableViewCell {
+        let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
+        if !isURLExpanded {
+            cell.selectionStyle = .default
+            var config = UIListContentConfiguration.valueCell()
+            config.text = "接口地址"
+            config.textProperties.numberOfLines = 1
+            config.secondaryText = baseURL.isEmpty ? "https://api.openai.com/v1" : baseURL
+            config.secondaryTextProperties.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
+            config.secondaryTextProperties.color = baseURL.isEmpty ? .tertiaryLabel : .secondaryLabel
+            config.secondaryTextProperties.numberOfLines = 1
+            config.secondaryTextProperties.lineBreakMode = .byTruncatingTail
+            cell.contentConfiguration = config
+            return cell
+        }
+
+        cell.selectionStyle = .none
+        let titleLabel = UILabel()
+        titleLabel.text = "接口地址"
+        titleLabel.font = .preferredFont(forTextStyle: .footnote)
+        titleLabel.textColor = .secondaryLabel
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        urlTextView.text = baseURL
+        urlTextView.translatesAutoresizingMaskIntoConstraints = false
+        cell.contentView.addSubview(titleLabel)
+        cell.contentView.addSubview(urlTextView)
+        let margins = cell.contentView.layoutMarginsGuide
+        NSLayoutConstraint.activate([
+            titleLabel.topAnchor.constraint(equalTo: cell.contentView.topAnchor, constant: 10),
+            titleLabel.leadingAnchor.constraint(equalTo: margins.leadingAnchor),
+            titleLabel.trailingAnchor.constraint(equalTo: margins.trailingAnchor),
+
+            urlTextView.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
+            urlTextView.leadingAnchor.constraint(equalTo: margins.leadingAnchor),
+            urlTextView.trailingAnchor.constraint(equalTo: margins.trailingAnchor),
+            urlTextView.bottomAnchor.constraint(equalTo: cell.contentView.bottomAnchor, constant: -8),
+            urlTextView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+        ])
+        return cell
     }
 
     private func makeFieldCell(title: String, field: UITextField, trailing: UIView? = nil) -> UITableViewCell {
