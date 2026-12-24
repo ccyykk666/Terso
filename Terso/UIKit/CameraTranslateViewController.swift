@@ -27,6 +27,7 @@ final class CameraTranslateViewController: UIViewController {
 
     // MARK: - Live OCR Throttling & AR Pill Stabilization
     private let frameGate = CameraFrameGate()
+    private let liveSourceLanguageLock = LiveCameraLanguageHolder()
     private let localTranslationBridge = LocalTranslationBridge()
     private var liveBlocks: [CameraTextBlock] = []
     private var translationCache: [String: String] = [:]
@@ -86,6 +87,10 @@ final class CameraTranslateViewController: UIViewController {
         setupGestures()
         setupInterruptionHandling()
         bindState()
+        let initialTarget = appState.cameraTargetLanguage
+        Task.detached(priority: .utility) {
+            await LocalTranslationRuntimeCache.shared.warmupCommonLanguages(target: initialTarget)
+        }
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -345,6 +350,7 @@ final class CameraTranslateViewController: UIViewController {
     private func syncLanguageButtons() {
         let src = appState.cameraSourceLanguage
         let dst = appState.cameraTargetLanguage
+        liveSourceLanguageLock.set(src)
         configureLanguageMenuButton(sourceLangButton, title: src.shortName)
         configureLanguageMenuButton(targetLangButton, title: dst.shortName)
 
@@ -719,12 +725,18 @@ final class CameraTranslateViewController: UIViewController {
     }
 
     private func presentFrozenPhoto(_ image: UIImage) {
-        let normalized = image.tersoNormalizedUpright(maxDimension: 1440)
+        let normalized: UIImage
+        if image.imageOrientation == .up && max(image.size.width, image.size.height) <= 1440 {
+            normalized = image
+        } else {
+            normalized = image.tersoNormalizedUpright(maxDimension: 1440)
+        }
         let frozenVC = CameraFrozenViewController(
             appState: appState,
             image: normalized,
             sourceLanguage: appState.cameraSourceLanguage,
-            targetLanguage: appState.cameraTargetLanguage
+            targetLanguage: appState.cameraTargetLanguage,
+            initialTranslationCache: translationCache
         )
         frozenVC.modalPresentationStyle = .fullScreen
         present(frozenVC, animated: true)
@@ -831,13 +843,19 @@ extension CameraTranslateViewController: AVCaptureVideoDataOutputSampleBufferDel
         from connection: AVCaptureConnection
     ) {
         let now = CFAbsoluteTimeGetCurrent()
-        guard frameGate.tryBegin(now: now, minInterval: 0.35) else { return }
+        guard frameGate.tryBegin(now: now, minInterval: 0.25) else { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             frameGate.finish()
             return
         }
 
-        let blocks = VisionOCRService.recognizeBlocks(from: pixelBuffer, orientation: .right, maxBlocks: 16)
+        let liveSource = liveSourceLanguageLock.get()
+        let blocks = VisionOCRService.recognizeBlocks(
+            from: pixelBuffer,
+            orientation: .right,
+            sourceLanguage: liveSource,
+            maxBlocks: 16
+        )
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -923,6 +941,23 @@ private final class CameraFrameGate: @unchecked Sendable {
         lock.lock()
         busy = false
         lock.unlock()
+    }
+}
+
+private final class LiveCameraLanguageHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var language: TranslationLanguage = .autoDetect
+
+    func set(_ newValue: TranslationLanguage) {
+        lock.lock()
+        language = newValue
+        lock.unlock()
+    }
+
+    func get() -> TranslationLanguage {
+        lock.lock()
+        defer { lock.unlock() }
+        return language
     }
 }
 
