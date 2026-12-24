@@ -329,7 +329,7 @@ nonisolated struct MenuAnalysisService: Sendable {
         - Include ONLY real food/drink items present above (skip headers like Menu, store numbers, watermarks).
         - `originalName` must be a single clean printed dish name (NO prices, NO separators).
         - `translatedName` MUST be in \(targetLanguage.displayName) (\(targetLanguage.englishName)). Use the `translated:` hint whenever present.
-        - `originalPrice` must be the exact price belonging to THAT dish only (e.g. 40.000VND -> 40000 with "VND"; range 50.000-60.000 -> 50000; null if no price). Never borrow a different dish's price.
+        - `originalPrice` must be the exact price belonging to THAT dish only (e.g. 40.000VND -> 40000 with "VND"; 50K on a Vietnamese menu -> 50000 with "VND"; range 50.000-60.000 -> 50000; null if no price). Never borrow a different dish's price.
         - Merge bilingual lines for the same dish into a single entry.
         - If these lines are clearly NOT a menu, set "isMenu":false, "dishes":[], and put translated paragraphs in "fallbackParagraphs".
         """
@@ -527,11 +527,17 @@ nonisolated struct MenuAnalysisService: Sendable {
         guard !trimmed.isEmpty, trimmed.count <= 26 else { return false }
         let digitCount = trimmed.filter(\.isNumber).count
         guard digitCount >= 1 else { return false }
-        let stripped = trimmed.replacingOccurrences(
-            of: #"(?i)\b(vnd|usd|eur|jpy|krw|cny|rmb|hkd|twd|sgd|thb|gbp|aud|cad|myr|idr|php|ntd|k|đ|d)\b"#,
-            with: "",
-            options: .regularExpression
-        )
+        let stripped = trimmed
+            .replacingOccurrences(
+                of: #"(?i)\b(vnd|usd|eur|jpy|krw|cny|rmb|hkd|twd|sgd|thb|gbp|aud|cad|myr|idr|php|ntd|k|đ|d)\b"#,
+                with: "",
+                options: .regularExpression
+            )
+            .replacingOccurrences(
+                of: #"(?i)[0-9.,\s\-–~+/:]+(vnd|usd|eur|jpy|krw|cny|rmb|hkd|twd|sgd|thb|gbp|aud|cad|myr|idr|php|ntd|k|đ|d)"#,
+                with: "",
+                options: .regularExpression
+            )
         let remainingLetters = stripped.unicodeScalars.filter { CharacterSet.letters.contains($0) }
         return remainingLetters.isEmpty
     }
