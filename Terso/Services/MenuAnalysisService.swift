@@ -746,7 +746,7 @@ nonisolated struct MenuAnalysisService: Sendable {
     private static func buildMenuPrompt(targetLanguage: TranslationLanguage, ocrHints: [CameraTextBlock]) -> String {
         let ocrSection: String
         if !ocrHints.isEmpty {
-            let lines = ocrHints.prefix(40).map { block in
+            let lines = ocrHints.prefix(100).map { block in
                 let x = String(format: "%.3f", block.normalizedRect.minX)
                 let y = String(format: "%.3f", block.normalizedRect.minY)
                 let w = String(format: "%.3f", block.normalizedRect.width)

@@ -11,16 +11,16 @@ struct NormalizedBox: Codable, Hashable, Sendable {
 
     var isValid: Bool {
         guard x.isFinite, y.isFinite, w.isFinite, h.isFinite else { return false }
-        guard w >= 0.02, h >= 0.02, w <= 1.0, h <= 1.0 else { return false }
+        guard w >= 0.008, h >= 0.006, w <= 1.0, h <= 1.0 else { return false }
         guard x >= -0.05, y >= -0.05, x < 0.99, y < 0.99 else { return false }
         return true
     }
 
     var clampedRect: CGRect {
-        let cx = min(max(x, 0), 0.98)
-        let cy = min(max(y, 0), 0.98)
-        let cw = min(max(w, 0.02), 1.0 - cx)
-        let ch = min(max(h, 0.02), 1.0 - cy)
+        let cx = min(max(x, 0), 0.99)
+        let cy = min(max(y, 0), 0.99)
+        let cw = min(max(w, 0.008), 1.0 - cx)
+        let ch = min(max(h, 0.006), 1.0 - cy)
         return CGRect(x: cx, y: cy, width: cw, height: ch)
     }
 
@@ -136,11 +136,19 @@ struct CameraTextBlock: Identifiable, Equatable, Sendable {
 /// its printed `originalName` against pixel-accurate on-device Vision OCR text lines first,
 /// falling back to the AI model's `textBox` / `dishImageBox`.
 nonisolated enum MenuDishLocator {
-    static func locateBox(for dish: MenuDishItem, in ocrBlocks: [CameraTextBlock]) -> NormalizedBox? {
+    struct OCRMatch: Sendable {
+        let box: NormalizedBox
+        let blockIndex: Int
+        let score: Double
+    }
+
+    static func locateOCRMatch(
+        for dish: MenuDishItem,
+        in ocrBlocks: [CameraTextBlock],
+        minScore: Double = 0.45
+    ) -> OCRMatch? {
         let query = normalize(dish.originalName)
-        guard !query.isEmpty, !ocrBlocks.isEmpty else {
-            return dish.textBox ?? dish.dishImageBox
-        }
+        guard !query.isEmpty, !ocrBlocks.isEmpty else { return nil }
 
         let queryTokens = tokens(from: query)
         let queryBigrams = bigrams(from: query)
@@ -164,13 +172,13 @@ nonisolated enum MenuDishLocator {
                     score += (0.18 - dist) * 0.7
                 }
             }
-            if score >= 0.45 {
+            if score >= minScore {
                 scored.append((idx, score, block.normalizedRect))
             }
         }
 
         guard let best = scored.max(by: { $0.score < $1.score }) else {
-            return dish.textBox ?? dish.dishImageBox
+            return nil
         }
 
         // Merge an immediately adjacent line in the same column if it also matches part of the dish name
@@ -214,11 +222,149 @@ nonisolated enum MenuDishLocator {
             w: Double(mergedRect.size.width),
             h: Double(mergedRect.size.height)
         )
-        return box.isValid ? box : (dish.textBox ?? dish.dishImageBox)
+        guard box.isValid else { return nil }
+        return OCRMatch(box: box, blockIndex: best.index, score: best.score)
+    }
+
+    static func locateBox(for dish: MenuDishItem, in ocrBlocks: [CameraTextBlock]) -> NormalizedBox? {
+        if let match = locateOCRMatch(for: dish, in: ocrBlocks) {
+            return match.box
+        }
+        return dish.textBox ?? dish.dishImageBox
+    }
+
+    /// Order-aware locator: falls back to unclaimed OCR blocks in the vertical gap between
+    /// adjacent matched dishes in the same column, or smooth column interpolation if OCR missed the line.
+    static func locateBox(
+        for dish: MenuDishItem,
+        at index: Int?,
+        in allDishes: [MenuDishItem],
+        ocrBlocks: [CameraTextBlock]
+    ) -> NormalizedBox? {
+        if let direct = locateBox(for: dish, in: ocrBlocks) {
+            return direct
+        }
+        guard let idx = index ?? allDishes.firstIndex(where: { $0.id == dish.id }),
+              !allDishes.isEmpty
+        else { return nil }
+
+        // Find nearest located previous and next dishes to establish column & vertical bounds.
+        var prevMatch: (dishIdx: Int, box: NormalizedBox, blockIdx: Int?)?
+        if idx > 0 {
+            for j in stride(from: idx - 1, through: max(0, idx - 3), by: -1) {
+                if let m = locateOCRMatch(for: allDishes[j], in: ocrBlocks) {
+                    prevMatch = (j, m.box, m.blockIndex)
+                    break
+                } else if let b = allDishes[j].textBox {
+                    prevMatch = (j, b, nil)
+                    break
+                }
+            }
+        }
+
+        var nextMatch: (dishIdx: Int, box: NormalizedBox, blockIdx: Int?)?
+        if idx + 1 < allDishes.count {
+            for k in (idx + 1)...min(allDishes.count - 1, idx + 3) {
+                if let m = locateOCRMatch(for: allDishes[k], in: ocrBlocks) {
+                    nextMatch = (k, m.box, m.blockIndex)
+                    break
+                } else if let b = allDishes[k].textBox {
+                    nextMatch = (k, b, nil)
+                    break
+                }
+            }
+        }
+
+        // Case 1: Both neighbors found in the same column -> look for an unclaimed OCR line between them, else interpolate.
+        if let prev = prevMatch, let next = nextMatch,
+           abs(prev.box.x - next.box.x) < 0.20,
+           next.box.y > prev.box.y,
+           next.box.y - prev.box.y < 0.28 {
+            let minY = prev.box.y + prev.box.h * 0.45
+            let maxY = next.box.y + next.box.h * 0.55
+            let colMinX = min(prev.box.x, next.box.x) - 0.08
+            let colMaxX = max(prev.box.x + prev.box.w, next.box.x + next.box.w) + 0.08
+
+            let gapCandidates = ocrBlocks.enumerated().filter { bIdx, block in
+                guard bIdx != prev.blockIdx && bIdx != next.blockIdx else { return false }
+                let midY = Double(block.normalizedRect.midY)
+                let midX = Double(block.normalizedRect.midX)
+                return midY > minY && midY < maxY && midX >= colMinX && midX <= colMaxX
+            }
+
+            if !gapCandidates.isEmpty {
+                let query = normalize(dish.originalName)
+                let queryTokens = tokens(from: query)
+                let queryBigrams = bigrams(from: query)
+                let transQuery = normalize(dish.translatedName)
+                let bestGap = gapCandidates.max { a, b in
+                    let scoreA = max(
+                        similarity(query: query, queryTokens: queryTokens, queryBigrams: queryBigrams, candidate: normalize(a.element.sourceText)),
+                        transQuery.isEmpty ? 0 : similarity(query: transQuery, queryTokens: tokens(from: transQuery), queryBigrams: bigrams(from: transQuery), candidate: normalize(a.element.translatedText))
+                    )
+                    let scoreB = max(
+                        similarity(query: query, queryTokens: queryTokens, queryBigrams: queryBigrams, candidate: normalize(b.element.sourceText)),
+                        transQuery.isEmpty ? 0 : similarity(query: transQuery, queryTokens: tokens(from: transQuery), queryBigrams: bigrams(from: transQuery), candidate: normalize(b.element.translatedText))
+                    )
+                    return scoreA < scoreB
+                }
+                if let rect = bestGap?.element.normalizedRect {
+                    let box = NormalizedBox(
+                        x: Double(rect.origin.x),
+                        y: Double(rect.origin.y),
+                        w: Double(rect.size.width),
+                        h: Double(rect.size.height)
+                    )
+                    if box.isValid { return box }
+                }
+            }
+
+            // Smooth vertical interpolation between prev and next dishes.
+            let t = Double(idx - prev.dishIdx) / Double(max(1, next.dishIdx - prev.dishIdx))
+            let interpX = prev.box.x + (next.box.x - prev.box.x) * t
+            let interpY = prev.box.y + (next.box.y - prev.box.y) * t
+            let interpW = (prev.box.w + next.box.w) * 0.5
+            let interpH = (prev.box.h + next.box.h) * 0.5
+            let box = NormalizedBox(x: interpX, y: interpY, w: interpW, h: interpH)
+            if box.isValid { return box }
+        }
+
+        // Case 2: Only immediate previous neighbor matched -> check next OCR line directly beneath in same column.
+        if let prev = prevMatch, prev.dishIdx == idx - 1 {
+            let below = ocrBlocks.enumerated()
+                .filter { bIdx, block in
+                    guard bIdx != prev.blockIdx else { return false }
+                    let gapY = Double(block.normalizedRect.minY) - (prev.box.y + prev.box.h)
+                    let alignedX = abs(Double(block.normalizedRect.minX) - prev.box.x) < 0.10
+                    return gapY >= -0.004 && gapY <= 0.045 && alignedX
+                }
+                .min { $0.element.normalizedRect.minY < $1.element.normalizedRect.minY }
+            if let rect = below?.element.normalizedRect {
+                let box = NormalizedBox(
+                    x: Double(rect.origin.x),
+                    y: Double(rect.origin.y),
+                    w: Double(rect.size.width),
+                    h: Double(rect.size.height)
+                )
+                if box.isValid { return box }
+            }
+        }
+
+        return nil
     }
 
     private static func normalize(_ text: String) -> String {
-        let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+        // Explicit Latin letter folding for characters that Unicode NFD `.diacriticInsensitive` does not decompose
+        // (most notably Vietnamese Đ/đ, plus Nordic/Polish/German letters).
+        let preFolded = text
+            .replacingOccurrences(of: "Đ", with: "D")
+            .replacingOccurrences(of: "đ", with: "d")
+            .replacingOccurrences(of: "Ø", with: "O")
+            .replacingOccurrences(of: "ø", with: "o")
+            .replacingOccurrences(of: "Ł", with: "L")
+            .replacingOccurrences(of: "ł", with: "l")
+            .replacingOccurrences(of: "ß", with: "ss")
+        let folded = preFolded.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
         let scalars = folded.unicodeScalars.map { scalar -> Character in
             if CharacterSet.alphanumerics.contains(scalar) || CharacterSet.whitespaces.contains(scalar) {
                 return Character(scalar)
@@ -243,6 +389,33 @@ nonisolated enum MenuDishLocator {
             set.insert(String(chars[i...i + 1]))
         }
         return set
+    }
+
+    private static func levenshteinSimilarity(_ a: String, _ b: String) -> Double {
+        let lhs = Array(a)
+        let rhs = Array(b)
+        let maxLen = max(lhs.count, rhs.count)
+        guard maxLen >= 3 else { return 0 }
+        // Quick length-difference short circuit (cannot reach >= 0.65 if length differs by > 35%).
+        if Double(abs(lhs.count - rhs.count)) / Double(maxLen) > 0.40 { return 0 }
+
+        var prev = Array(0...rhs.count)
+        var curr = Array(repeating: 0, count: rhs.count + 1)
+        for i in 1...lhs.count {
+            curr[0] = i
+            for j in 1...rhs.count {
+                let cost = lhs[i - 1] == rhs[j - 1] ? 0 : 1
+                curr[j] = min(
+                    prev[j] + 1,
+                    curr[j - 1] + 1,
+                    prev[j - 1] + cost
+                )
+            }
+            swap(&prev, &curr)
+        }
+        let dist = prev[rhs.count]
+        let sim = 1.0 - Double(dist) / Double(maxLen)
+        return sim >= 0.65 ? sim : 0
     }
 
     private static func similarity(
@@ -284,7 +457,8 @@ nonisolated enum MenuDishLocator {
             bigramScore = 0
         }
 
-        return max(tokenScore, bigramScore)
+        let editScore = levenshteinSimilarity(compactQ, compactC)
+        return max(tokenScore, bigramScore, editScore)
     }
 }
 

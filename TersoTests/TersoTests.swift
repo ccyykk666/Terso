@@ -352,5 +352,36 @@ struct TersoTests {
         )
         let fallbackBox = try #require(MenuDishLocator.locateBox(for: fallbackDish, in: ocrBlocks))
         #expect(abs(fallbackBox.y - 0.26) < 0.001)
+
+        // Compact single-line height (< 0.02, e.g. PHỞ GÂN at h=0.017), OCR typo (PHỞ CÂN), and neighbor fallback.
+        let denseMenuOCR: [CameraTextBlock] = [
+            CameraTextBlock(
+                id: "gau",
+                sourceText: "PHỞ GẦU",
+                translatedText: "牛肉粉丝汤",
+                normalizedRect: CGRect(x: 0.06, y: 0.29, width: 0.22, height: 0.021),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "gan",
+                sourceText: "PHỞ CÂN",
+                translatedText: "筋膜谱",
+                normalizedRect: CGRect(x: 0.06, y: 0.32, width: 0.20, height: 0.017),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "bovien",
+                sourceText: "PHỞ BÒ VIÊN",
+                translatedText: "牛肉丸",
+                normalizedRect: CGRect(x: 0.06, y: 0.35, width: 0.26, height: 0.018),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+        ]
+        let gauDish = MenuDishItem(translatedName: "牛胸肉河粉", originalName: "PHỞ GẦU")
+        let ganDish = MenuDishItem(translatedName: "牛筋河粉", originalName: "PHỞ GÂN")
+        let bovienDish = MenuDishItem(translatedName: "牛肉丸河粉", originalName: "PHỞ BÒ VIÊN")
+        let ganLocated = try #require(MenuDishLocator.locateBox(for: ganDish, at: 1, in: [gauDish, ganDish, bovienDish], ocrBlocks: denseMenuOCR))
+        #expect(abs(ganLocated.y - 0.32) < 0.001)
+        #expect(abs(ganLocated.h - 0.017) < 0.001)
     }
 }

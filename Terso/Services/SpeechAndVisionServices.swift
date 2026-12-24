@@ -349,42 +349,80 @@ nonisolated enum VisionOCRService {
         }
     }
 
-    /// Samples a small border strip around the recognized box to blend translated overlays naturally.
+    /// Samples the perimeter border pixels around the recognized text box (avoiding bold ink inside the box)
+    /// and computes the interquartile mean by luminance so paper backgrounds stay uniform while dark banners stay dark.
     private static func sampleBackgroundColor(
         in cgImage: CGImage,
         normalizedTopLeftRect rect: CGRect
     ) -> (Double, Double, Double, Bool) {
-        let width = CGFloat(cgImage.width)
-        let height = CGFloat(cgImage.height)
+        let imgW = CGFloat(cgImage.width)
+        let imgH = CGFloat(cgImage.height)
+        let rawRect = CGRect(
+            x: rect.minX * imgW,
+            y: rect.minY * imgH,
+            width: rect.width * imgW,
+            height: rect.height * imgH
+        )
+        let expanded = rawRect.insetBy(dx: -3, dy: -3)
+        let clippedX = max(0, min(imgW - 2, expanded.minX))
+        let clippedY = max(0, min(imgH - 2, expanded.minY))
         let sampleRect = CGRect(
-            x: max(0, min(width - 2, rect.minX * width)),
-            y: max(0, min(height - 2, rect.minY * height)),
-            width: max(2, min(width - rect.minX * width, rect.width * width)),
-            height: max(2, min(height - rect.minY * height, rect.height * height))
+            x: clippedX,
+            y: clippedY,
+            width: max(2, min(imgW - clippedX, expanded.width)),
+            height: max(2, min(imgH - clippedY, expanded.height))
         ).integral
 
         guard let cropped = cgImage.cropping(to: sampleRect) else {
             return (0.95, 0.94, 0.91, false)
         }
-        var pixel = [UInt8](repeating: 0, count: 4)
+
+        let gridW = 20
+        let gridH = 10
+        var pixels = [UInt8](repeating: 0, count: gridW * gridH * 4)
         guard let context = CGContext(
-            data: &pixel,
-            width: 1,
-            height: 1,
+            data: &pixels,
+            width: gridW,
+            height: gridH,
             bitsPerComponent: 8,
-            bytesPerRow: 4,
+            bytesPerRow: gridW * 4,
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
             return (0.95, 0.94, 0.91, false)
         }
         context.interpolationQuality = .low
-        context.draw(cropped, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        context.draw(cropped, in: CGRect(x: 0, y: 0, width: gridW, height: gridH))
 
-        let r = Double(pixel[0]) / 255.0
-        let g = Double(pixel[1]) / 255.0
-        let b = Double(pixel[2]) / 255.0
+        // Collect strictly perimeter border pixels (top, bottom, left, right edges) where paper/banner background lives.
+        var borderSamples: [(lum: Double, r: Double, g: Double, b: Double)] = []
+        borderSamples.reserveCapacity((gridW + gridH) * 2)
+        for y in 0..<gridH {
+            for x in 0..<gridW {
+                if y == 0 || y == gridH - 1 || x == 0 || x == gridW - 1 {
+                    let offset = (y * gridW + x) * 4
+                    let r = Double(pixels[offset]) / 255.0
+                    let g = Double(pixels[offset + 1]) / 255.0
+                    let b = Double(pixels[offset + 2]) / 255.0
+                    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    borderSamples.append((lum, r, g, b))
+                }
+            }
+        }
+        guard !borderSamples.isEmpty else {
+            return (0.95, 0.94, 0.91, false)
+        }
+
+        borderSamples.sort { $0.lum < $1.lum }
+        // Interquartile mean (25%..75% by luminance) rejects stray ink strokes touching any edge.
+        let lo = borderSamples.count / 4
+        let hi = max(lo + 1, (borderSamples.count * 3) / 4)
+        let slice = borderSamples[lo..<hi]
+        let count = Double(slice.count)
+        let r = slice.reduce(0.0) { $0 + $1.r } / count
+        let g = slice.reduce(0.0) { $0 + $1.g } / count
+        let b = slice.reduce(0.0) { $0 + $1.b } / count
         let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        return (r, g, b, luminance < 0.52)
+        return (r, g, b, luminance < 0.46)
     }
 }
