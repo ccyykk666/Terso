@@ -1217,7 +1217,7 @@ final class AppState {
             startAutoRoutedTranslation(text: text, direction: direction, requestID: requestID)
         } else {
             debounceTask = Task {
-                try? await Task.sleep(for: .milliseconds(220))
+                try? await Task.sleep(for: .milliseconds(150))
                 guard !Task.isCancelled, self.activeRequestID == requestID else { return }
                 self.startAutoRoutedTranslation(text: text, direction: direction, requestID: requestID)
             }
@@ -1257,7 +1257,7 @@ final class AppState {
             defer { relay.localDraftTask?.cancel() }
 
             // Dual-track "instant draft + cloud polish" when Cloud AI leads and an offline pack is installed:
-            // if Cloud AI takes > 350ms to emit its first token, immediately display the local translation
+            // if Cloud AI takes > 120ms to emit its first token, immediately display the local translation
             // while keeping `isTranslating = true`, then seamlessly upgrade when Cloud AI arrives.
             if order.first == .customModel {
                 let clock = ContinuousClock()
@@ -1271,7 +1271,7 @@ final class AppState {
                     guard !Task.isCancelled, self.activeRequestID == requestID else { return }
                     relay.localDraftText = draft
                     let elapsed = clock.now - startedAt
-                    let threshold = Duration.milliseconds(350)
+                    let threshold = Duration.milliseconds(120)
                     if elapsed < threshold {
                         try? await Task.sleep(for: threshold - elapsed)
                     }
@@ -1367,6 +1367,12 @@ final class AppState {
                     let systemResult: String?
                     if let cachedDraft = relay.localDraftText, !cachedDraft.isEmpty {
                         systemResult = cachedDraft
+                    } else if let directFast = await LocalTranslationBridge.fastInstalledTranslate(
+                        text: text,
+                        source: src,
+                        target: dst
+                    ), !directFast.isEmpty {
+                        systemResult = directFast
                     } else {
                         systemResult = await runSystemTranslationAsync(
                             text: text,
@@ -1733,46 +1739,90 @@ final class AppState {
         let appleSystemPrompt = renderedPrompt(for: .appleIntelligence, source: src, targetLanguage: dst, includeUsageNote: false)
 
         Task {
+            @MainActor final class ConversationDraftRelay {
+                var localDraftText: String?
+                var receivedPrimaryFirstChunk = false
+                var localDraftTask: Task<Void, Never>?
+            }
+            let relay = ConversationDraftRelay()
+            defer { relay.localDraftTask?.cancel() }
+
+            // 300ms local instant-draft fallback while Cloud AI streams spoken conversation.
+            if order.first == .customModel {
+                let clock = ContinuousClock()
+                let startedAt = clock.now
+                relay.localDraftTask = Task { @MainActor in
+                    guard let draft = await LocalTranslationBridge.fastInstalledTranslate(
+                        text: text,
+                        source: src,
+                        target: dst
+                    ) else { return }
+                    guard !Task.isCancelled else { return }
+                    relay.localDraftText = draft
+                    let elapsed = clock.now - startedAt
+                    let threshold = Duration.milliseconds(300)
+                    if elapsed < threshold {
+                        try? await Task.sleep(for: threshold - elapsed)
+                    }
+                    guard !Task.isCancelled, !relay.receivedPrimaryFirstChunk else { return }
+                    if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }),
+                       self.conversationTurns[idx].translatedText.isEmpty {
+                        self.conversationTurns[idx].translatedText = draft
+                    }
+                }
+            }
+
             for engine in order {
                 switch engine {
                 case .customModel:
                     let credentials = await resolveOrderedAICredentials()
                     for credential in credentials {
-                        do {
-                            let stream = customModelService.streamTranslate(
-                                text: text,
-                                source: src,
-                                target: dst,
-                                includeUsageNote: false,
-                                customSystemPrompt: cloudSystemPrompt,
-                                credential: credential
-                            )
-                            var finalResult = ""
-                            for try await partial in stream {
-                                finalResult = partial.translatedText
-                                if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
-                                    self.conversationTurns[idx].translatedText = partial.translatedText
-                                }
-                            }
-                            if !finalResult.isEmpty {
-                                if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
-                                    self.conversationTurns[idx].isStreaming = false
-                                }
-                                self.persistRecord(
-                                    sourceText: text,
-                                    output: TranslationOutput(translatedText: finalResult),
+                        // Lock live speech conversation to the model's fastest supported reasoning tier + 2.5s TTFT watchdog.
+                        let fastCredential = ResolvedAICredential(
+                            channel: credential.channel,
+                            badgeLabel: credential.badgeLabel,
+                            transport: credential.transport,
+                            bearerToken: credential.bearerToken,
+                            textModel: credential.textModel,
+                            visionModel: credential.visionModel,
+                            reasoningEffort: credential.fastestReasoningEffort,
+                            fastestReasoningEffort: credential.fastestReasoningEffort,
+                            extraHeaders: credential.extraHeaders
+                        )
+                        if let finalResult = await runConversationStreamWithFirstChunkTimeout(
+                            timeoutSeconds: 2.5,
+                            turnID: turnID,
+                            onFirstChunk: {
+                                relay.receivedPrimaryFirstChunk = true
+                                relay.localDraftTask?.cancel()
+                            },
+                            streamProvider: {
+                                self.customModelService.streamTranslate(
+                                    text: text,
                                     source: src,
                                     target: dst,
-                                    engine: .customModel,
-                                    engineDetail: credential.badgeLabel
+                                    includeUsageNote: false,
+                                    customSystemPrompt: cloudSystemPrompt,
+                                    credential: fastCredential
                                 )
-                                if self.autoSpeakConversation {
-                                    self.speechSynthesizer.speak(finalResult, language: dst, identifier: turnID.uuidString)
-                                }
-                                return
                             }
-                        } catch {
-                            continue
+                        ) {
+                            if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
+                                self.conversationTurns[idx].translatedText = finalResult
+                                self.conversationTurns[idx].isStreaming = false
+                            }
+                            self.persistRecord(
+                                sourceText: text,
+                                output: TranslationOutput(translatedText: finalResult),
+                                source: src,
+                                target: dst,
+                                engine: .customModel,
+                                engineDetail: credential.badgeLabel
+                            )
+                            if self.autoSpeakConversation {
+                                self.speechSynthesizer.speak(finalResult, language: dst, identifier: turnID.uuidString)
+                            }
+                            return
                         }
                     }
 
@@ -1784,51 +1834,63 @@ final class AppState {
                     let fixtureOn = false
                     #endif
                     if fixtureOn || appleIntelligenceAvailability.isAvailable {
-                        do {
-                            let stream = appleIntelligenceService.streamTranslate(
-                                text: text,
-                                source: src,
-                                target: dst,
-                                customInstructions: appleSystemPrompt,
-                                debugFixtureEnabled: fixtureOn
-                            )
-                            var finalResult = ""
-                            for try await partial in stream {
-                                finalResult = partial.translatedText
-                                if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
-                                    self.conversationTurns[idx].translatedText = partial.translatedText
-                                }
-                            }
-                            if !finalResult.isEmpty {
-                                if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
-                                    self.conversationTurns[idx].isStreaming = false
-                                }
-                                self.persistRecord(
-                                    sourceText: text,
-                                    output: TranslationOutput(translatedText: finalResult, isDebugFixture: fixtureOn),
+                        if let finalResult = await runConversationStreamWithFirstChunkTimeout(
+                            timeoutSeconds: appleTimeoutSeconds,
+                            turnID: turnID,
+                            onFirstChunk: {
+                                relay.receivedPrimaryFirstChunk = true
+                                relay.localDraftTask?.cancel()
+                            },
+                            streamProvider: {
+                                self.appleIntelligenceService.streamTranslate(
+                                    text: text,
                                     source: src,
                                     target: dst,
-                                    engine: .appleIntelligence,
-                                    engineDetail: "Apple 智能"
+                                    customInstructions: appleSystemPrompt,
+                                    debugFixtureEnabled: fixtureOn
                                 )
-                                if self.autoSpeakConversation {
-                                    self.speechSynthesizer.speak(finalResult, language: dst, identifier: turnID.uuidString)
-                                }
-                                return
                             }
-                        } catch {
-                            continue
+                        ) {
+                            if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
+                                self.conversationTurns[idx].translatedText = finalResult
+                                self.conversationTurns[idx].isStreaming = false
+                            }
+                            self.persistRecord(
+                                sourceText: text,
+                                output: TranslationOutput(translatedText: finalResult, isDebugFixture: fixtureOn),
+                                source: src,
+                                target: dst,
+                                engine: .appleIntelligence,
+                                engineDetail: "Apple 智能"
+                            )
+                            if self.autoSpeakConversation {
+                                self.speechSynthesizer.speak(finalResult, language: dst, identifier: turnID.uuidString)
+                            }
+                            return
                         }
                     }
 
                 case .systemTranslation:
-                    if let result = await runSystemTranslationAsync(
+                    relay.localDraftTask?.cancel()
+                    let directOrBridgeResult: String?
+                    if let cachedDraft = relay.localDraftText, !cachedDraft.isEmpty {
+                        directOrBridgeResult = cachedDraft
+                    } else if let directFast = await LocalTranslationBridge.fastInstalledTranslate(
                         text: text,
                         source: src,
-                        target: dst,
-                        direction: .source,
-                        requestID: UUID()
-                    ), !result.isEmpty {
+                        target: dst
+                    ), !directFast.isEmpty {
+                        directOrBridgeResult = directFast
+                    } else {
+                        directOrBridgeResult = await runSystemTranslationAsync(
+                            text: text,
+                            source: src,
+                            target: dst,
+                            direction: .source,
+                            requestID: UUID()
+                        )
+                    }
+                    if let result = directOrBridgeResult, !result.isEmpty {
                         if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
                             self.conversationTurns[idx].translatedText = result
                             self.conversationTurns[idx].isStreaming = false
@@ -1849,10 +1911,78 @@ final class AppState {
                 }
             }
 
+            if let fallbackDraft = relay.localDraftText, !fallbackDraft.isEmpty {
+                if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
+                    self.conversationTurns[idx].translatedText = fallbackDraft
+                    self.conversationTurns[idx].isStreaming = false
+                }
+                self.persistRecord(
+                    sourceText: text,
+                    output: TranslationOutput(translatedText: fallbackDraft),
+                    source: src,
+                    target: dst,
+                    engine: .systemTranslation,
+                    engineDetail: "系统翻译"
+                )
+                if self.autoSpeakConversation {
+                    self.speechSynthesizer.speak(fallbackDraft, language: dst, identifier: turnID.uuidString)
+                }
+                return
+            }
+
             if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
                 self.conversationTurns[idx].translatedText = "暂不可译"
                 self.conversationTurns[idx].isStreaming = false
             }
+        }
+    }
+
+    /// Streams a conversation turn while enforcing a strict first-token timeout so stalled channels fail over cleanly.
+    private func runConversationStreamWithFirstChunkTimeout(
+        timeoutSeconds: Double,
+        turnID: UUID,
+        onFirstChunk: (@MainActor () -> Void)? = nil,
+        streamProvider: () -> AsyncThrowingStream<TranslationOutput, Error>
+    ) async -> String? {
+        let stream = streamProvider()
+        var receivedFirstChunk = false
+        var latestText = ""
+
+        let streamTask = Task { () throws -> String in
+            for try await partial in stream {
+                try Task.checkCancellation()
+                let text = partial.translatedText
+                await MainActor.run {
+                    if !receivedFirstChunk, !text.isEmpty {
+                        receivedFirstChunk = true
+                        onFirstChunk?()
+                    }
+                    latestText = text
+                    if let idx = self.conversationTurns.firstIndex(where: { $0.id == turnID }) {
+                        self.conversationTurns[idx].translatedText = text
+                    }
+                }
+            }
+            return await MainActor.run { latestText }
+        }
+
+        let watchdogTask = Task {
+            try? await Task.sleep(for: .milliseconds(Int(timeoutSeconds * 1000)))
+            let shouldCancel = await MainActor.run { !receivedFirstChunk && !Task.isCancelled }
+            if shouldCancel {
+                streamTask.cancel()
+            }
+        }
+
+        do {
+            let result = try await streamTask.value
+            watchdogTask.cancel()
+            let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        } catch {
+            watchdogTask.cancel()
+            let partial = latestText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return partial.isEmpty ? nil : partial
         }
     }
 

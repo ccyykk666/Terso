@@ -687,10 +687,18 @@ nonisolated enum MenuAnalysisParser {
 }
 
 nonisolated struct MenuAnalysisService: Sendable {
+    static let lowDetailMaxDimension: CGFloat = 512
+    static let lowDetailJPEGQuality: CGFloat = 0.42
+
     private let session: URLSession
 
-    init(session: URLSession = .shared) {
+    init(session: URLSession = TersoFastNetworkSession.shared) {
         self.session = session
+    }
+
+    static func lowDetailJPEGData(from image: UIImage) -> Data? {
+        image.tersoNormalizedUpright(maxDimension: lowDetailMaxDimension)
+            .jpegData(compressionQuality: lowDetailJPEGQuality)
     }
 
     func analyze(
@@ -753,10 +761,10 @@ nonisolated struct MenuAnalysisService: Sendable {
                 let jpegData: Data?
                 if hasOCRHints, let cached = preencodedLowDetailJPEG {
                     jpegData = cached
+                } else if hasOCRHints {
+                    jpegData = Self.lowDetailJPEGData(from: image)
                 } else {
-                    let maxDim: CGFloat = hasOCRHints ? 768 : 1120
-                    let quality: CGFloat = hasOCRHints ? 0.50 : 0.65
-                    jpegData = image.tersoNormalizedUpright(maxDimension: maxDim).jpegData(compressionQuality: quality)
+                    jpegData = image.tersoNormalizedUpright(maxDimension: 1120).jpegData(compressionQuality: 0.65)
                 }
                 guard let jpegData else {
                     lastFailure = .requestFailed("图片处理失败")
@@ -1335,11 +1343,20 @@ nonisolated struct MenuAnalysisService: Sendable {
         return accumulated
     }
 
-    private static func buildMenuPrompt(targetLanguage: TranslationLanguage, ocrHints: [CameraTextBlock]) -> String {
+    static func buildMenuPrompt(targetLanguage: TranslationLanguage, ocrHints: [CameraTextBlock]) -> String {
         let ocrSection: String
         if !ocrHints.isEmpty {
             let lines = ocrHints
-                .filter { !$0.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .filter { block in
+                    let trimmed = block.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return false }
+                    // Drop pure metadata (addresses, phones, years/slogans) before sending to cloud prefill,
+                    // while keeping MENU/section headings & prices for layout/category/shared-price grounding.
+                    if MenuAnalysisParser.isLikelyMenuTitle(trimmed) { return true }
+                    if MenuAnalysisParser.recognizedCategoryTitle(from: trimmed) != nil { return true }
+                    if MenuAnalysisParser.isLikelyPriceLine(trimmed) { return true }
+                    return !MenuAnalysisParser.isLikelyMetadataOrMenuTitle(trimmed)
+                }
                 .prefix(80)
                 .map { block in
                     let x = String(format: "%.2f", block.normalizedRect.minX)
@@ -1347,39 +1364,24 @@ nonisolated struct MenuAnalysisService: Sendable {
                     return "[\(x),\(y)] \(block.sourceText)"
                 }
                 .joined(separator: "\n")
-            ocrSection = """
-            High-res on-device OCR text with [x,y] top-left positions (rely on exact spelling here; use the image for layout, section grouping & shared prices):
-            \(lines)
-            """
+            ocrSection = "OCR [x,y]:\n\(lines)\n"
         } else {
             ocrSection = ""
         }
 
         return """
-        Analyze this menu photo. Output ONLY ultra-compact pipe-delimited lines (NO markdown, NO JSON, NO explanations).
-        Target language for ALL dish names and categories: \(targetLanguage.displayName) (\(targetLanguage.englishName)).
-        \(ocrSection)
-        Exact line format:
-        M|<1 if menu else 0>|<BCP-47 lang e.g. vi-VN>|<3-letter ISO currency e.g. VND or empty>
-        C|<section category in \(targetLanguage.displayName)>
-        D|<dish name in \(targetLanguage.displayName)>|<exact printed dish name>|<numeric price > 0 or empty>
-        (If NOT a menu, output `M|0|<lang>|` followed by `T|<translated paragraph>` lines.)
-
-        Example:
-        M|1|vi-VN|VND
-        C|主菜
-        D|生牛肉河粉|PHỞ TÁI|50000
-        D|生牛肉牛腱河粉|PHỞ TÁI BẮP|60000
-        C|配菜
-        D|油条|QUẨY|10000
-
-        Strict rules:
-        - NEVER invent dishes not printed in the photo.
-        - Include ONLY real orderable food/drink items. Strictly SKIP top restaurant name/shop sign/brand logo above MENU / THỰC ĐƠN or the first section header (e.g. "Phở Bát Đàn"), slogans ("SINCE 1984"), addresses ("ĐC:"), phones ("ĐT:"), and section headings themselves. Never assign a shared price to a restaurant name.
-        - Emit `C|<category>` in original menu order matching printed section headings translated into \(targetLanguage.displayName) (MÓN CHÍNH->主菜, MÓN THÊM/MÓN PHỤ->配菜, THỨC UỐNG/ĐỒ UỐNG->饮品, TRÁNG MIỆNG->甜品, APPETIZERS/STARTERS->前菜, MAINS->主菜, SIDES/EXTRAS->配菜/加料, DRINKS->饮品). Omit `C|` if the menu has no sections.
-        - Use authentic culinary \(targetLanguage.displayName) (e.g. PHỞ TÁI=生牛肉河粉, PHỞ NẠM=牛腩河粉, PHỞ GẦU=牛胸肉河粉, PHỞ GÂN=牛筋河粉, PHỞ BÒ VIÊN=牛肉丸河粉, PHỞ THẬP CẨM=综合牛肉河粉, PHỞ TÁI BẮP=生牛肉牛腱河粉, QUẨY=油条, TRỨNG CHẦN=溏心蛋).
-        - Prices must be plain positive numbers only (40.000VND->40000, 50K->50000, range 50.000-60.000->50000); leave empty (NEVER 0) if unpriced. Apply any shared bracketed/vertical-bar price to every dish in that group.
-        - Do NOT output coordinates, descriptions, ingredients, or tags.
+        Menu photo -> raw pipe lines ONLY (no markdown/JSON/extra text). Target: \(targetLanguage.displayName) (\(targetLanguage.englishName)).
+        \(ocrSection)Format:
+        M|<1|0>|<BCP-47 lang>|<3-letter ISO currency or empty>
+        C|<section in \(targetLanguage.displayName)>
+        D|<dish in \(targetLanguage.displayName)>|<exact printed dish>|<number > 0 or empty>
+        Non-menu: `M|0|<lang>|` then `T|<translated paragraph>`.
+        Rules:
+        - Use OCR for exact spelling, image for layout/sections/shared prices; never invent dishes.
+        - Real orderable food/drinks ONLY. Skip shop signs above MENU/first section (e.g. Phở Bát Đàn), slogans, addresses, phones, section headers; never apply shared prices to shop names.
+        - Emit `C|` in menu order (MÓN CHÍNH->主菜, MÓN THÊM/PHỤ->配菜, THỨC UỐNG->饮品, TRÁNG MIỆNG->甜品); omit `C|` if flat.
+        - Culinary terms: PHỞ TÁI=生牛肉河粉, NẠM=牛腩河粉, GẦU=牛胸肉河粉, GÂN=牛筋河粉, BÒ VIÊN=牛肉丸河粉, THẬP CẨM=综合牛肉河粉, TÁI BẮP=生牛肉牛腱河粉, QUẨY=油条, TRỨNG CHẦN=溏心蛋.
+        - Prices: plain digits > 0 (40.000VND->40000, 50K->50000); empty (never 0) if unpriced; expand bracketed shared prices. No coords/notes/tags.
         """
     }
 

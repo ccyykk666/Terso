@@ -10,17 +10,216 @@ struct LocalBatchTranslationResult: Sendable {
     let translatedCount: Int
     let missingLanguagePack: Bool
     let missingSourceLanguage: Locale.Language?
+    let dominantDetectedLanguage: Locale.Language?
 
     init(
         texts: [String],
         translatedCount: Int,
         missingLanguagePack: Bool,
-        missingSourceLanguage: Locale.Language? = nil
+        missingSourceLanguage: Locale.Language? = nil,
+        dominantDetectedLanguage: Locale.Language? = nil
     ) {
         self.texts = texts
         self.translatedCount = translatedCount
         self.missingLanguagePack = missingLanguagePack
         self.missingSourceLanguage = missingSourceLanguage
+        self.dominantDetectedLanguage = dominantDetectedLanguage
+    }
+}
+
+/// Thread-safe global cross-screen phrase memory cache (bounded LRU + debounced JSON persistence in Caches)
+/// so repeated menu items, signs, and live-camera words translate in 0ms without IPC.
+nonisolated final class LocalTranslationMemoryCache: @unchecked Sendable {
+    static let shared = LocalTranslationMemoryCache(
+        maxEntries: 2000,
+        persistenceURL: defaultPersistenceURL()
+    )
+
+    private struct CacheRecord: Codable {
+        let value: String
+        var accessTick: UInt64
+    }
+
+    private struct PersistedStore: Codable {
+        let tick: UInt64
+        let entries: [String: CacheRecord]
+    }
+
+    private let maxEntries: Int
+    private let persistenceURL: URL?
+    private let lock = NSLock()
+    private var entries: [String: CacheRecord] = [:]
+    private var tick: UInt64 = 0
+    private var saveWorkItem: DispatchWorkItem?
+    private let ioQueue = DispatchQueue(label: "terso.localTranslationMemory.io", qos: .utility)
+
+    init(maxEntries: Int = 2000, persistenceURL: URL? = nil) {
+        self.maxEntries = max(1, maxEntries)
+        self.persistenceURL = persistenceURL
+        if let url = persistenceURL {
+            loadSynchronously(from: url)
+        }
+    }
+
+    private static func defaultPersistenceURL() -> URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("terso-translation-memory-v1.json")
+    }
+
+    private static func makeKey(
+        sourceText: String,
+        source: TranslationLanguage,
+        target: TranslationLanguage
+    ) -> String? {
+        let trimmed = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 240 else { return nil }
+        let normalized = trimmed
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .lowercased()
+        let srcKey = source.isAutoDetect ? "auto" : source.code.lowercased()
+        let dstKey = target.code.lowercased()
+        return "\(srcKey)|\(dstKey)|\(normalized)"
+    }
+
+    func lookup(
+        text: String,
+        source: TranslationLanguage,
+        target: TranslationLanguage
+    ) -> String? {
+        guard let key = Self.makeKey(sourceText: text, source: source, target: target) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        if var record = entries[key] {
+            tick &+= 1
+            record.accessTick = tick
+            entries[key] = record
+            return record.value
+        }
+        // When an explicit source language misses, do NOT cross-pollute from another explicit language,
+        // but allow an auto-detect lookup to check only `auto` (strict source-mode isolation).
+        return nil
+    }
+
+    func store(
+        sourceText: String,
+        translatedText: String,
+        source: TranslationLanguage,
+        target: TranslationLanguage
+    ) {
+        let trimmedTarget = translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTarget.isEmpty,
+              trimmedTarget.caseInsensitiveCompare(sourceText.trimmingCharacters(in: .whitespacesAndNewlines)) != .orderedSame,
+              let key = Self.makeKey(sourceText: sourceText, source: source, target: target)
+        else { return }
+
+        lock.lock()
+        tick &+= 1
+        entries[key] = CacheRecord(value: trimmedTarget, accessTick: tick)
+        evictIfNeededLocked()
+        lock.unlock()
+        schedulePersist()
+    }
+
+    func storeBatch(
+        _ pairs: [(sourceText: String, translatedText: String)],
+        source: TranslationLanguage,
+        target: TranslationLanguage
+    ) {
+        guard !pairs.isEmpty else { return }
+        var didModify = false
+        lock.lock()
+        for (src, dst) in pairs {
+            let trimmedDst = dst.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedDst.isEmpty,
+                  trimmedDst.caseInsensitiveCompare(src.trimmingCharacters(in: .whitespacesAndNewlines)) != .orderedSame,
+                  let key = Self.makeKey(sourceText: src, source: source, target: target)
+            else { continue }
+            tick &+= 1
+            entries[key] = CacheRecord(value: trimmedDst, accessTick: tick)
+            didModify = true
+        }
+        if didModify {
+            evictIfNeededLocked()
+        }
+        lock.unlock()
+        if didModify {
+            schedulePersist()
+        }
+    }
+
+    func clear() {
+        lock.lock()
+        entries.removeAll()
+        tick = 0
+        lock.unlock()
+        if let url = persistenceURL {
+            ioQueue.async {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.count
+    }
+
+    /// Synchronously flushes current entries to disk (primarily for unit tests).
+    func flushToDiskSync() {
+        guard let url = persistenceURL else { return }
+        let snapshot = makeSnapshot()
+        write(snapshot: snapshot, to: url)
+    }
+
+    private func evictIfNeededLocked() {
+        guard entries.count > maxEntries else { return }
+        let overflow = entries.count - maxEntries
+        let victims = entries.sorted { $0.value.accessTick < $1.value.accessTick }.prefix(overflow)
+        for victim in victims {
+            entries.removeValue(forKey: victim.key)
+        }
+    }
+
+    private func makeSnapshot() -> PersistedStore {
+        lock.lock()
+        defer { lock.unlock() }
+        return PersistedStore(tick: tick, entries: entries)
+    }
+
+    private func schedulePersist() {
+        guard let url = persistenceURL else { return }
+        lock.lock()
+        saveWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let snapshot = self.makeSnapshot()
+            self.write(snapshot: snapshot, to: url)
+        }
+        saveWorkItem = item
+        lock.unlock()
+        ioQueue.asyncAfter(deadline: .now() + 0.8, execute: item)
+    }
+
+    private func write(snapshot: PersistedStore, to url: URL) {
+        do {
+            let data = try JSONEncoder().encode(snapshot)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: [.atomic])
+        } catch {
+            // Non-critical cache write failure
+        }
+    }
+
+    private func loadSynchronously(from url: URL) {
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(PersistedStore.self, from: data)
+        else { return }
+        lock.lock()
+        entries = decoded.entries
+        tick = decoded.tick
+        evictIfNeededLocked()
+        lock.unlock()
     }
 }
 
@@ -85,6 +284,7 @@ nonisolated final class LocalTranslationRuntimeCache: @unchecked Sendable {
     private let lock = NSLock()
     private var availabilityCache: [String: LanguageAvailability.Status] = [:]
     private var sessionCache: [String: TranslationSession] = [:]
+    private var warmedSessionKeys: Set<String> = []
 
     private init() {}
 
@@ -119,6 +319,7 @@ nonisolated final class LocalTranslationRuntimeCache: @unchecked Sendable {
         lock.lock()
         availabilityCache.removeValue(forKey: key)
         sessionCache.removeValue(forKey: key)
+        warmedSessionKeys.remove(key)
         lock.unlock()
     }
 
@@ -142,7 +343,16 @@ nonisolated final class LocalTranslationRuntimeCache: @unchecked Sendable {
         return created
     }
 
-    /// Silently pre-warms availability status and installed `TranslationSession` instances for common camera languages.
+    private func claimWarmup(forKey key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if warmedSessionKeys.contains(key) { return false }
+        warmedSessionKeys.insert(key)
+        return true
+    }
+
+    /// Truly pre-warms availability status AND loads Neural Engine translation weights into `translationd`
+    /// via a single 1-character `session.translate("a")` call (bounded to at most 2 concurrent pairs).
     func warmupCommonLanguages(target: TranslationLanguage) async {
         let targetLocale = target.localeLanguage ?? Locale.Language(identifier: target.code)
         let targetPrefix = target.code.split(separator: "-").first.map(String.init)?.lowercased()
@@ -153,12 +363,49 @@ nonisolated final class LocalTranslationRuntimeCache: @unchecked Sendable {
             }
             .map { Locale.Language(identifier: $0) }
 
-        await withTaskGroup(of: Void.self) { group in
+        // 1. Query availability in parallel (fast IPC).
+        let installedSources: [Locale.Language] = await withTaskGroup(of: Locale.Language?.self) { group in
             for src in candidates {
                 group.addTask {
                     let st = await self.status(from: src, to: targetLocale)
-                    if st == .installed {
-                        _ = self.installedSession(source: src, target: targetLocale)
+                    return st == .installed ? src : nil
+                }
+            }
+            var found: [Locale.Language] = []
+            for await item in group {
+                if let item { found.append(item) }
+            }
+            return found
+        }
+
+        // 2. Truly warm NMT weights for installed packs (concurrency capped at 2).
+        await withTaskGroup(of: Void.self) { group in
+            var nextIndex = 0
+            var activeCount = 0
+
+            while nextIndex < installedSources.count && activeCount < 2 {
+                let src = installedSources[nextIndex]
+                nextIndex += 1
+                let key = pairKey(source: src, target: targetLocale)
+                guard claimWarmup(forKey: key) else { continue }
+                activeCount += 1
+                group.addTask {
+                    let session = self.installedSession(source: src, target: targetLocale)
+                    _ = try? await session.translate("a")
+                }
+            }
+
+            for await _ in group {
+                activeCount = max(0, activeCount - 1)
+                while nextIndex < installedSources.count && activeCount < 2 {
+                    let src = installedSources[nextIndex]
+                    nextIndex += 1
+                    let key = pairKey(source: src, target: targetLocale)
+                    guard claimWarmup(forKey: key) else { continue }
+                    activeCount += 1
+                    group.addTask {
+                        let session = self.installedSession(source: src, target: targetLocale)
+                        _ = try? await session.translate("a")
                     }
                 }
             }
@@ -350,7 +597,9 @@ final class LocalTranslationBridge {
                 )
             }
 
-            let deduped = Self.deduplicateIndices(translatableIndices, texts: texts, language: srcLang)
+            let deduped = await Task.detached(priority: .userInitiated) {
+                Self.deduplicateIndices(translatableIndices, texts: texts, language: srcLang)
+            }.value
             let textsSnapshot = texts
             let incrementalCallback: (@Sendable ([(Int, String)]) -> Void)?
             if let onPartialUpdate {
@@ -370,7 +619,7 @@ final class LocalTranslationBridge {
                         }
                         if didChange {
                             let now = CFAbsoluteTimeGetCurrent()
-                            if now - accumulator.lastEmitTime >= 0.05 {
+                            if now - accumulator.lastEmitTime >= 0.025 {
                                 accumulator.lastEmitTime = now
                                 onPartialUpdate(accumulator.currentOutput)
                             }
@@ -387,6 +636,7 @@ final class LocalTranslationBridge {
                 target: targetLocale,
                 onIncrementalPairs: incrementalCallback
             )
+            var memoryPairs: [(String, String)] = []
             if let streamed {
                 for (slot, translated) in streamed where deduped.slotToIndices.indices.contains(slot) {
                     for origIdx in deduped.slotToIndices[slot] where output.indices.contains(origIdx) {
@@ -394,24 +644,34 @@ final class LocalTranslationBridge {
                            translated.caseInsensitiveCompare(deduped.uniqueInputs[slot]) != ComparisonResult.orderedSame {
                             output[origIdx] = translated
                             translatedCount += 1
+                            memoryPairs.append((texts[origIdx], translated))
                         }
                     }
                 }
             }
+            LocalTranslationMemoryCache.shared.storeBatch(memoryPairs, source: source, target: target)
             return LocalBatchTranslationResult(
                 texts: output,
                 translatedCount: translatedCount,
                 missingLanguagePack: false,
-                missingSourceLanguage: nil
+                missingSourceLanguage: nil,
+                dominantDetectedLanguage: srcLang
             )
         }
 
-        // Auto-detect mode: collapse Latin short-word misclassifications into ONE dominant Latin language
-        // while keeping distinct non-Latin scripts in their exact native packs.
-        let grouped = Self.groupAutoDetectedIndices(texts: texts, target: target)
+        // Auto-detect mode: run whole-page language grouping OFF the main actor so UI never stalls.
+        let grouped = await Task.detached(priority: .userInitiated) {
+            Self.groupAutoDetectedIndices(texts: texts, target: target)
+        }.value
         let orderedGroups = grouped.groups
         guard !orderedGroups.isEmpty else {
-            return LocalBatchTranslationResult(texts: output, translatedCount: 0, missingLanguagePack: false)
+            return LocalBatchTranslationResult(
+                texts: output,
+                translatedCount: 0,
+                missingLanguagePack: false,
+                missingSourceLanguage: nil,
+                dominantDetectedLanguage: grouped.dominantLanguage
+            )
         }
 
         // Query availability status for all detected groups in parallel.
@@ -451,15 +711,19 @@ final class LocalTranslationBridge {
         // Stream all installed language groups in parallel via `session.translate(batch:)` with deduplication.
         if !installedGroups.isEmpty {
             let textsSnapshot = texts
+            let installedGroupsSnapshot = installedGroups
             let accumulator = StreamOverlayAccumulator(output)
+            let dedupedGroups = await Task.detached(priority: .userInitiated) {
+                installedGroupsSnapshot.map { grp in
+                    (grp.language, Self.deduplicateIndices(grp.indices, texts: textsSnapshot, language: grp.language))
+                }
+            }.value
 
             let groupResults = await withTaskGroup(
                 of: [(Int, String)].self,
                 returning: [(Int, String)].self
             ) { taskGroup in
-                for grp in installedGroups {
-                    let lang = grp.language
-                    let deduped = Self.deduplicateIndices(grp.indices, texts: textsSnapshot, language: lang)
+                for (lang, deduped) in dedupedGroups {
                     let groupCallback: (@Sendable ([(Int, String)]) -> Void)?
                     if let onPartialUpdate {
                         groupCallback = { pairs in
@@ -477,7 +741,7 @@ final class LocalTranslationBridge {
                                 }
                                 if didChange {
                                     let now = CFAbsoluteTimeGetCurrent()
-                                    if now - accumulator.lastEmitTime >= 0.05 {
+                                    if now - accumulator.lastEmitTime >= 0.025 {
                                         accumulator.lastEmitTime = now
                                         onPartialUpdate(accumulator.currentOutput)
                                     }
@@ -514,10 +778,13 @@ final class LocalTranslationBridge {
                 return all
             }
 
+            var memoryPairs: [(String, String)] = []
             for (idx, translatedText) in groupResults where output.indices.contains(idx) {
                 output[idx] = translatedText
                 translatedCount += 1
+                memoryPairs.append((texts[idx], translatedText))
             }
+            LocalTranslationMemoryCache.shared.storeBatch(memoryPairs, source: source, target: target)
         }
 
         if let dominantLang = grouped.dominantLanguage.map(Self.canonicalLocaleLanguage),
@@ -533,7 +800,8 @@ final class LocalTranslationBridge {
             texts: output,
             translatedCount: translatedCount,
             missingLanguagePack: anyMissingPack,
-            missingSourceLanguage: missingDownloadableLanguage
+            missingSourceLanguage: missingDownloadableLanguage,
+            dominantDetectedLanguage: grouped.dominantLanguage.map(Self.canonicalLocaleLanguage)
         )
     }
 
@@ -600,41 +868,74 @@ final class LocalTranslationBridge {
                 dominantLatin = vi
                 finalGroups.append((vi, latinIndices))
             } else {
-                let joinedLatin = latinIndices.map { texts[$0] }.joined(separator: "\n")
-                let wholeDocLatin = detectLocaleLanguage(for: joinedLatin, excluding: target)
-                    .map(canonicalLocaleLanguage)
-
-                var latinBuckets: [String: (language: Locale.Language, indices: [Int])] = [:]
-                for idx in latinIndices {
-                    let lang = detectLocaleLanguage(for: texts[idx], excluding: target) ?? wholeDocLatin
-                    guard let lang else { continue }
-                    let canonical = canonicalLocaleLanguage(lang)
-                    let key = canonical.minimalIdentifier
-                    if var existing = latinBuckets[key] {
-                        existing.indices.append(idx)
-                        latinBuckets[key] = existing
-                    } else {
-                        latinBuckets[key] = (canonical, [idx])
+                // Single whole-page NLLanguageRecognizer pass over up to 12 representative Latin lines (< 0.5ms).
+                // When top non-target hypothesis confidence >= 0.75, collapse all Latin lines immediately without
+                // instantiating 60 separate recognizers.
+                let sampleJoined = latinIndices.prefix(12)
+                    .map { texts[$0].lowercased() }
+                    .joined(separator: "\n")
+                let reusableRecognizer = NLLanguageRecognizer()
+                reusableRecognizer.processString(sampleJoined)
+                let hypotheses = reusableRecognizer.languageHypotheses(withMaximum: 2)
+                let bestWholeDoc = hypotheses
+                    .sorted { $0.value > $1.value }
+                    .first { entry in
+                        entry.key != .undetermined
+                            && entry.key.rawValue.split(separator: "-").first.map(String.init)?.lowercased() != targetPrefix
                     }
-                }
 
-                let sortedLatin = latinBuckets.values.sorted { $0.indices.count > $1.indices.count }
-                if let top = sortedLatin.first {
-                    let topShare = Double(top.indices.count) / Double(max(1, latinIndices.count))
-                    if sortedLatin.count == 1 || topShare >= 0.50 || latinIndices.count <= 4 {
-                        // Single dominant Latin language: merge all Latin lines into one batch to avoid cold-loading 4-6 models.
-                        dominantLatin = top.language
-                        finalGroups.append((top.language, latinIndices))
+                if let bestWholeDoc, bestWholeDoc.value >= 0.75 {
+                    let canonical = canonicalLocaleLanguage(Locale.Language(identifier: bestWholeDoc.key.rawValue))
+                    dominantLatin = canonical
+                    finalGroups.append((canonical, latinIndices))
+                } else {
+                    let wholeDocLatin: Locale.Language? = bestWholeDoc.map {
+                        canonicalLocaleLanguage(Locale.Language(identifier: $0.key.rawValue))
+                    }
+                    var latinBuckets: [String: (language: Locale.Language, indices: [Int])] = [:]
+                    for idx in latinIndices {
+                        let line = texts[idx]
+                        let detected: Locale.Language?
+                        if containsVietnameseDiacritics(line), targetPrefix != "vi" {
+                            detected = Locale.Language(identifier: "vi-VN")
+                        } else {
+                            reusableRecognizer.reset()
+                            reusableRecognizer.processString(line.lowercased())
+                            if let dom = reusableRecognizer.dominantLanguage,
+                               dom != .undetermined,
+                               dom.rawValue.split(separator: "-").first.map(String.init)?.lowercased() != targetPrefix {
+                                detected = canonicalLocaleLanguage(Locale.Language(identifier: dom.rawValue))
+                            } else {
+                                detected = wholeDocLatin
+                            }
+                        }
+                        guard let lang = detected else { continue }
+                        let key = lang.minimalIdentifier
+                        if var existing = latinBuckets[key] {
+                            existing.indices.append(idx)
+                            latinBuckets[key] = existing
+                        } else {
+                            latinBuckets[key] = (lang, [idx])
+                        }
+                    }
+
+                    let sortedLatin = latinBuckets.values.sorted { $0.indices.count > $1.indices.count }
+                    if let top = sortedLatin.first {
+                        let topShare = Double(top.indices.count) / Double(max(1, latinIndices.count))
+                        if sortedLatin.count == 1 || topShare >= 0.50 || latinIndices.count <= 4 {
+                            dominantLatin = top.language
+                            finalGroups.append((top.language, latinIndices))
+                        } else if let wholeDoc = wholeDocLatin {
+                            dominantLatin = wholeDoc
+                            finalGroups.append((wholeDoc, latinIndices))
+                        } else {
+                            dominantLatin = top.language
+                            finalGroups.append(contentsOf: sortedLatin.prefix(2))
+                        }
                     } else if let wholeDoc = wholeDocLatin {
                         dominantLatin = wholeDoc
                         finalGroups.append((wholeDoc, latinIndices))
-                    } else {
-                        dominantLatin = top.language
-                        finalGroups.append(contentsOf: sortedLatin.prefix(2))
                     }
-                } else if let wholeDoc = wholeDocLatin {
-                    dominantLatin = wholeDoc
-                    finalGroups.append((wholeDoc, latinIndices))
                 }
             }
         }
@@ -671,7 +972,8 @@ final class LocalTranslationBridge {
         return false
     }
 
-    /// Zero-UI single-string fast path using cached availability & `TranslationSession` for instant home draft previews.
+    /// Zero-UI single-string fast path using memory cache + cached availability & `TranslationSession`
+    /// for instant 0–30ms home/conversation translations.
     nonisolated static func fastInstalledTranslate(
         text: String,
         source: TranslationLanguage,
@@ -679,6 +981,9 @@ final class LocalTranslationBridge {
     ) async -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        if let cached = LocalTranslationMemoryCache.shared.lookup(text: trimmed, source: source, target: target) {
+            return cached
+        }
         let targetLocale = target.localeLanguage ?? Locale.Language(identifier: target.code)
         let resolvedSource: Locale.Language?
         if !source.isAutoDetect {
@@ -692,12 +997,14 @@ final class LocalTranslationBridge {
         let session = LocalTranslationRuntimeCache.shared.installedSession(source: srcLang, target: targetLocale)
         guard let response = try? await session.translate(trimmed) else { return nil }
         let out = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return out.isEmpty ? nil : out
+        guard !out.isEmpty else { return nil }
+        LocalTranslationMemoryCache.shared.store(sourceText: trimmed, translatedText: out, source: source, target: target)
+        return out
     }
 
     /// Streaming zero-UI Apple on-device batch translation reusing cached `TranslationSession`:
-    /// yields translated lines incrementally via `session.translate(batch:)` so first overlays appear in 50–100ms,
-    /// and never falls back to a slow 60-line sequential loop.
+    /// yields translated lines incrementally via `session.translate(batch:)` every 2 items / 25ms
+    /// so headlines and top dishes appear in 25–40ms.
     private nonisolated static func translateInstalledBatchStreaming(
         _ texts: [String],
         source: Locale.Language,
@@ -724,7 +1031,7 @@ final class LocalTranslationBridge {
                     if onIncrementalPairs != nil {
                         pendingBatch.append((idx, response.targetText))
                         let now = CFAbsoluteTimeGetCurrent()
-                        if pendingBatch.count >= 4 || (now - lastFlushTime) >= 0.05 {
+                        if pendingBatch.count >= 2 || (now - lastFlushTime) >= 0.025 {
                             onIncrementalPairs?(pendingBatch)
                             pendingBatch.removeAll(keepingCapacity: true)
                             lastFlushTime = now

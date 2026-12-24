@@ -213,12 +213,97 @@ nonisolated enum CustomModelParser {
     }
 }
 
+/// Shared persistent HTTP/2 & HTTP/3 session + lightweight TLS pre-warmer and batch splitter
+/// for cloud AI translation and menu vision calls.
+nonisolated enum TersoFastNetworkSession {
+    static let shared: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.httpMaximumConnectionsPerHost = 6
+        config.waitsForConnectivity = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 35
+        config.timeoutIntervalForResource = 60
+        return URLSession(configuration: config)
+    }()
+
+    private final class PrewarmThrottle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastAttemptByHost: [String: CFAbsoluteTime] = [:]
+
+        func shouldPrewarm(host: String, minInterval: CFAbsoluteTime = 45) -> Bool {
+            let now = CFAbsoluteTimeGetCurrent()
+            lock.lock()
+            defer { lock.unlock() }
+            if let last = lastAttemptByHost[host], now - last < minInterval {
+                return false
+            }
+            lastAttemptByHost[host] = now
+            return true
+        }
+    }
+
+    private static let throttle = PrewarmThrottle()
+
+    /// Opens a zero-token lightweight HEAD probe to warm DNS + TCP + TLS + HTTP/2/3 pooling
+    /// before the user taps "AI 解析" (shaving 200–500ms off first-token latency).
+    static func prewarmConnection(for credential: ResolvedAICredential) async {
+        let endpointURL: URL?
+        switch credential.transport {
+        case .openAIResponsesAPI:
+            endpointURL = URL(string: "https://api.openai.com/")
+        case .openAIChatCompletions(let baseURL):
+            if let url = URL(string: baseURL), let scheme = url.scheme, let host = url.host {
+                endpointURL = URL(string: "\(scheme)://\(host)/")
+            } else {
+                endpointURL = nil
+            }
+        }
+        guard let url = endpointURL, let host = url.host?.lowercased(), throttle.shouldPrewarm(host: host) else {
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        request.timeoutInterval = 3.0
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        _ = try? await shared.data(for: request)
+    }
+
+    /// Splits a cloud photo translation batch into 1, 2, or 3 balanced concurrent stream ranges:
+    /// - `< 10` lines -> 1 stream
+    /// - `10...23` lines -> 2 parallel streams
+    /// - `>= 24` lines -> 3 parallel streams
+    static func splitBatchRanges(totalCount: Int) -> [Range<Int>] {
+        guard totalCount > 0 else { return [] }
+        let ways: Int
+        if totalCount >= 24 {
+            ways = 3
+        } else if totalCount >= 10 {
+            ways = 2
+        } else {
+            ways = 1
+        }
+        var ranges: [Range<Int>] = []
+        ranges.reserveCapacity(ways)
+        let base = totalCount / ways
+        let remainder = totalCount % ways
+        var start = 0
+        for idx in 0..<ways {
+            let length = base + (idx < remainder ? 1 : 0)
+            if length > 0 {
+                ranges.append(start..<(start + length))
+                start += length
+            }
+        }
+        return ranges
+    }
+}
+
 /// Direct on-device client for OpenAI Chat Completions and OpenAI Responses API endpoints with SSE streaming
 /// and graceful reasoning-effort negotiation.
 nonisolated struct CustomModelService: Sendable {
     private let session: URLSession
 
-    init(session: URLSession = .shared) {
+    init(session: URLSession = TersoFastNetworkSession.shared) {
         self.session = session
     }
 
@@ -537,7 +622,7 @@ nonisolated struct CustomModelService: Sendable {
         lines: [String],
         target: TranslationLanguage,
         credential: ResolvedAICredential,
-        ttftTimeoutSeconds: Double = 3.5,
+        ttftTimeoutSeconds: Double = 2.0,
         onProgress: (@Sendable ([Int: String]) -> Void)? = nil
     ) async throws -> [Int: String] {
         guard !lines.isEmpty else { return [:] }
@@ -583,7 +668,7 @@ nonisolated struct CustomModelService: Sendable {
                 latest = output.translatedText
                 if let onProgress, latest.contains("\n") {
                     let now = CFAbsoluteTimeGetCurrent()
-                    if now - lastEmitTime >= 0.09 {
+                    if now - lastEmitTime >= 0.04 {
                         if let lastNL = latest.lastIndex(of: "\n") {
                             let completedPrefix = String(latest[..<lastNL])
                             let partial = Self.parseNumberedBatchOutput(

@@ -685,4 +685,153 @@ struct TersoTests {
             remainingCount: 18
         ) == false)
     }
+
+    @Test("LocalTranslationMemoryCache handles LRU eviction, language/source-mode isolation, and disk persistence")
+    func localTranslationMemoryCacheBehavior() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("terso-memcache-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let cache = LocalTranslationMemoryCache(maxEntries: 3, persistenceURL: tempURL)
+        cache.store(sourceText: "PHỞ TÁI", translatedText: "生牛肉河粉", source: .autoDetect, target: .chineseSimplified)
+        cache.store(sourceText: "QUẨY", translatedText: "油条", source: .autoDetect, target: .chineseSimplified)
+        cache.store(sourceText: "TRÀ ĐÁ", translatedText: "冰茶", source: .autoDetect, target: .chineseSimplified)
+
+        // Normalization & lookup hit refreshes LRU recency for "PHỞ TÁI".
+        #expect(cache.lookup(text: "  phở   tái ", source: .autoDetect, target: .chineseSimplified) == "生牛肉河粉")
+        // Target language & explicit source language stay strictly isolated.
+        #expect(cache.lookup(text: "PHỞ TÁI", source: .autoDetect, target: .english) == nil)
+        #expect(cache.lookup(text: "PHỞ TÁI", source: .vietnamese, target: .chineseSimplified) == nil)
+
+        // Adding a 4th item evicts the least recently used ("QUẨY"), keeping "PHỞ TÁI", "TRÀ ĐÁ", and "PHỞ GÂN".
+        cache.store(sourceText: "PHỞ GÂN", translatedText: "牛筋河粉", source: .autoDetect, target: .chineseSimplified)
+        #expect(cache.count == 3)
+        #expect(cache.lookup(text: "QUẨY", source: .autoDetect, target: .chineseSimplified) == nil)
+        #expect(cache.lookup(text: "PHỞ TÁI", source: .autoDetect, target: .chineseSimplified) == "生牛肉河粉")
+        #expect(cache.lookup(text: "PHỞ GÂN", source: .autoDetect, target: .chineseSimplified) == "牛筋河粉")
+
+        // Persistence round-trip preserves entries across launches.
+        cache.flushToDiskSync()
+        let reloaded = LocalTranslationMemoryCache(maxEntries: 3, persistenceURL: tempURL)
+        #expect(reloaded.lookup(text: "PHỞ TÁI", source: .autoDetect, target: .chineseSimplified) == "生牛肉河粉")
+        #expect(reloaded.lookup(text: "PHỞ GÂN", source: .autoDetect, target: .chineseSimplified) == "牛筋河粉")
+    }
+
+    @Test("Single-pass whole-page Latin grouping collapses homogenous menus and separates non-Latin scripts")
+    func singlePassWholePageLatinGrouping() {
+        let englishMenu = [
+            "Grilled Ribeye Steak",
+            "Classic Caesar Salad",
+            "Creamy Mushroom Soup",
+            "Roasted Garlic Bread",
+            "Fresh Orange Juice",
+            "Dark Chocolate Cake",
+        ]
+        let enGrouped = LocalTranslationBridge.groupAutoDetectedIndices(
+            texts: englishMenu,
+            target: .chineseSimplified
+        )
+        #expect(enGrouped.groups.count == 1)
+        #expect(enGrouped.groups[0].language.minimalIdentifier.lowercased().hasPrefix("en"))
+        #expect(enGrouped.groups[0].indices.count == englishMenu.count)
+
+        let mixedMenu = [
+            "特製濃厚豚骨ラーメン",
+            "炙りサーモン親子丼",
+            "Grilled Chicken Wings",
+            "Fresh Lemonade",
+        ]
+        let mixedGrouped = LocalTranslationBridge.groupAutoDetectedIndices(
+            texts: mixedMenu,
+            target: .chineseSimplified
+        )
+        #expect(mixedGrouped.groups.count == 2)
+        let prefixes = Set(mixedGrouped.groups.map {
+            $0.language.minimalIdentifier.split(separator: "-").first.map(String.init)?.lowercased() ?? ""
+        })
+        #expect(prefixes.contains("ja"))
+        #expect(prefixes.contains("en"))
+    }
+
+    @Test("Cloud photo batch splitter partitions into 1, 2, or 3 balanced streams with exact index reconstruction")
+    func cloudPhotoBatchSplitterRanges() {
+        #expect(TersoFastNetworkSession.splitBatchRanges(totalCount: 0).isEmpty)
+
+        // < 10 -> 1 stream
+        let small = TersoFastNetworkSession.splitBatchRanges(totalCount: 9)
+        #expect(small == [0..<9])
+
+        // 10...23 -> 2 parallel streams
+        let medium = TersoFastNetworkSession.splitBatchRanges(totalCount: 15)
+        #expect(medium.count == 2)
+        #expect(medium.flatMap { Array($0) } == Array(0..<15))
+
+        // >= 24 -> 3 parallel streams with exact contiguous index reconstruction
+        let large = TersoFastNetworkSession.splitBatchRanges(totalCount: 29)
+        #expect(large.count == 3)
+        var reconstructed: [Int: String] = [:]
+        for range in large {
+            let chunk = Array(range)
+            for (localOffset, globalIndex) in chunk.enumerated() {
+                reconstructed[localOffset + range.lowerBound] = "item-\(globalIndex)"
+            }
+        }
+        #expect(reconstructed.count == 29)
+        for i in 0..<29 {
+            #expect(reconstructed[i] == "item-\(i)")
+        }
+    }
+
+    @Test("MenuAnalysisService builds compact metadata-filtered prompt and 512px low-detail JPEG")
+    func menuPromptCompactionAnd512Preencode() throws {
+        let ocrHints: [CameraTextBlock] = [
+            CameraTextBlock(
+                id: "1", sourceText: "SINCE 1984", translatedText: "SINCE 1984",
+                normalizedRect: CGRect(x: 0.3, y: 0.05, width: 0.3, height: 0.03),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "2", sourceText: "ĐT: 0912345678", translatedText: "ĐT: 0912345678",
+                normalizedRect: CGRect(x: 0.3, y: 0.09, width: 0.3, height: 0.03),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "3", sourceText: "MÓN CHÍNH", translatedText: "主菜",
+                normalizedRect: CGRect(x: 0.06, y: 0.18, width: 0.28, height: 0.03),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "4", sourceText: "PHỞ TÁI", translatedText: "生牛肉河粉",
+                normalizedRect: CGRect(x: 0.06, y: 0.24, width: 0.22, height: 0.03),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "5", sourceText: "50K", translatedText: "50K",
+                normalizedRect: CGRect(x: 0.40, y: 0.24, width: 0.08, height: 0.03),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+        ]
+
+        let prompt = MenuAnalysisService.buildMenuPrompt(
+            targetLanguage: .chineseSimplified,
+            ocrHints: ocrHints
+        )
+        #expect(!prompt.contains("SINCE 1984"))
+        #expect(!prompt.contains("0912345678"))
+        #expect(prompt.contains("MÓN CHÍNH"))
+        #expect(prompt.contains("PHỞ TÁI"))
+        #expect(prompt.contains("50K"))
+        #expect(prompt.contains("M|<1|0>"))
+
+        // Verify 512px low-detail JPEG helper produces a valid compact image <= 512px on longest edge.
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 1200, height: 1600))
+        let testImage = renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 1200, height: 1600))
+        }
+        let jpegData = try #require(MenuAnalysisService.lowDetailJPEGData(from: testImage))
+        let decoded = try #require(UIImage(data: jpegData))
+        #expect(max(decoded.size.width, decoded.size.height) <= 512)
+        #expect(jpegData.count < 40_000)
+    }
 }

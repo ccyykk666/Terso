@@ -124,6 +124,31 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
         installSystemTranslationBridge()
         bindState()
         appState.refreshExchangeRatesIfNeeded()
+        schedulePostLaunchWarmup()
+    }
+
+    /// Delays neural-engine & network pre-warming by 0.8s so first-frame launch rendering stays instant,
+    /// then truly warms Vision ANE, installed `translationd` NMT weights, and primary cloud TLS connections.
+    private func schedulePostLaunchWarmup() {
+        let cameraTarget = appState.cameraTargetLanguage
+        let homeTarget = appState.targetLanguage
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(800))
+            guard let self else { return }
+            Task.detached(priority: .utility) {
+                VisionOCRService.warmupIfNeeded()
+                await LocalTranslationRuntimeCache.shared.warmupCommonLanguages(target: cameraTarget)
+                if homeTarget != cameraTarget {
+                    await LocalTranslationRuntimeCache.shared.warmupCommonLanguages(target: homeTarget)
+                }
+            }
+            let creds = await self.appState.resolveOrderedAICredentials()
+            if let first = creds.first {
+                Task.detached(priority: .utility) {
+                    await TersoFastNetworkSession.prewarmConnection(for: first)
+                }
+            }
+        }
     }
 
     private func setupTabs() {

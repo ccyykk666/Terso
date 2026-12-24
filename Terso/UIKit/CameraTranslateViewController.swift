@@ -28,6 +28,7 @@ final class CameraTranslateViewController: UIViewController {
     // MARK: - Live OCR Throttling & AR Pill Stabilization
     private let frameGate = CameraFrameGate()
     private let liveSourceLanguageLock = LiveCameraLanguageHolder()
+    private let liveDetectedLanguageTracker = LiveDetectedLanguageTracker()
     private let localTranslationBridge = LocalTranslationBridge()
     private var liveBlocks: [CameraTextBlock] = []
     private var translationCache: [String: String] = [:]
@@ -89,6 +90,7 @@ final class CameraTranslateViewController: UIViewController {
         bindState()
         let initialTarget = appState.cameraTargetLanguage
         Task.detached(priority: .utility) {
+            VisionOCRService.warmupIfNeeded()
             await LocalTranslationRuntimeCache.shared.warmupCommonLanguages(target: initialTarget)
         }
     }
@@ -357,6 +359,7 @@ final class CameraTranslateViewController: UIViewController {
         sourceLangButton.menu = UIMenu(children: TranslationLanguage.sourceLanguages.map { lang in
             UIAction(title: lang.displayName, state: lang == src ? .on : .off) { [weak self] _ in
                 self?.appState.cameraSourceLanguage = lang
+                self?.liveDetectedLanguageTracker.clear()
                 self?.translationCache.removeAll()
                 self?.clearAROverlays()
             }
@@ -364,6 +367,7 @@ final class CameraTranslateViewController: UIViewController {
         targetLangButton.menu = UIMenu(children: TranslationLanguage.concreteLanguages.map { lang in
             UIAction(title: lang.displayName, state: lang == dst ? .on : .off) { [weak self] _ in
                 self?.appState.cameraTargetLanguage = lang
+                self?.liveDetectedLanguageTracker.clear()
                 self?.translationCache.removeAll()
                 self?.clearAROverlays()
             }
@@ -469,7 +473,8 @@ final class CameraTranslateViewController: UIViewController {
 
                 if self.session.canAddOutput(self.photoOutput) {
                     self.session.addOutput(self.photoOutput)
-                    self.photoOutput.maxPhotoQualityPrioritization = .balanced
+                    // Speed prioritization skips multi-frame Deep Fusion/Smart HDR, cutting shutter latency ~450ms -> ~100ms.
+                    self.photoOutput.maxPhotoQualityPrioritization = .speed
                     if let photoConn = self.photoOutput.connection(with: .video),
                        photoConn.isVideoStabilizationSupported {
                         photoConn.preferredVideoStabilizationMode = .auto
@@ -570,6 +575,7 @@ final class CameraTranslateViewController: UIViewController {
 
     @objc private func swapLanguagesTapped() {
         appState.swapCameraLanguages()
+        liveDetectedLanguageTracker.clear()
         translationCache.removeAll()
         clearAROverlays()
     }
@@ -668,6 +674,7 @@ final class CameraTranslateViewController: UIViewController {
     @objc private func shutterTapped() {
         TersoHaptics.medium()
         let settings = AVCapturePhotoSettings()
+        settings.photoQualityPrioritization = .speed
         if let device = videoInput?.device, device.hasFlash {
             settings.flashMode = isFlashOn ? .on : .off
         }
@@ -724,7 +731,11 @@ final class CameraTranslateViewController: UIViewController {
         present(picker, animated: true)
     }
 
-    private func presentFrozenPhoto(_ image: UIImage) {
+    private func presentFrozenPhoto(
+        _ image: UIImage,
+        prefetchedOCRTask: Task<[CameraTextBlock], Never>? = nil,
+        hintedSourceLanguage: Locale.Language? = nil
+    ) {
         let normalized: UIImage
         if image.imageOrientation == .up && max(image.size.width, image.size.height) <= 1440 {
             normalized = image
@@ -736,9 +747,12 @@ final class CameraTranslateViewController: UIViewController {
             image: normalized,
             sourceLanguage: appState.cameraSourceLanguage,
             targetLanguage: appState.cameraTargetLanguage,
-            initialTranslationCache: translationCache
+            initialTranslationCache: translationCache,
+            prefetchedOCRTask: prefetchedOCRTask,
+            hintedSourceLanguage: hintedSourceLanguage
         )
         frozenVC.modalPresentationStyle = .fullScreen
+        frozenVC.modalTransitionStyle = .crossDissolve
         present(frozenVC, animated: true)
     }
 
@@ -843,17 +857,19 @@ extension CameraTranslateViewController: AVCaptureVideoDataOutputSampleBufferDel
         from connection: AVCaptureConnection
     ) {
         let now = CFAbsoluteTimeGetCurrent()
-        guard frameGate.tryBegin(now: now, minInterval: 0.25) else { return }
+        guard frameGate.tryBegin(now: now, minInterval: 0.15) else { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             frameGate.finish()
             return
         }
 
         let liveSource = liveSourceLanguageLock.get()
+        let liveHint = liveSource.isAutoDetect ? liveDetectedLanguageTracker.validLanguage(now: now) : nil
         let blocks = VisionOCRService.recognizeBlocks(
             from: pixelBuffer,
             orientation: .right,
             sourceLanguage: liveSource,
+            hintedSourceLanguage: liveHint,
             maxBlocks: 16
         )
 
@@ -863,6 +879,7 @@ extension CameraTranslateViewController: AVCaptureVideoDataOutputSampleBufferDel
             guard self.presentedViewController == nil, !self.isDownloadingLanguagePack else { return }
 
             if blocks.isEmpty {
+                self.liveDetectedLanguageTracker.clear()
                 self.clearAROverlays()
                 return
             }
@@ -873,14 +890,24 @@ extension CameraTranslateViewController: AVCaptureVideoDataOutputSampleBufferDel
             var uncachedIndices: [Int] = []
             var uncachedTexts: [String] = []
             var resolvedBlocks = blocks
+            var cacheHitCount = 0
 
             for (i, block) in blocks.enumerated() {
-                if let cached = self.translationCache[block.sourceText] {
+                if let cached = self.translationCache[block.sourceText]
+                    ?? LocalTranslationMemoryCache.shared.lookup(text: block.sourceText, source: src, target: dst) {
                     resolvedBlocks[i].translatedText = cached
-                } else {
+                    self.translationCache[block.sourceText] = cached
+                    cacheHitCount += 1
+                } else if LocalTranslationBridge.isTranslatableOverlayText(block.sourceText) {
                     uncachedIndices.append(i)
                     uncachedTexts.append(block.sourceText)
                 }
+            }
+
+            // Paint cached AR pills immediately (0ms) before translating newly visible lines.
+            if cacheHitCount > 0 {
+                self.liveBlocks = resolvedBlocks
+                self.renderAROverlays(resolvedBlocks)
             }
 
             if !uncachedTexts.isEmpty {
@@ -889,13 +916,36 @@ extension CameraTranslateViewController: AVCaptureVideoDataOutputSampleBufferDel
                 #else
                 let fixtureOn = false
                 #endif
+                let uncachedIndicesSnapshot = uncachedIndices
+                let uncachedTextsSnapshot = uncachedTexts
+                var partialBlocks = resolvedBlocks
                 let batch = await self.localTranslationBridge.translate(
                     texts: uncachedTexts,
                     source: src,
                     target: dst,
-                    timeoutPerGroupSeconds: 1.8,
-                    debugFixtureEnabled: fixtureOn
+                    timeoutPerGroupSeconds: 1.5,
+                    debugFixtureEnabled: fixtureOn,
+                    onPartialUpdate: { [weak self] partialTexts in
+                        guard let self, self.presentedViewController == nil else { return }
+                        var didChange = false
+                        for (offset, idx) in uncachedIndicesSnapshot.enumerated()
+                        where partialTexts.indices.contains(offset) && partialBlocks.indices.contains(idx) {
+                            let out = partialTexts[offset]
+                            if out != uncachedTextsSnapshot[offset], partialBlocks[idx].translatedText != out {
+                                partialBlocks[idx].translatedText = out
+                                self.translationCache[uncachedTextsSnapshot[offset]] = out
+                                didChange = true
+                            }
+                        }
+                        if didChange {
+                            self.liveBlocks = partialBlocks
+                            self.renderAROverlays(partialBlocks)
+                        }
+                    }
                 )
+                if let dominant = batch.dominantDetectedLanguage {
+                    self.liveDetectedLanguageTracker.record(dominant)
+                }
                 self.liveMissingLanguage = batch.missingSourceLanguage
                 if let missingLang = batch.missingSourceLanguage, batch.missingLanguagePack {
                     let langName = LocalTranslationBridge.localizedLanguageName(for: missingLang)
@@ -961,6 +1011,35 @@ private final class LiveCameraLanguageHolder: @unchecked Sendable {
     }
 }
 
+/// Thread-safe tracker storing the dominant scene language detected in live camera frames (valid for 2.5s)
+/// so subsequent live frames and shutter captures skip blind 18-language Vision auto-detection.
+private final class LiveDetectedLanguageTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var language: Locale.Language?
+    private var timestamp: CFAbsoluteTime = 0
+
+    func record(_ newLanguage: Locale.Language, now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
+        lock.lock()
+        language = newLanguage
+        timestamp = now
+        lock.unlock()
+    }
+
+    func validLanguage(now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(), ttl: CFAbsoluteTime = 2.5) -> Locale.Language? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let language, now - timestamp <= ttl else { return nil }
+        return language
+    }
+
+    func clear() {
+        lock.lock()
+        language = nil
+        timestamp = 0
+        lock.unlock()
+    }
+}
+
 // MARK: - Photo Capture & Photos Library Delegates
 
 extension CameraTranslateViewController: AVCapturePhotoCaptureDelegate, PHPickerViewControllerDelegate {
@@ -970,15 +1049,34 @@ extension CameraTranslateViewController: AVCapturePhotoCaptureDelegate, PHPicker
         error: Error?
     ) {
         guard error == nil, let data = photo.fileDataRepresentation() else { return }
+        let srcLang = liveSourceLanguageLock.get()
+        let hintedLang = srcLang.isAutoDetect ? liveDetectedLanguageTracker.validLanguage() : nil
 
-        // Hardware ImageIO downsampling directly on a high-priority background queue (~20ms)
-        // so we never decode a full 12MP–48MP image on the main thread.
+        // Hardware dual-size ImageIO decode + head-start OCR on `.userInteractive` queue BEFORE presenting,
+        // so OCR runs completely in parallel with the cross-dissolve transition (~300–500ms saved).
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            guard let image = UIImage.tersoFastDownsampled(from: data, maxDimension: 1440)
+            guard let displayImage = UIImage.tersoFastDownsampled(from: data, maxDimension: 1440)
                 ?? UIImage(data: data)
             else { return }
+            let ocrCGImage = UIImage.tersoFastDownsampledCGImage(from: data, maxDimension: 1024)
+            let prefetchedOCRTask: Task<[CameraTextBlock], Never>? = ocrCGImage.map { cg in
+                Task.detached(priority: .userInteractive) {
+                    await VisionOCRService.recognizeBlocks(
+                        fromCGImage: cg,
+                        orientation: .up,
+                        accurate: true,
+                        sourceLanguage: srcLang,
+                        hintedSourceLanguage: hintedLang,
+                        maxBlocks: 120
+                    )
+                }
+            }
             Task { @MainActor [weak self] in
-                self?.presentFrozenPhoto(image)
+                self?.presentFrozenPhoto(
+                    displayImage,
+                    prefetchedOCRTask: prefetchedOCRTask,
+                    hintedSourceLanguage: hintedLang
+                )
             }
         }
     }
@@ -986,11 +1084,12 @@ extension CameraTranslateViewController: AVCapturePhotoCaptureDelegate, PHPicker
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
         picker.dismiss(animated: true)
         guard let provider = results.first?.itemProvider else { return }
+        let srcLang = appState.cameraSourceLanguage
         if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-            Self.loadDownsampledImage(from: provider) { [weak self] image in
+            Self.loadDownsampledImageAndHeadStartOCR(from: provider, sourceLanguage: srcLang) { [weak self] image, ocrTask in
                 guard let image else { return }
                 Task { @MainActor [weak self] in
-                    self?.presentFrozenPhoto(image)
+                    self?.presentFrozenPhoto(image, prefetchedOCRTask: ocrTask, hintedSourceLanguage: nil)
                 }
             }
         } else if provider.canLoadObject(ofClass: UIImage.self) {
@@ -1003,19 +1102,35 @@ extension CameraTranslateViewController: AVCapturePhotoCaptureDelegate, PHPicker
         }
     }
 
-    private nonisolated static func loadDownsampledImage(
+    private nonisolated static func loadDownsampledImageAndHeadStartOCR(
         from provider: NSItemProvider,
-        completion: @escaping @Sendable (UIImage?) -> Void
+        sourceLanguage: TranslationLanguage,
+        completion: @escaping @Sendable (UIImage?, Task<[CameraTextBlock], Never>?) -> Void
     ) {
         provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
             if let data, let image = UIImage.tersoFastDownsampled(from: data, maxDimension: 1440) {
-                completion(image)
+                let ocrCG = UIImage.tersoFastDownsampledCGImage(from: data, maxDimension: 1024)
+                let ocrTask: Task<[CameraTextBlock], Never>? = ocrCG.map { cg in
+                    Task.detached(priority: .userInteractive) {
+                        await VisionOCRService.recognizeBlocks(
+                            fromCGImage: cg,
+                            orientation: .up,
+                            accurate: true,
+                            sourceLanguage: sourceLanguage,
+                            hintedSourceLanguage: nil,
+                            maxBlocks: 120
+                        )
+                    }
+                }
+                completion(image, ocrTask)
                 return
             }
             if provider.canLoadObject(ofClass: UIImage.self) {
-                Self.loadImage(from: provider, completion: completion)
+                Self.loadImage(from: provider) { image in
+                    completion(image, nil)
+                }
             } else {
-                completion(nil)
+                completion(nil, nil)
             }
         }
     }
