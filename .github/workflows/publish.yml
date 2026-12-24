@@ -1,0 +1,23 @@
+name: Publish Terso IPA 51564921435
+on:
+  push:
+    branches: [release/ipa-51564921435]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51564921435
+          name: Terso-unsigned
+      - name: Verify and publish IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          echo '13eb9672a2932dbc8195c7ee757836966d33eb606a5a65fee5b02795764e4e35  Terso.ipa' | sha256sum -c -
+          gh release create ipa-51564921435 Terso.ipa --target 38a04be1d2a3524bc6da9cc1f326398c1a6b06bf --title 'Terso · 文字翻译体验更新' --notes '新增快捷粘贴，优化语言搜索、译文操作和连续翻译。适用于 iOS 26.0 及以上版本。Terso.ipa 未签名，安装前需自行签名。' --prerelease
