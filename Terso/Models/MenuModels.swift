@@ -50,6 +50,7 @@ struct MenuDishItem: Identifiable, Codable, Hashable, Sendable {
     let id: UUID
     let translatedName: String
     let originalName: String
+    let category: String?
     let summary: String?
     let tags: [String]
     let originalPrice: Double?
@@ -61,6 +62,7 @@ struct MenuDishItem: Identifiable, Codable, Hashable, Sendable {
         id: UUID = UUID(),
         translatedName: String,
         originalName: String,
+        category: String? = nil,
         summary: String? = nil,
         tags: [String] = [],
         originalPrice: Double? = nil,
@@ -71,6 +73,7 @@ struct MenuDishItem: Identifiable, Codable, Hashable, Sendable {
         self.id = id
         self.translatedName = translatedName
         self.originalName = originalName
+        self.category = category
         self.summary = summary
         self.tags = tags
         self.originalPrice = originalPrice
@@ -90,6 +93,12 @@ struct MenuDishItem: Identifiable, Codable, Hashable, Sendable {
     ]
 
     static let positiveTags: Set<String> = ["素食", "纯素", "清淡"]
+}
+
+struct MenuDishSection: Identifiable, Equatable, Sendable {
+    let id: String
+    let title: String?
+    let dishes: [MenuDishItem]
 }
 
 struct MenuAnalysisResult: Equatable, Sendable {
@@ -117,6 +126,60 @@ struct MenuAnalysisResult: Equatable, Sendable {
         self.fallbackParagraphs = fallbackParagraphs
         self.engineLabel = engineLabel
         self.isDebugFixture = isDebugFixture
+    }
+
+    /// Groups dishes by their original menu category in first-seen order.
+    /// When no dish carries a category, returns a single untitled flat section instead of inventing headings.
+    nonisolated var groupedSections: [MenuDishSection] {
+        guard !dishes.isEmpty else { return [] }
+
+        let cleanedCategories: [String?] = dishes.map { dish in
+            let trimmed = dish.category?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        guard cleanedCategories.contains(where: { $0 != nil }) else {
+            return [MenuDishSection(id: "__all__", title: nil, dishes: dishes)]
+        }
+
+        var orderedKeys: [String] = []
+        var displayTitles: [String: String] = [:]
+        var buckets: [String: [MenuDishItem]] = [:]
+        var uncategorized: [MenuDishItem] = []
+
+        for (index, dish) in dishes.enumerated() {
+            if let cat = cleanedCategories[index] {
+                let key = cat.lowercased()
+                if buckets[key] == nil {
+                    orderedKeys.append(key)
+                    displayTitles[key] = cat
+                    buckets[key] = []
+                }
+                buckets[key]?.append(dish)
+            } else {
+                uncategorized.append(dish)
+            }
+        }
+
+        if !uncategorized.isEmpty {
+            let fallbackTitle = "其他"
+            let fallbackKey = fallbackTitle.lowercased()
+            if buckets[fallbackKey] == nil {
+                orderedKeys.append(fallbackKey)
+                displayTitles[fallbackKey] = fallbackTitle
+                buckets[fallbackKey] = []
+            }
+            buckets[fallbackKey]?.append(contentsOf: uncategorized)
+        }
+
+        return orderedKeys.compactMap { key in
+            guard let items = buckets[key], !items.isEmpty else { return nil }
+            let title = displayTitles[key] ?? key
+            return MenuDishSection(id: key, title: title, dishes: items)
+        }
+    }
+
+    nonisolated var distinctCategoryTitles: [String] {
+        groupedSections.compactMap(\.title)
     }
 }
 

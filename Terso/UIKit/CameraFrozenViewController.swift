@@ -1097,7 +1097,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             presenter.selectedDetentIdentifier = .medium
             presenter.largestUndimmedDetentIdentifier = .medium
             presenter.prefersGrabberVisible = true
-            presenter.prefersScrollingExpandsWhenScrolledToEdge = true
+            presenter.prefersScrollingExpandsWhenScrolledToEdge = false
             presenter.delegate = self
         }
         sheetVC = sheet
@@ -1218,6 +1218,7 @@ private final class MenuSheetModel {
     var phase: Phase = .analyzing
     var ocrBlocks: [CameraTextBlock] = []
     var selectedDishID: UUID?
+    var selectedCategory: String?
     var overrideCurrencyCode: String?
     var thumbnailCache: [UUID: UIImage] = [:]
 }
@@ -1407,6 +1408,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
     private func startAIAnalysis() {
         analysisTask?.cancel()
         model.phase = .analyzing
+        model.selectedCategory = nil
         updateNavigationBar()
 
         analysisTask = Task { [weak self] in
@@ -1491,6 +1493,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
             let cleanOrig = MenuAnalysisParser.sanitizeDishName(dish.originalName)
             let cleanTrans = MenuAnalysisParser.sanitizeDishName(dish.translatedName)
             var resolvedTrans = cleanTrans
+            let cleanCategory = MenuAnalysisParser.canonicalizeCategory(dish.category, targetLanguage: targetLanguage)
 
             if Self.needsTargetTranslation(resolvedTrans, original: cleanOrig, target: targetLanguage) {
                 // Step 1: Instant backfill from matching OCR line's already-computed system translation.
@@ -1501,11 +1504,12 @@ final class MenuAnalysisSheetViewController: UIViewController {
                 }
             }
 
-            if resolvedTrans != dish.translatedName || cleanOrig != dish.originalName {
+            if resolvedTrans != dish.translatedName || cleanOrig != dish.originalName || cleanCategory != dish.category {
                 dishes[idx] = MenuDishItem(
                     id: dish.id,
                     translatedName: resolvedTrans,
                     originalName: cleanOrig.isEmpty ? dish.originalName : cleanOrig,
+                    category: cleanCategory,
                     summary: dish.summary,
                     tags: dish.tags,
                     originalPrice: dish.originalPrice,
@@ -1534,6 +1538,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
                         id: dish.id,
                         translatedName: translated,
                         originalName: dish.originalName,
+                        category: dish.category,
                         summary: dish.summary,
                         tags: dish.tags,
                         originalPrice: dish.originalPrice,
@@ -1541,6 +1546,53 @@ final class MenuAnalysisSheetViewController: UIViewController {
                         dishImageBox: dish.dishImageBox,
                         textBox: dish.textBox
                     )
+                }
+            }
+        }
+
+        // Step 2b: Translate any remaining foreign-language category names so section headers match targetLanguage.
+        let untranslatedCategories: [String] = Array(Set(dishes.compactMap { dish -> String? in
+            guard let cat = dish.category,
+                  Self.needsTargetTranslation(cat, original: cat, target: targetLanguage)
+            else { return nil }
+            return cat
+        })).sorted()
+
+        if !untranslatedCategories.isEmpty {
+            let catBatch = await sheetTranslationBridge.translate(
+                texts: untranslatedCategories,
+                source: .autoDetect,
+                target: targetLanguage,
+                timeoutPerGroupSeconds: 3.0
+            )
+            if catBatch.texts.count == untranslatedCategories.count {
+                var catMap: [String: String] = [:]
+                for (offset, rawCat) in untranslatedCategories.enumerated() {
+                    if let translatedCat = MenuAnalysisParser.canonicalizeCategory(
+                        catBatch.texts[offset],
+                        targetLanguage: targetLanguage
+                    ) {
+                        catMap[rawCat] = translatedCat
+                    }
+                }
+                if !catMap.isEmpty {
+                    for idx in dishes.indices {
+                        let dish = dishes[idx]
+                        if let cat = dish.category, let mapped = catMap[cat], mapped != cat {
+                            dishes[idx] = MenuDishItem(
+                                id: dish.id,
+                                translatedName: dish.translatedName,
+                                originalName: dish.originalName,
+                                category: mapped,
+                                summary: dish.summary,
+                                tags: dish.tags,
+                                originalPrice: dish.originalPrice,
+                                originalCurrency: dish.originalCurrency,
+                                dishImageBox: dish.dishImageBox,
+                                textBox: dish.textBox
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1771,49 +1823,127 @@ private struct MenuAnalysisSheetView: View {
     private func menuResultView(_ result: MenuAnalysisResult) -> some View {
         let targetCurrency = CurrencyInfo.info(for: activeTargetCurrencyCode)
         let footerText = compactAttributionText(engineLabel: result.engineLabel)
+        let sections = result.groupedSections
+        let categoryTitles = result.distinctCategoryTitles
+        let activeCategory: String? = {
+            guard let selected = model.selectedCategory, categoryTitles.contains(selected) else { return nil }
+            return selected
+        }()
+        let visibleSections: [MenuDishSection] = {
+            guard let activeCategory else { return sections }
+            return sections.filter { $0.title == activeCategory }
+        }()
+        let dishIndexByID: [UUID: Int] = Dictionary(
+            result.dishes.enumerated().map { ($0.element.id, $0.offset) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
-        return ScrollView {
-            LazyVStack(spacing: 0) {
-                ForEach(Array(result.dishes.enumerated()), id: \.element.id) { index, dish in
-                    let isSelected = model.selectedDishID == dish.id
-                    dishRow(
-                        dish: dish,
-                        index: index,
-                        allDishes: result.dishes,
-                        resultCurrency: result.detectedCurrencyCode,
-                        targetCurrency: targetCurrency
-                    )
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 11)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(isSelected ? TersoTheme.accentSoft.opacity(0.65) : Color.clear)
-                            .padding(.horizontal, 8)
-                    )
+        return VStack(spacing: 0) {
+            if categoryTitles.count >= 2 {
+                categoryFilterBar(titles: categoryTitles, activeCategory: activeCategory)
+            }
 
-                    if index + 1 < result.dishes.count {
-                        Divider()
-                            .opacity(0.35)
-                            .padding(.leading, model.thumbnailCache[dish.id] != nil ? 86 : 18)
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(visibleSections.enumerated()), id: \.element.id) { sectionOffset, section in
+                        if let title = section.title {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Text("\(section.dishes.count)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.top, sectionOffset == 0 ? 8 : 20)
+                            .padding(.bottom, 6)
+                        }
+
+                        ForEach(Array(section.dishes.enumerated()), id: \.element.id) { rowOffset, dish in
+                            let isSelected = model.selectedDishID == dish.id
+                            let realIndex = dishIndexByID[dish.id] ?? rowOffset
+                            dishRow(
+                                dish: dish,
+                                index: realIndex,
+                                allDishes: result.dishes,
+                                resultCurrency: result.detectedCurrencyCode,
+                                targetCurrency: targetCurrency
+                            )
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 11)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(isSelected ? TersoTheme.accentSoft.opacity(0.65) : Color.clear)
+                                    .padding(.horizontal, 8)
+                            )
+
+                            if rowOffset + 1 < section.dishes.count {
+                                Divider()
+                                    .opacity(0.35)
+                                    .padding(.leading, model.thumbnailCache[dish.id] != nil ? 86 : 18)
+                            }
+                        }
                     }
-                }
 
-                if let footerText {
-                    HStack {
-                        Text(footerText)
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                        Spacer()
+                    if let footerText {
+                        HStack {
+                            Text(footerText)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.top, 14)
+                        .padding(.bottom, 24)
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.top, 14)
-                    .padding(.bottom, 24)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Color.clear)
+            .scrollEdgeEffectStyle(.soft, for: .top)
+        }
+        .background(Color.clear)
+    }
+
+    private func categoryFilterBar(titles: [String], activeCategory: String?) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                categoryFilterChip(title: "全部", isSelected: activeCategory == nil) {
+                    withAnimation(.snappy(duration: 0.22)) {
+                        model.selectedCategory = nil
+                    }
+                }
+                ForEach(titles, id: \.self) { title in
+                    categoryFilterChip(title: title, isSelected: activeCategory == title) {
+                        withAnimation(.snappy(duration: 0.22)) {
+                            model.selectedCategory = (activeCategory == title) ? nil : title
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+            .padding(.bottom, 10)
         }
         .scrollContentBackground(.hidden)
         .background(Color.clear)
-        .scrollEdgeEffectStyle(.soft, for: .top)
+    }
+
+    private func categoryFilterChip(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? TersoTheme.accent : Color.secondary)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(isSelected ? TersoTheme.accent.opacity(0.16) : Color.primary.opacity(0.06))
+                )
+        }
+        .buttonStyle(.plain)
     }
 
     private func dishRow(

@@ -35,7 +35,7 @@ enum PromptTarget: String, CaseIterable, Identifiable, Codable, Sendable {
             """
         case .menuVision:
             return """
-            Translate every dish name faithfully and naturally into {target}. Copy the printed original dish name and exact numeric price verbatim from the menu. Never invent dishes that are not in the photo.
+            Translate every dish name faithfully and naturally into {target}, preserving the menu's original category sections (such as mains, sides, add-ons, or drinks). Copy the printed original dish name and exact numeric price verbatim from the menu. Never invent dishes or include restaurant names/signs.
             """
         }
     }
