@@ -50,11 +50,15 @@ final class AppState {
     var openRouterTextModel: String {
         didSet {
             defaults.set(openRouterTextModel, forKey: Keys.openRouterTextModel)
+            AIChannelCooldownStore.shared.clear(channel: .openRouter)
             reconcileReasoningEffortWithActiveModel()
         }
     }
     var openRouterVisionModel: String {
-        didSet { defaults.set(openRouterVisionModel, forKey: Keys.openRouterVisionModel) }
+        didSet {
+            defaults.set(openRouterVisionModel, forKey: Keys.openRouterVisionModel)
+            AIChannelCooldownStore.shared.clear(channel: .openRouter)
+        }
     }
     var chatGPTModelSlug: String? {
         didSet {
@@ -63,6 +67,7 @@ final class AppState {
             } else {
                 defaults.removeObject(forKey: Keys.chatGPTModelSlug)
             }
+            AIChannelCooldownStore.shared.clear(channel: .chatGPT)
             reconcileReasoningEffortWithActiveModel()
         }
     }
@@ -635,6 +640,10 @@ final class AppState {
         return caps.defaultLevel ?? caps.supported.first
     }
 
+    private func fastestReasoningEffort(for channel: AIProviderChannel) -> ReasoningEffort? {
+        ReasoningEffort.fastest(from: reasoningCapabilities(for: channel).supported)
+    }
+
     var availableAIChannels: [AIProviderChannel] {
         var channels: [AIProviderChannel] = []
         if chatGPTState.isConnected { channels.append(.chatGPT) }
@@ -723,6 +732,7 @@ final class AppState {
             let tokens = try await oauthService.signInWithChatGPT(anchor: anchor, forceConsent: forceConsent)
             chatGPTMissingPlanScope = !tokens.hasPlanUsageScope
             chatGPTState = .connected(subtitle: tokens.email ?? "已登录")
+            AIChannelCooldownStore.shared.clear(channel: .chatGPT)
             preferredAIChannel = .chatGPT
             lastAIErrorSummary = nil
             await refreshChatGPTModels()
@@ -763,6 +773,7 @@ final class AppState {
     func testChatGPTConnection() {
         guard chatGPTConnectionTest != .testing else { return }
         chatGPTConnectionTest = .testing
+        AIChannelCooldownStore.shared.clear(channel: .chatGPT)
         Task {
             if chatGPTMissingPlanScope {
                 self.chatGPTConnectionTest = .failure("未开启 ChatGPT 套餐共享权限，请重新授权")
@@ -788,6 +799,7 @@ final class AppState {
         do {
             _ = try await oauthService.signInWithOpenRouter(anchor: anchor)
             openRouterState = .connected(subtitle: "已登录")
+            AIChannelCooldownStore.shared.clear(channel: .openRouter)
             if !chatGPTState.isConnected {
                 preferredAIChannel = .openRouter
             }
@@ -823,6 +835,7 @@ final class AppState {
     func testOpenRouterConnection() {
         guard openRouterConnectionTest != .testing else { return }
         openRouterConnectionTest = .testing
+        AIChannelCooldownStore.shared.clear(channel: .openRouter)
         Task {
             guard let credential = await self.resolveCredential(for: .openRouter) else {
                 self.openRouterConnectionTest = .failure("未登录 OpenRouter")
@@ -867,6 +880,7 @@ final class AppState {
                     textModel: resolvedModel,
                     visionModel: resolvedModel,
                     reasoningEffort: resolvedReasoningEffort(for: .chatGPT),
+                    fastestReasoningEffort: fastestReasoningEffort(for: .chatGPT),
                     extraHeaders: [:]
                 )
             } else if oauthService.loadChatGPTTokens() != nil {
@@ -885,6 +899,7 @@ final class AppState {
                     textModel: openRouterTextModel,
                     visionModel: openRouterVisionModel,
                     reasoningEffort: resolvedReasoningEffort(for: .openRouter),
+                    fastestReasoningEffort: fastestReasoningEffort(for: .openRouter),
                     extraHeaders: [
                         "HTTP-Referer": "https://terso.airhost.site",
                         "X-Title": "Terso",
@@ -905,6 +920,7 @@ final class AppState {
                     textModel: profile.modelName,
                     visionModel: profile.effectiveVisionModelName,
                     reasoningEffort: resolvedReasoningEffort(for: .manualProfile),
+                    fastestReasoningEffort: fastestReasoningEffort(for: .manualProfile),
                     extraHeaders: [:]
                 )
             }
@@ -912,8 +928,8 @@ final class AppState {
         }
     }
 
-    /// Resolves all ready cloud AI credentials in priority order so failure/quota-limit/timeout
-    /// on the first channel automatically cascades to the next connected channel.
+    /// Resolves all ready cloud AI credentials in priority order (demoting any cooling-down channels to the back)
+    /// so failure/quota-limit/timeout on the first channel automatically cascades to the next healthy channel.
     func resolveOrderedAICredentials() async -> [ResolvedAICredential] {
         let orderedChannels: [AIProviderChannel] = {
             var list = [preferredAIChannel]
@@ -945,6 +961,7 @@ final class AppState {
                         let effort: ReasoningEffort? = caps.supported.isEmpty
                             ? nil
                             : (caps.supported.contains(reasoningEffort) ? reasoningEffort : (caps.defaultLevel ?? caps.supported.first))
+                        let fastest = ReasoningEffort.fastest(from: caps.supported)
                         results.append(ResolvedAICredential(
                             channel: .manualProfile,
                             badgeLabel: profile.badgeText,
@@ -953,13 +970,14 @@ final class AppState {
                             textModel: profile.modelName,
                             visionModel: profile.effectiveVisionModelName,
                             reasoningEffort: effort,
+                            fastestReasoningEffort: fastest,
                             extraHeaders: [:]
                         ))
                     }
                 }
             }
         }
-        return results
+        return AIChannelCooldownStore.shared.prioritize(results)
     }
 
     /// Resolves the highest-priority ready cloud AI credential according to user preference.
@@ -1199,7 +1217,7 @@ final class AppState {
             startAutoRoutedTranslation(text: text, direction: direction, requestID: requestID)
         } else {
             debounceTask = Task {
-                try? await Task.sleep(for: .milliseconds(450))
+                try? await Task.sleep(for: .milliseconds(220))
                 guard !Task.isCancelled, self.activeRequestID == requestID else { return }
                 self.startAutoRoutedTranslation(text: text, direction: direction, requestID: requestID)
             }
@@ -1230,6 +1248,47 @@ final class AppState {
         let appleSystemPrompt = renderedPrompt(for: .appleIntelligence, source: src, targetLanguage: dst, includeUsageNote: false)
 
         activeTranslationTask = Task {
+            @MainActor final class DraftRelay {
+                var localDraftText: String?
+                var receivedPrimaryFirstChunk = false
+                var localDraftTask: Task<Void, Never>?
+            }
+            let relay = DraftRelay()
+            defer { relay.localDraftTask?.cancel() }
+
+            // Dual-track "instant draft + cloud polish" when Cloud AI leads and an offline pack is installed:
+            // if Cloud AI takes > 350ms to emit its first token, immediately display the local translation
+            // while keeping `isTranslating = true`, then seamlessly upgrade when Cloud AI arrives.
+            if order.first == .customModel {
+                let clock = ContinuousClock()
+                let startedAt = clock.now
+                relay.localDraftTask = Task { @MainActor in
+                    guard let draft = await LocalTranslationBridge.fastInstalledTranslate(
+                        text: text,
+                        source: src,
+                        target: dst
+                    ) else { return }
+                    guard !Task.isCancelled, self.activeRequestID == requestID else { return }
+                    relay.localDraftText = draft
+                    let elapsed = clock.now - startedAt
+                    let threshold = Duration.milliseconds(350)
+                    if elapsed < threshold {
+                        try? await Task.sleep(for: threshold - elapsed)
+                    }
+                    guard !Task.isCancelled,
+                          self.activeRequestID == requestID,
+                          !relay.receivedPrimaryFirstChunk
+                    else { return }
+                    if direction == .source {
+                        self.translatedText = draft
+                    } else {
+                        self.sourceText = draft
+                    }
+                    self.lastUsedEngine = .systemTranslation
+                    self.lastUsedEngineLabel = "系统翻译"
+                }
+            }
+
             for engine in order {
                 guard !Task.isCancelled, self.activeRequestID == requestID else { return }
 
@@ -1247,6 +1306,10 @@ final class AppState {
                             source: src,
                             target: dst,
                             sourceText: text,
+                            onFirstChunk: {
+                                relay.receivedPrimaryFirstChunk = true
+                                relay.localDraftTask?.cancel()
+                            },
                             streamProvider: {
                                 self.customModelService.streamTranslate(
                                     text: text,
@@ -1280,6 +1343,10 @@ final class AppState {
                             source: src,
                             target: dst,
                             sourceText: text,
+                            onFirstChunk: {
+                                relay.receivedPrimaryFirstChunk = true
+                                relay.localDraftTask?.cancel()
+                            },
                             streamProvider: {
                                 self.appleIntelligenceService.streamTranslate(
                                     text: text,
@@ -1296,13 +1363,20 @@ final class AppState {
                     }
 
                 case .systemTranslation:
-                    if let result = await runSystemTranslationAsync(
-                        text: text,
-                        source: src,
-                        target: dst,
-                        direction: direction,
-                        requestID: requestID
-                    ) {
+                    relay.localDraftTask?.cancel()
+                    let systemResult: String?
+                    if let cachedDraft = relay.localDraftText, !cachedDraft.isEmpty {
+                        systemResult = cachedDraft
+                    } else {
+                        systemResult = await runSystemTranslationAsync(
+                            text: text,
+                            source: src,
+                            target: dst,
+                            direction: direction,
+                            requestID: requestID
+                        )
+                    }
+                    if let result = systemResult {
                         guard !Task.isCancelled, self.activeRequestID == requestID else { return }
                         if direction == .source {
                             self.translatedText = result
@@ -1329,6 +1403,26 @@ final class AppState {
             }
 
             guard !Task.isCancelled, self.activeRequestID == requestID else { return }
+            if let fallbackDraft = relay.localDraftText, !fallbackDraft.isEmpty {
+                if direction == .source {
+                    self.translatedText = fallbackDraft
+                } else {
+                    self.sourceText = fallbackDraft
+                }
+                self.isTranslating = false
+                self.currentFailure = nil
+                self.lastUsedEngine = .systemTranslation
+                self.lastUsedEngineLabel = "系统翻译"
+                self.persistRecord(
+                    sourceText: text,
+                    output: TranslationOutput(translatedText: fallbackDraft),
+                    source: src.isAutoDetect ? (self.detectedSourceLanguage ?? .chineseSimplified) : src,
+                    target: dst,
+                    engine: .systemTranslation,
+                    engineDetail: "系统翻译"
+                )
+                return
+            }
             self.isTranslating = false
             self.currentFailure = .systemTranslationUnavailable("暂不可译")
         }
@@ -1346,6 +1440,7 @@ final class AppState {
         source: TranslationLanguage,
         target: TranslationLanguage,
         sourceText: String,
+        onFirstChunk: (@MainActor () -> Void)? = nil,
         streamProvider: () -> AsyncThrowingStream<TranslationOutput, Error>
     ) async -> Bool {
         let stream = streamProvider()
@@ -1357,7 +1452,10 @@ final class AppState {
                 try Task.checkCancellation()
                 await MainActor.run {
                     guard self.activeRequestID == requestID else { return }
-                    receivedFirstChunk = true
+                    if !receivedFirstChunk {
+                        receivedFirstChunk = true
+                        onFirstChunk?()
+                    }
                     latestOutput = partial
                     if direction == .source {
                         self.translatedText = partial.translatedText
@@ -1924,6 +2022,7 @@ final class AppState {
             modelProfiles.append(profile)
         }
         activeModelProfileID = profile.id
+        AIChannelCooldownStore.shared.clear(channel: .manualProfile)
         if !chatGPTState.isConnected && !openRouterState.isConnected {
             preferredAIChannel = .manualProfile
         }
@@ -1936,11 +2035,13 @@ final class AppState {
         if activeModelProfileID == profile.id {
             activeModelProfileID = modelProfiles.first?.id
         }
+        AIChannelCooldownStore.shared.clear(channel: .manualProfile)
         persistProfiles()
     }
 
     func selectModelProfile(_ profile: ModelProfile) {
         activeModelProfileID = profile.id
+        AIChannelCooldownStore.shared.clear(channel: .manualProfile)
         reconcileReasoningEffortWithActiveModel()
     }
 
