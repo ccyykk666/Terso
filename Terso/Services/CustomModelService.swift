@@ -628,10 +628,10 @@ nonisolated struct CustomModelService: Sendable {
         guard !lines.isEmpty else { return [:] }
         let numberedInput = lines.enumerated().map { "\($0.offset + 1): \($0.element)" }.joined(separator: "\n")
         let systemPrompt = """
-        You are a fast, expert multilingual translator for signs and restaurant menus.
-        Translate every numbered line naturally and accurately into \(target.displayName) (\(target.englishName)).
+        You are a fast, expert multilingual translator for photos, street signs, labels, and restaurant menus.
+        All numbered lines below come from the SAME photo — use the surrounding lines as context to translate dish names, proper nouns, slogans, and domain terms accurately and idiomatically into \(target.displayName) (\(target.englishName)).
         Use authentic culinary translations for dishes (e.g. Vietnamese phở beef cuts, Japanese/Korean/Thai/European dishes).
-        Output ONLY numbered lines in the exact format "1: <translation>" (same line count, concise so it fits printed text, no explanations, no markdown).
+        Output ONLY numbered lines in the exact format "1: <translation>" (exact same line count, concise so each translation fits in-place over the original printed text, no explanations, no markdown).
         """
 
         // Use the model's actual fastest supported reasoning level directly (avoiding guaranteed HTTP 400 retries).

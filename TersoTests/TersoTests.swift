@@ -834,4 +834,79 @@ struct TersoTests {
         #expect(max(decoded.size.width, decoded.size.height) <= 512)
         #expect(jpegData.count < 40_000)
     }
+
+    @Test("PhotoOverlayTranslationStore keeps system and AI layers isolated with 0ms toggling and streaming fallback")
+    func photoOverlayDualLayerStateMachine() {
+        var store = PhotoOverlayTranslationStore()
+        #expect(store.activeSource == .system)
+        #expect(store.hasAITranslations == false)
+
+        // Default system layer serves pure system translations.
+        store.systemByIndex[0] = "筋膜谱"
+        store.systemByIndex[1] = "油条"
+        #expect(store.displayedTranslation(at: 0, sourceText: "PHỞ GÂN") == "筋膜谱")
+        #expect(store.displayedTranslation(at: 1, sourceText: "QUẨY") == "油条")
+
+        // Before AI translations exist, toggling stays in `.system`.
+        #expect(store.toggleAISourceIfAvailable() == .system)
+
+        // During AI streaming: index 0 has arrived from AI, index 1 has not yet arrived -> gracefully falls back to system.
+        store.activeSource = .ai
+        store.aiByIndex[0] = "牛筋河粉"
+        #expect(store.hasAITranslations == true)
+        #expect(store.displayedTranslation(at: 0, sourceText: "PHỞ GÂN") == "牛筋河粉")
+        #expect(store.displayedTranslation(at: 1, sourceText: "QUẨY") == "油条")
+
+        // 0ms toggle switches cleanly back to untouched system layer and back to AI layer.
+        #expect(store.toggleAISourceIfAvailable() == .system)
+        #expect(store.displayedTranslation(at: 0, sourceText: "PHỞ GÂN") == "筋膜谱")
+        #expect(store.toggleAISourceIfAvailable() == .ai)
+        #expect(store.displayedTranslation(at: 0, sourceText: "PHỞ GÂN") == "牛筋河粉")
+
+        // If user was viewing Original photo (`wasShowingOriginal == true`), tapping AI activates `.ai` directly.
+        store.activeSource = .system
+        #expect(store.toggleAISourceIfAvailable(wasShowingOriginal: true) == .ai)
+        #expect(store.displayedTranslation(at: 0, sourceText: "PHỞ GÂN") == "牛筋河粉")
+    }
+
+    @Test("PhotoAITranslationPlanner prioritizes top/large lines, skips metadata/prices, and deduplicates cleanly")
+    func photoAITranslationPlannerOrderingAndDedup() {
+        let blocks: [CameraTextBlock] = [
+            CameraTextBlock(
+                id: "b0", sourceText: "50K", translatedText: "50K",
+                normalizedRect: CGRect(x: 0.70, y: 0.25, width: 0.12, height: 0.03),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "b1", sourceText: "PHỞ GÂN", translatedText: "筋膜谱",
+                normalizedRect: CGRect(x: 0.08, y: 0.45, width: 0.30, height: 0.03),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "b2", sourceText: "MENU", translatedText: "MENU",
+                normalizedRect: CGRect(x: 0.40, y: 0.05, width: 0.20, height: 0.05),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "b3", sourceText: "PHỞ TÁI", translatedText: "生牛肉河粉",
+                normalizedRect: CGRect(x: 0.08, y: 0.18, width: 0.34, height: 0.05),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "b4", sourceText: "phở gân", translatedText: "",
+                normalizedRect: CGRect(x: 0.08, y: 0.65, width: 0.30, height: 0.03),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+        ]
+
+        let plan = PhotoAITranslationPlanner.makePlan(blocks: blocks)
+        // Prices ("50K") and metadata ("MENU") are excluded; "PHỞ TÁI" (higher + taller) precedes "PHỞ GÂN".
+        // Duplicate "PHỞ GÂN" / "phở gân" collapse into one unique input mapping to both block indices [1, 4].
+        #expect(plan.uniqueInputs.count == 2)
+        #expect(plan.uniqueGroups == [[3], [1, 4]])
+
+        // PromptTarget menu label matches the decoupled "菜单识别" button copy.
+        #expect(PromptTarget.menuVision.displayName == "菜单识别")
+        #expect(PromptTarget.menuVision.shortName == "菜单识别")
+    }
 }
