@@ -938,4 +938,68 @@ struct TersoTests {
         #expect(PhotoAITranslationPlanner.effectivePhotoAITimeout(configured: 8.0) == 8.0)
         #expect(PhotoAITranslationPlanner.effectivePhotoAITimeout(configured: 12.0) == 12.0)
     }
+
+    @Test("LiveScannerOverlayGeometry computes horizontal, tilted, clipped, and normalized quad layouts")
+    func liveScannerOverlayGeometryAndLanguageMatching() throws {
+        let container = CGRect(x: 0, y: 0, width: 390, height: 520)
+
+        // 1. Nearly-horizontal quad (< 0.03 rad micro-jitter) snaps cleanly to 0 angle.
+        let flat = try #require(LiveScannerOverlayGeometry.layout(
+            topLeft: CGPoint(x: 80, y: 120),
+            topRight: CGPoint(x: 220, y: 122), // atan2(2, 140) ≈ 0.0143 < 0.03
+            bottomRight: CGPoint(x: 220, y: 146),
+            bottomLeft: CGPoint(x: 80, y: 144),
+            in: container
+        ))
+        #expect(flat.rotationAngle == 0)
+        #expect(abs(flat.center.x - 150) < 0.5)
+        #expect(abs(flat.center.y - 133) < 0.5)
+        #expect(flat.size.width >= 140)
+        #expect(flat.size.height >= 24)
+        #expect(flat.normalizedRect.minX >= 0 && flat.normalizedRect.maxX <= 1)
+        #expect(flat.normalizedRect.minY >= 0 && flat.normalizedRect.maxY <= 1)
+
+        // 2. Noticeably tilted quad preserves positive slope angle (~15 degrees).
+        let dx: CGFloat = 120
+        let dy: CGFloat = 32
+        let expectedAngle = atan2(dy, dx)
+        let tilted = try #require(LiveScannerOverlayGeometry.layout(
+            topLeft: CGPoint(x: 100, y: 160),
+            topRight: CGPoint(x: 100 + dx, y: 160 + dy),
+            bottomRight: CGPoint(x: 100 + dx - 6, y: 160 + dy + 24),
+            bottomLeft: CGPoint(x: 94, y: 184),
+            in: container
+        ))
+        #expect(abs(tilted.rotationAngle - expectedAngle) < 0.001)
+
+        // 3. Quad overlapping bottom language capsule safe margin (y > 520 - 64 = 456) is filtered out.
+        let underCapsule = LiveScannerOverlayGeometry.layout(
+            topLeft: CGPoint(x: 100, y: 470),
+            topRight: CGPoint(x: 260, y: 470),
+            bottomRight: CGPoint(x: 260, y: 495),
+            bottomLeft: CGPoint(x: 100, y: 495),
+            in: container,
+            bottomSafeMargin: 64
+        )
+        #expect(underCapsule == nil)
+
+        // 4. Quad bleeding past left edge clamps center inside container and normalizedRect to [0, 1].
+        let edgeClipped = try #require(LiveScannerOverlayGeometry.layout(
+            topLeft: CGPoint(x: -10, y: 200),
+            topRight: CGPoint(x: 90, y: 200),
+            bottomRight: CGPoint(x: 90, y: 224),
+            bottomLeft: CGPoint(x: -10, y: 224),
+            in: container
+        ))
+        #expect(edgeClipped.center.x - edgeClipped.size.width * 0.5 >= 5.5)
+        #expect(edgeClipped.normalizedRect.minX == 0)
+
+        // 5. DataScanner language resolver handles autoDetect, exact match, Chinese script distinction, and unsupported fallback.
+        let supported = ["en-US", "fr-FR", "zh-Hans", "zh-Hant", "ja-JP", "vi-VN"]
+        #expect(LiveScannerOverlayGeometry.resolveScannerLanguages(for: .autoDetect, supported: supported) == [])
+        #expect(LiveScannerOverlayGeometry.resolveScannerLanguages(for: .vietnamese, supported: supported) == ["vi-VN"])
+        #expect(LiveScannerOverlayGeometry.resolveScannerLanguages(for: .chineseSimplified, supported: supported) == ["zh-Hans"])
+        #expect(LiveScannerOverlayGeometry.resolveScannerLanguages(for: .chineseTraditional, supported: supported) == ["zh-Hant"])
+        #expect(LiveScannerOverlayGeometry.resolveScannerLanguages(for: .hindi, supported: supported) == [])
+    }
 }
