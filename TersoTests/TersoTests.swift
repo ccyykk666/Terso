@@ -632,4 +632,57 @@ struct TersoTests {
         cooldown.clear(channel: .chatGPT)
         #expect(cooldown.isCoolingDown(chatGPT, now: t0.addingTimeInterval(10)) == false)
     }
+
+    @Test("Photo local translation filters metadata/prices, merges dominant Latin language, and stops cleanly once covered")
+    func photoLocalTranslationPolicyAndGrouping() {
+        // 1. Metadata, menu titles, prices, and contact lines never enter untranslated residue.
+        #expect(LocalTranslationBridge.isTranslatableOverlayText("MENU") == false)
+        #expect(LocalTranslationBridge.isTranslatableOverlayText("SINCE 1984") == false)
+        #expect(LocalTranslationBridge.isTranslatableOverlayText("50K") == false)
+        #expect(LocalTranslationBridge.isTranslatableOverlayText("40.000VND") == false)
+        #expect(LocalTranslationBridge.isTranslatableOverlayText("ĐC: 49 Bát Đàn") == false)
+        #expect(LocalTranslationBridge.isTranslatableOverlayText("ĐT: 0912345678") == false)
+        #expect(LocalTranslationBridge.isTranslatableOverlayText("PHỞ TÁI") == true)
+        #expect(LocalTranslationBridge.isTranslatableOverlayText("QUẨY") == true)
+        #expect(LocalTranslationBridge.isTranslatableOverlayText("豚骨ラーメン") == true)
+
+        // 2. Vietnamese menu with short uppercase Latin words collapses into ONE single `vi-VN` group.
+        let vietnameseMenuLines = [
+            "PHỞ BÒ",
+            "PHỞ TÁI",
+            "PHỞ NẠM",
+            "PHỞ GÂN",
+            "BÒ VIÊN",
+            "QUẨY",
+            "TRÀ ĐÁ",
+            "MÓN THÊM",
+        ]
+        let grouped = LocalTranslationBridge.groupAutoDetectedIndices(
+            texts: vietnameseMenuLines,
+            target: .chineseSimplified
+        )
+        #expect(grouped.groups.count == 1)
+        #expect(grouped.groups[0].language.minimalIdentifier.lowercased().hasPrefix("vi"))
+        #expect(grouped.groups[0].indices.count == vietnameseMenuLines.count)
+
+        // 3. Hard stop policy: >= 65% local coverage (or <= 4 stubborn proper nouns with installed pack) stops immediately.
+        #expect(LocalTranslationBridge.shouldStopAfterLocalTranslation(
+            totalTranslatableCount: 20,
+            translatedCount: 16,
+            missingLanguagePack: false,
+            remainingCount: 4
+        ) == true)
+        #expect(LocalTranslationBridge.shouldStopAfterLocalTranslation(
+            totalTranslatableCount: 20,
+            translatedCount: 13,
+            missingLanguagePack: true,
+            remainingCount: 7
+        ) == true)
+        #expect(LocalTranslationBridge.shouldStopAfterLocalTranslation(
+            totalTranslatableCount: 20,
+            translatedCount: 2,
+            missingLanguagePack: true,
+            remainingCount: 18
+        ) == false)
+    }
 }
