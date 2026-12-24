@@ -1,5 +1,6 @@
 import Foundation
 import FoundationModels
+import NaturalLanguage
 import UIKit
 
 enum MenuAnalysisFailure: LocalizedError, Equatable, Sendable {
@@ -71,8 +72,8 @@ nonisolated enum MenuAnalysisParser {
         var dishes: [MenuDishItem] = []
 
         for entry in rawDishes {
-            let translated = (entry["translatedName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let original = (entry["originalName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let translated = sanitizeDishName(entry["translatedName"] as? String ?? "")
+            let original = sanitizeDishName(entry["originalName"] as? String ?? "")
             guard !translated.isEmpty || !original.isEmpty else { continue }
 
             let summary = (entry["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -171,6 +172,23 @@ nonisolated enum MenuAnalysisParser {
               let end = trimmed.lastIndex(of: "}")
         else { return nil }
         return String(trimmed[start...end])
+    }
+
+    /// Strips accidentally echoed separators (`| 45.000VND`) or trailing standalone prices from dish names.
+    static func sanitizeDishName(_ raw: String) -> String {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let pipe = cleaned.firstIndex(of: "|") {
+            let left = String(cleaned[..<pipe]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !left.isEmpty {
+                cleaned = left
+            }
+        }
+        cleaned = cleaned.replacingOccurrences(
+            of: #"(?i)\s*[0-9]+(?:[.,][0-9]+)?(?:\s*[-–~]\s*[0-9]+(?:[.,][0-9]+)?)?\s*(vnd|usd|eur|jpy|krw|cny|rmb|thb|hkd|twd|sgd|gbp|aud|cad|đ)\s*$"#,
+            with: "",
+            options: .regularExpression
+        )
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -293,23 +311,26 @@ nonisolated struct MenuAnalysisService: Sendable {
         guard !compactLines.isEmpty else { return nil }
 
         let instructions = """
-        You are a strict menu organizer. Convert ONLY the provided OCR lines into a single valid JSON object.
-        Never invent dishes or prices not present in the OCR lines.
-        Translate every dish name naturally into \(targetLanguage.displayName) (\(targetLanguage.englishName)).
+        You are a strict menu organizer. Convert ONLY the provided OCR menu entries into a single valid JSON object.
+        Never invent dishes or prices not present in the list.
+        Every dish's `translatedName` MUST be written in \(targetLanguage.displayName) (\(targetLanguage.englishName)) — NEVER copy untranslated English or local-language text into `translatedName`.
+        If a dish entry already provides a `translated:` hint in \(targetLanguage.displayName), use or refine that translation directly.
+        If two lines describe the same dish in two languages (e.g. English + Vietnamese), output ONLY ONE merged dish entry, never two duplicates.
         Output ONLY raw JSON, no markdown fences, no commentary.
         """
 
         let prompt = """
-        OCR lines from a photo:
+        Menu OCR entries from a photo (already grouped by dish and same-row price):
         \(compactLines)
 
         Return ONLY valid JSON matching:
-        {"isMenu":true,"detectedLanguageCode":"vi-VN","detectedCurrencyCode":"VND","dishes":[{"translatedName":"\(targetLanguage.englishName) dish name","originalName":"exact OCR dish name","originalPrice":40000,"originalCurrency":"VND"}],"fallbackParagraphs":[]}
+        {"isMenu":true,"detectedLanguageCode":"vi-VN","detectedCurrencyCode":"VND","dishes":[{"translatedName":"\(targetLanguage.displayName)菜名","originalName":"exact printed dish name","originalPrice":40000,"originalCurrency":"VND"}],"fallbackParagraphs":[]}
         Rules:
-        - Include ONLY real food/drink items present in the OCR lines above (skip headers like Menu, page numbers, watermarks, standalone prices).
-        - `originalName` must be copied verbatim from the OCR dish text.
-        - `translatedName` MUST be translated into \(targetLanguage.englishName).
-        - Parse the numeric price shown beside the dish (e.g. 40.000VND -> 40000 with "VND"; range 50.000-60.000 -> 50000). Use null if no price.
+        - Include ONLY real food/drink items present above (skip headers like Menu, store numbers, watermarks).
+        - `originalName` must be a single clean printed dish name (NO prices, NO separators).
+        - `translatedName` MUST be in \(targetLanguage.displayName) (\(targetLanguage.englishName)). Use the `translated:` hint whenever present.
+        - `originalPrice` must be the exact price belonging to THAT dish only (e.g. 40.000VND -> 40000 with "VND"; range 50.000-60.000 -> 50000; null if no price). Never borrow a different dish's price.
+        - Merge bilingual lines for the same dish into a single entry.
         - If these lines are clearly NOT a menu, set "isMenu":false, "dishes":[], and put translated paragraphs in "fallbackParagraphs".
         """
 
@@ -335,8 +356,9 @@ nonisolated struct MenuAnalysisService: Sendable {
         }
     }
 
-    /// Groups OCR blocks into compact column-ordered dish + same-row price lines so on-device
-    /// Apple Intelligence stays well inside its context window with accurate price alignment.
+    /// Groups OCR blocks into compact column-ordered dish entries, merging adjacent bilingual lines
+    /// (e.g. English + local language printed tightly together for the same dish), pairing each group
+    /// strictly with its own row's price, and including any already-computed target-language translation.
     private static func buildCompactOCRMenuLines(from blocks: [CameraTextBlock]) -> String {
         let cleaned = blocks.filter { !$0.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !cleaned.isEmpty else { return "" }
@@ -347,45 +369,157 @@ nonisolated struct MenuAnalysisService: Sendable {
         // Detect two-column menus: split blocks into left/right halves if both halves have >= 4 lines.
         let leftHalf = textBlocks.filter { $0.normalizedRect.midX < 0.48 }
         let rightHalf = textBlocks.filter { $0.normalizedRect.midX >= 0.48 }
-        let orderedText: [CameraTextBlock]
+        let columns: [[CameraTextBlock]]
         if leftHalf.count >= 4 && rightHalf.count >= 4 {
-            orderedText = leftHalf.sorted { $0.normalizedRect.midY < $1.normalizedRect.midY }
-                + rightHalf.sorted { $0.normalizedRect.midY < $1.normalizedRect.midY }
+            columns = [
+                leftHalf.sorted { $0.normalizedRect.midY < $1.normalizedRect.midY },
+                rightHalf.sorted { $0.normalizedRect.midY < $1.normalizedRect.midY },
+            ]
         } else {
-            orderedText = textBlocks.sorted {
-                if abs($0.normalizedRect.midY - $1.normalizedRect.midY) > 0.025 {
-                    return $0.normalizedRect.midY < $1.normalizedRect.midY
+            columns = [
+                textBlocks.sorted {
+                    if abs($0.normalizedRect.midY - $1.normalizedRect.midY) > 0.025 {
+                        return $0.normalizedRect.midY < $1.normalizedRect.midY
+                    }
+                    return $0.normalizedRect.minX < $1.normalizedRect.minX
+                },
+            ]
+        }
+
+        struct DishEntryGroup {
+            var primaryBlock: CameraTextBlock
+            var secondaryBlock: CameraTextBlock?
+            var minY: CGFloat
+            var maxY: CGFloat
+            var midX: CGFloat
+            var minX: CGFloat
+            var inLeftColumn: Bool
+            var priceText: String?
+        }
+
+        var groups: [DishEntryGroup] = []
+        for (colIdx, colBlocks) in columns.enumerated() {
+            let inLeftCol = columns.count == 2 && colIdx == 0
+            var idx = 0
+            while idx < colBlocks.count {
+                let first = colBlocks[idx]
+                let firstText = first.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !firstText.isEmpty else {
+                    idx += 1
+                    continue
                 }
-                return $0.normalizedRect.minX < $1.normalizedRect.minX
+
+                // Check if the next block directly beneath is a bilingual companion line for the same dish
+                // (tight vertical gap, aligned left edge, different detected language, and no separate price on both).
+                var second: CameraTextBlock?
+                if idx + 1 < colBlocks.count {
+                    let next = colBlocks[idx + 1]
+                    let gapY = next.normalizedRect.minY - first.normalizedRect.maxY
+                    let maxAllowedGap = max(first.normalizedRect.height, next.normalizedRect.height) * 0.95
+                    let alignedX = abs(next.normalizedRect.minX - first.normalizedRect.minX) < 0.08
+                    let langA = dominantLanguageCode(first.sourceText)
+                    let langB = dominantLanguageCode(next.sourceText)
+                    let differentLang = (langA != nil && langB != nil && langA != langB)
+                    let priceA = matchPrice(for: first, inLeftColumn: inLeftCol, prices: priceBlocks)
+                    let priceB = matchPrice(for: next, inLeftColumn: inLeftCol, prices: priceBlocks)
+                    let bothHaveDistinctPrices = (priceA != nil && priceB != nil && priceA?.id != priceB?.id)
+
+                    if gapY >= -0.008 && gapY <= max(0.018, maxAllowedGap) && alignedX && differentLang && !bothHaveDistinctPrices {
+                        second = next
+                        idx += 2
+                    } else {
+                        idx += 1
+                    }
+                } else {
+                    idx += 1
+                }
+
+                let groupMinY = min(first.normalizedRect.minY, second?.normalizedRect.minY ?? first.normalizedRect.minY)
+                let groupMaxY = max(first.normalizedRect.maxY, second?.normalizedRect.maxY ?? first.normalizedRect.maxY)
+                let groupMidY = (groupMinY + groupMaxY) / 2
+
+                let matchedPrice = priceBlocks
+                    .filter { price in
+                        let inBand = price.normalizedRect.midY >= groupMinY - 0.012 && price.normalizedRect.midY <= groupMaxY + 0.012
+                        let toRight = price.normalizedRect.minX >= first.normalizedRect.minX
+                        let sameColumnBand: Bool
+                        if columns.count == 2 {
+                            sameColumnBand = inLeftCol ? (price.normalizedRect.midX < 0.56) : (price.normalizedRect.midX >= 0.48)
+                        } else {
+                            sameColumnBand = true
+                        }
+                        return inBand && toRight && sameColumnBand
+                    }
+                    .min(by: { abs($0.normalizedRect.midY - groupMidY) < abs($1.normalizedRect.midY - groupMidY) })
+
+                groups.append(DishEntryGroup(
+                    primaryBlock: first,
+                    secondaryBlock: second,
+                    minY: groupMinY,
+                    maxY: groupMaxY,
+                    midX: first.normalizedRect.midX,
+                    minX: first.normalizedRect.minX,
+                    inLeftColumn: inLeftCol,
+                    priceText: matchedPrice?.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                ))
             }
         }
 
         var lines: [String] = []
         var totalChars = 0
-        for block in orderedText.prefix(42) {
-            let dishText = block.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !dishText.isEmpty else { continue }
-            let inLeftCol = block.normalizedRect.midX < 0.48
-            let matchedPrice = priceBlocks
-                .filter { price in
-                    let sameRow = abs(price.normalizedRect.midY - block.normalizedRect.midY) < 0.036
-                    let toRight = price.normalizedRect.minX >= block.normalizedRect.minX
-                    let sameColumnBand = inLeftCol ? (price.normalizedRect.midX < 0.56) : (price.normalizedRect.midX >= 0.48)
-                    return sameRow && toRight && sameColumnBand
-                }
-                .min(by: { abs($0.normalizedRect.midY - block.normalizedRect.midY) < abs($1.normalizedRect.midY - block.normalizedRect.midY) })
+        for group in groups.prefix(34) {
+            let orig = MenuAnalysisParser.sanitizeDishName(group.primaryBlock.sourceText)
+            guard !orig.isEmpty else { continue }
+            var parts = ["dish: \(orig)"]
 
-            let line: String
-            if let matchedPrice {
-                line = "- \(dishText) | \(matchedPrice.sourceText.trimmingCharacters(in: .whitespacesAndNewlines))"
-            } else {
-                line = "- \(dishText)"
+            let bestTranslation: String? = {
+                let firstTrans = group.primaryBlock.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !firstTrans.isEmpty && firstTrans.caseInsensitiveCompare(group.primaryBlock.sourceText) != .orderedSame {
+                    return firstTrans
+                }
+                if let sec = group.secondaryBlock {
+                    let secTrans = sec.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !secTrans.isEmpty && secTrans.caseInsensitiveCompare(sec.sourceText) != .orderedSame {
+                        return secTrans
+                    }
+                }
+                return nil
+            }()
+            if let bestTranslation {
+                parts.append("translated: \(bestTranslation)")
             }
-            if totalChars + line.count > 1400 { break }
+            if let priceText = group.priceText, !priceText.isEmpty {
+                parts.append("price: \(priceText)")
+            }
+
+            let line = "- " + parts.joined(separator: "; ")
+            if totalChars + line.count > 1650 { break }
             lines.append(line)
             totalChars += line.count + 1
         }
         return lines.joined(separator: "\n")
+    }
+
+    private static func matchPrice(
+        for block: CameraTextBlock,
+        inLeftColumn: Bool,
+        prices: [CameraTextBlock]
+    ) -> CameraTextBlock? {
+        prices
+            .filter { price in
+                let sameRow = abs(price.normalizedRect.midY - block.normalizedRect.midY) < 0.022
+                let toRight = price.normalizedRect.minX >= block.normalizedRect.minX
+                let sameCol = inLeftColumn ? (price.normalizedRect.midX < 0.56) : (price.normalizedRect.midX >= 0.48)
+                return sameRow && toRight && sameCol
+            }
+            .min(by: { abs($0.normalizedRect.midY - block.normalizedRect.midY) < abs($1.normalizedRect.midY - block.normalizedRect.midY) })
+    }
+
+    private static func dominantLanguageCode(_ text: String) -> String? {
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(text)
+        guard let lang = recognizer.dominantLanguage, lang != .undetermined else { return nil }
+        return lang.rawValue
     }
 
     private static func isLikelyPriceLine(_ raw: String) -> Bool {

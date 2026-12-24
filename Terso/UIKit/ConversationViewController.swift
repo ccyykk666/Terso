@@ -85,10 +85,10 @@ final class ConversationViewController: UIViewController {
         topPane.translatesAutoresizingMaskIntoConstraints = false
         topContainer.addSubview(topPane)
         NSLayoutConstraint.activate([
-            topPane.topAnchor.constraint(equalTo: topContainer.topAnchor),
-            topPane.bottomAnchor.constraint(equalTo: topContainer.bottomAnchor),
-            topPane.leadingAnchor.constraint(equalTo: topContainer.leadingAnchor),
-            topPane.trailingAnchor.constraint(equalTo: topContainer.trailingAnchor),
+            topPane.centerXAnchor.constraint(equalTo: topContainer.centerXAnchor),
+            topPane.centerYAnchor.constraint(equalTo: topContainer.centerYAnchor),
+            topPane.widthAnchor.constraint(equalTo: topContainer.widthAnchor),
+            topPane.heightAnchor.constraint(equalTo: topContainer.heightAnchor),
         ])
 
         let cardsStack = UIStackView(arrangedSubviews: [topContainer, bottomPane])
