@@ -179,9 +179,18 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
         syncTabBarAppearanceForSelectedTab()
     }
 
-    private func syncTabBarAppearanceForSelectedTab() {
-        let isCameraTab = (selectedIndex == TersoTab.camera.rawValue)
+    private func syncTabBarAppearanceForSelectedTab(for index: Int? = nil) {
+        let activeIndex = index ?? selectedIndex
+        let isCameraTab = (activeIndex == TersoTab.camera.rawValue)
+        // Override appearance on BOTH UITabBarController and tabBar so iOS 26's
+        // floating Liquid Glass tab pill renders true dark translucent glass with white icons over the camera.
+        overrideUserInterfaceStyle = isCameraTab ? .dark : .unspecified
         tabBar.overrideUserInterfaceStyle = isCameraTab ? .dark : .unspecified
+        tabBar.tintColor = isCameraTab ? TersoTheme.uiConversationTeal : TersoTheme.uiAccent
+        tabBar.unselectedItemTintColor = isCameraTab ? UIColor.white.withAlphaComponent(0.76) : nil
+        view.tintColor = isCameraTab ? TersoTheme.uiConversationTeal : TersoTheme.uiAccent
+        updateTraitsIfNeeded()
+        tabBar.setNeedsLayout()
         setNeedsStatusBarAppearanceUpdate()
     }
 
@@ -224,6 +233,7 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
         guard presentedViewController == nil else { return }
         let settingsVC = SettingsViewController(appState: appState)
         let nav = UINavigationController(rootViewController: settingsVC)
+        nav.overrideUserInterfaceStyle = view.window?.traitCollection.userInterfaceStyle ?? .unspecified
         nav.modalPresentationStyle = .pageSheet
         if let sheet = nav.sheetPresentationController {
             sheet.detents = [.large()]
@@ -233,48 +243,17 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
         present(nav, animated: true)
     }
 
+    func tabBarController(_ tabBarController: UITabBarController, shouldSelect viewController: UIViewController) -> Bool {
+        if let idx = viewControllers?.firstIndex(of: viewController) {
+            syncTabBarAppearanceForSelectedTab(for: idx)
+        }
+        return true
+    }
+
     func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
         if let tab = TersoTab(rawValue: selectedIndex) {
             appState.selectedTab = tab
         }
         syncTabBarAppearanceForSelectedTab()
-    }
-
-    func tabBarController(
-        _ tabBarController: UITabBarController,
-        animationControllerForTransitionFrom fromVC: UIViewController,
-        to toVC: UIViewController
-    ) -> (any UIViewControllerAnimatedTransitioning)? {
-        guard !UIAccessibility.isReduceMotionEnabled else { return nil }
-        return TersoTabCrossFadeAnimator()
-    }
-}
-
-private final class TersoTabCrossFadeAnimator: NSObject, UIViewControllerAnimatedTransitioning {
-    func transitionDuration(using transitionContext: (any UIViewControllerContextTransitioning)?) -> TimeInterval {
-        0.20
-    }
-
-    func animateTransition(using transitionContext: any UIViewControllerContextTransitioning) {
-        guard let toView = transitionContext.view(forKey: .to) else {
-            transitionContext.completeTransition(false)
-            return
-        }
-        let container = transitionContext.containerView
-        toView.frame = container.bounds
-        toView.alpha = 0
-        container.addSubview(toView)
-
-        UIView.animate(
-            withDuration: transitionDuration(using: transitionContext),
-            delay: 0,
-            options: [.curveEaseInOut, .allowUserInteraction],
-            animations: {
-                toView.alpha = 1
-            },
-            completion: { finished in
-                transitionContext.completeTransition(finished && !transitionContext.transitionWasCancelled)
-            }
-        )
     }
 }
