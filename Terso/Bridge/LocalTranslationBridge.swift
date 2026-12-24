@@ -382,7 +382,7 @@ final class LocalTranslationBridge {
 
     /// Converts ALL-CAPS Latin/Vietnamese lines (e.g. "PHỞ TÁI", "MÓN CHÍNH") to localized lowercase
     /// before translation so Apple's Translation engine does not treat them as acronyms/proper nouns.
-    static func normalizeAllCapsForTranslation(_ text: String, language: Locale.Language?) -> String {
+    nonisolated static func normalizeAllCapsForTranslation(_ text: String, language: Locale.Language?) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return trimmed }
         var upperCount = 0
@@ -399,7 +399,7 @@ final class LocalTranslationBridge {
         return trimmed.lowercased(with: locale)
     }
 
-    static func shouldTranslate(_ text: String) -> Bool {
+    nonisolated static func shouldTranslate(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else { return false }
 
