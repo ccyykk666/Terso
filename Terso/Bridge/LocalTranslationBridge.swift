@@ -9,16 +9,40 @@ struct LocalBatchTranslationResult: Sendable {
     let texts: [String]
     let translatedCount: Int
     let missingLanguagePack: Bool
+    let missingSourceLanguage: Locale.Language?
+
+    init(
+        texts: [String],
+        translatedCount: Int,
+        missingLanguagePack: Bool,
+        missingSourceLanguage: Locale.Language? = nil
+    ) {
+        self.texts = texts
+        self.translatedCount = translatedCount
+        self.missingLanguagePack = missingLanguagePack
+        self.missingSourceLanguage = missingSourceLanguage
+    }
 }
 
 @Observable
 @MainActor
 private final class LocalTranslationBridgeModel {
     var configuration: TranslationSession.Configuration?
+    var downloadConfiguration: TranslationSession.Configuration?
     private var pendingBatchID: UUID?
     private var pendingTexts: [String]?
     private var pendingContinuation: CheckedContinuation<([String]?, Bool), Never>?
     private var timeoutTask: Task<Void, Never>?
+
+    func requestNativeDownload(source: Locale.Language, target: Locale.Language) {
+        if downloadConfiguration == nil {
+            downloadConfiguration = TranslationSession.Configuration(source: source, target: target)
+        } else {
+            downloadConfiguration?.source = source
+            downloadConfiguration?.target = target
+            downloadConfiguration?.invalidate()
+        }
+    }
 
     func runBatch(
         texts: [String],
@@ -85,15 +109,25 @@ private struct LocalTranslationHostView: View {
     @Bindable var model: LocalTranslationBridgeModel
 
     var body: some View {
-        Color.clear
-            .frame(width: 1, height: 1)
-            .allowsHitTesting(false)
-            .translationTask(model.configuration) { session in
-                guard let batch = model.takePendingBatch() else { return }
-                nonisolated(unsafe) let translationSession = session
-                let (translated, missingPack) = await Self.executeBatch(batch.texts, using: translationSession)
-                model.finishPending(batchID: batch.id, results: translated, missingPack: missingPack)
-            }
+        ZStack {
+            Color.clear
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+                .translationTask(model.configuration) { session in
+                    guard let batch = model.takePendingBatch() else { return }
+                    nonisolated(unsafe) let translationSession = session
+                    let (translated, missingPack) = await Self.executeBatch(batch.texts, using: translationSession)
+                    model.finishPending(batchID: batch.id, results: translated, missingPack: missingPack)
+                }
+
+            Color.clear
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+                .translationTask(model.downloadConfiguration) { session in
+                    nonisolated(unsafe) let downloadSession = session
+                    try? await downloadSession.prepareTranslation()
+                }
+        }
     }
 
     private nonisolated static func executeBatch(
@@ -160,6 +194,12 @@ final class LocalTranslationBridge {
         model.cancelPending()
     }
 
+    /// Presents Apple's native in-app offline language pack download sheet (`prepareTranslation()`).
+    func triggerLanguagePackDownload(source: Locale.Language, target: TranslationLanguage) {
+        let targetLocale = target.localeLanguage ?? Locale.Language(identifier: target.code)
+        model.requestNativeDownload(source: source, target: targetLocale)
+    }
+
     func translate(
         texts: [String],
         source: TranslationLanguage,
@@ -188,10 +228,20 @@ final class LocalTranslationBridge {
             guard !translatableIndices.isEmpty else {
                 return LocalBatchTranslationResult(texts: output, translatedCount: 0, missingLanguagePack: false)
             }
-            let batchTexts = translatableIndices.map { Self.normalizeAllCapsForTranslation(texts[$0], language: source.localeLanguage) }
+            let srcLang = source.localeLanguage ?? Locale.Language(identifier: source.code)
+            let status = await LanguageAvailability().status(from: srcLang, to: targetLocale)
+            guard status == .installed else {
+                return LocalBatchTranslationResult(
+                    texts: output,
+                    translatedCount: 0,
+                    missingLanguagePack: true,
+                    missingSourceLanguage: status == .supported ? srcLang : nil
+                )
+            }
+            let batchTexts = translatableIndices.map { Self.normalizeAllCapsForTranslation(texts[$0], language: srcLang) }
             let (results, missing) = await model.runBatch(
                 texts: batchTexts,
-                source: source.localeLanguage,
+                source: srcLang,
                 target: targetLocale,
                 timeoutSeconds: timeoutPerGroupSeconds
             )
@@ -210,7 +260,8 @@ final class LocalTranslationBridge {
             return LocalBatchTranslationResult(
                 texts: output,
                 translatedCount: translatedCount,
-                missingLanguagePack: anyMissingPack && translatedCount == 0
+                missingLanguagePack: anyMissingPack && translatedCount == 0,
+                missingSourceLanguage: (anyMissingPack && translatedCount == 0) ? srcLang : nil
             )
         }
 
@@ -255,20 +306,26 @@ final class LocalTranslationBridge {
 
         let availability = LanguageAvailability()
         var unchangedAfterFirstPass: [Int] = []
+        var missingDownloadableLanguage: Locale.Language?
+
         for group in orderedGroups {
             let status = await availability.status(from: group.language, to: targetLocale)
-            if status == .unsupported {
+            // Only invoke Apple Translation for ALREADY INSTALLED offline packs so missing packs
+            // skip in 0ms instead of blocking 2-5s waiting for a timeout.
+            guard status == .installed else {
                 anyMissingPack = true
+                if status == .supported && missingDownloadableLanguage == nil {
+                    missingDownloadableLanguage = group.language
+                }
                 unchangedAfterFirstPass.append(contentsOf: group.indices)
                 continue
             }
-            let effectiveTimeout = (status == .installed) ? timeoutPerGroupSeconds : min(timeoutPerGroupSeconds, 2.0)
             let batchTexts = group.indices.map { Self.normalizeAllCapsForTranslation(texts[$0], language: group.language) }
             let (results, missing) = await model.runBatch(
                 texts: batchTexts,
                 source: group.language,
                 target: targetLocale,
-                timeoutSeconds: effectiveTimeout
+                timeoutSeconds: timeoutPerGroupSeconds
             )
             if let results, results.count == group.indices.count {
                 for (offset, idx) in group.indices.enumerated() {
@@ -287,17 +344,17 @@ final class LocalTranslationBridge {
             }
         }
 
-        // Second pass: retry any lines returned unchanged using the page's dominant language (e.g. ALL-CAPS short dishes).
+        // Second pass: retry any lines returned unchanged ONLY if the page's dominant language pack is installed.
         if let dominantLang = fallbackDetected, !unchangedAfterFirstPass.isEmpty {
             let dominantStatus = await availability.status(from: dominantLang, to: targetLocale)
-            if dominantStatus != .unsupported {
+            if dominantStatus == .installed {
                 let uniqueRetry = Array(Set(unchangedAfterFirstPass)).sorted()
                 let retryTexts = uniqueRetry.map { Self.normalizeAllCapsForTranslation(texts[$0], language: dominantLang) }
                 let (results, _) = await model.runBatch(
                     texts: retryTexts,
                     source: dominantLang,
                     target: targetLocale,
-                    timeoutSeconds: min(timeoutPerGroupSeconds, 3.0)
+                    timeoutSeconds: min(timeoutPerGroupSeconds, 2.5)
                 )
                 if let results, results.count == uniqueRetry.count {
                     for (offset, idx) in uniqueRetry.enumerated() {
@@ -309,13 +366,17 @@ final class LocalTranslationBridge {
                         }
                     }
                 }
+            } else if dominantStatus == .supported && missingDownloadableLanguage == nil {
+                missingDownloadableLanguage = dominantLang
+                anyMissingPack = true
             }
         }
 
         return LocalBatchTranslationResult(
             texts: output,
             translatedCount: translatedCount,
-            missingLanguagePack: anyMissingPack && translatedCount == 0
+            missingLanguagePack: anyMissingPack,
+            missingSourceLanguage: missingDownloadableLanguage
         )
     }
 

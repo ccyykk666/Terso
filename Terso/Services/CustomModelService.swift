@@ -508,4 +508,82 @@ nonisolated struct CustomModelService: Sendable {
         )
         return await testCredential(credential)
     }
+
+    /// Translates a batch of numbered OCR lines in one fast single-shot cloud AI call.
+    func translateNumberedBatch(
+        lines: [String],
+        target: TranslationLanguage,
+        credential: ResolvedAICredential
+    ) async throws -> [Int: String] {
+        guard !lines.isEmpty else { return [:] }
+        let numberedInput = lines.enumerated().map { "\($0.offset + 1): \($0.element)" }.joined(separator: "\n")
+        let systemPrompt = """
+        Translate every numbered photo/menu line naturally and concisely into \(target.displayName) (\(target.englishName)).
+        Output ONLY numbered lines in the exact format "1: <translation>" (one line per input, same count, no explanations, no markdown).
+        Keep dish and sign translations short so they fit over printed text.
+        """
+
+        let stream = streamTranslate(
+            text: numberedInput,
+            source: .autoDetect,
+            target: target,
+            includeUsageNote: false,
+            customSystemPrompt: systemPrompt,
+            credential: credential
+        )
+        var latest = ""
+        for try await output in stream {
+            try Task.checkCancellation()
+            latest = output.translatedText
+        }
+        return Self.parseNumberedBatchOutput(latest, expectedCount: lines.count, originalLines: lines)
+    }
+
+    /// Flexible parser accepting "1: text", "1. text", "1) text", "- text", or plain line-count-matched output.
+    static func parseNumberedBatchOutput(
+        _ raw: String,
+        expectedCount: Int,
+        originalLines: [String]
+    ) -> [Int: String] {
+        let nonEmptyLines = raw
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("```") }
+
+        var mapped: [Int: String] = [:]
+        let separators: [Character] = [":", "：", ".", ")", "、"]
+        for line in nonEmptyLines {
+            var cleaned = line
+            if cleaned.hasPrefix("- ") || cleaned.hasPrefix("• ") {
+                cleaned = String(cleaned.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            }
+            if let sepIndex = cleaned.firstIndex(where: { separators.contains($0) }) {
+                let prefix = String(cleaned[..<sepIndex]).trimmingCharacters(in: .whitespaces)
+                if let num = Int(prefix), num >= 1, num <= expectedCount {
+                    let translated = String(cleaned[cleaned.index(after: sepIndex)...])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !translated.isEmpty,
+                       translated.caseInsensitiveCompare(originalLines[num - 1]) != .orderedSame {
+                        mapped[num - 1] = translated
+                    }
+                }
+            }
+        }
+
+        // Fallback when model ignored numbers and output exactly `expectedCount` plain lines.
+        if mapped.count < max(1, expectedCount / 2), nonEmptyLines.count == expectedCount {
+            for (idx, line) in nonEmptyLines.enumerated() where mapped[idx] == nil {
+                var stripped = line
+                if stripped.hasPrefix("- ") || stripped.hasPrefix("• ") {
+                    stripped = String(stripped.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                }
+                if !stripped.isEmpty,
+                   stripped.caseInsensitiveCompare(originalLines[idx]) != .orderedSame {
+                    mapped[idx] = stripped
+                }
+            }
+        }
+
+        return mapped
+    }
 }

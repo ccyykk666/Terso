@@ -2,11 +2,12 @@ import AVFoundation
 import PhotosUI
 import UIKit
 
-/// Native live camera translation screen (Apple Translate-inspired):
-/// - Full-screen `AVCaptureVideoPreviewLayer` managed on a dedicated serial queue
-/// - Strictly on-device Vision OCR + Apple `Translation` batch translation (ZERO cloud AI calls)
-/// - Safe-area clipped AR translation overlay container so labels never overlap top/bottom bars
-/// - Shutter capture & Photos import transition into `CameraFrozenViewController` for on-demand AI menu parsing
+/// Native live camera translation screen (Apple Translate-aligned):
+/// - Native 4:3 portrait viewfinder (3:4 aspect ratio matching `.photo` sensor 1:1 with zero edge crop)
+/// - Hardware optical/video stabilization + smooth continuous autofocus + tap-to-focus
+/// - Bottom-centered Liquid Glass language capsule inside the 4:3 frame for effortless one-handed reach
+/// - Clean bottom bar below the 4:3 frame: Album | Shutter | Torch
+/// - Strictly on-device Vision OCR + Apple `Translation` batch translation with jitter-smoothed AR pills
 final class CameraTranslateViewController: UIViewController {
     private let appState: AppState
     private let observer = StateObserver()
@@ -23,12 +24,13 @@ final class CameraTranslateViewController: UIViewController {
     nonisolated(unsafe) private var interruptionObservers: [NSObjectProtocol] = []
     private var isSessionConfigured = false
 
-    // MARK: - Live OCR Throttling (guarded by lock for videoOutputQueue access)
+    // MARK: - Live OCR Throttling & AR Pill Stabilization
     private let frameGate = CameraFrameGate()
     private let localTranslationBridge = LocalTranslationBridge()
     private var liveBlocks: [CameraTextBlock] = []
     private var translationCache: [String: String] = [:]
     private var activeLiveTranslationTask: Task<Void, Never>?
+    private var activeARPills: [String: UILabel] = [:]
 
     // MARK: - Camera Controls State
     private var isFlashOn = false
@@ -36,9 +38,10 @@ final class CameraTranslateViewController: UIViewController {
     private var basePinchZoom: CGFloat = 1.0
 
     // MARK: - Views
+    private let viewfinderContainer = UIView()
     private let previewView = CameraPreviewView()
     private let arOverlayContainer = UIView()
-    private let topBar = UIView()
+    private let focusIndicatorView = UIView()
     private let languagePill: UIVisualEffectView = {
         let glass = UIGlassEffect(style: .regular)
         glass.isInteractive = true
@@ -47,11 +50,13 @@ final class CameraTranslateViewController: UIViewController {
     private let sourceLangButton = UIButton(type: .system)
     private let swapLangButton = UIButton(type: .system)
     private let targetLangButton = UIButton(type: .system)
-    private let flashButton = UIButton(type: .system)
+    private let zoomButton = UIButton(type: .system)
+    private let liveDownloadPackButton = UIButton(type: .system)
     private let bottomControls = UIView()
     private let albumButton = UIButton(type: .system)
     private let shutterButton = ShutterButton()
-    private let zoomButton = UIButton(type: .system)
+    private let flashButton = UIButton(type: .system)
+    private var liveMissingLanguage: Locale.Language?
     private var permissionUnavailableView: UIContentUnavailableView?
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
@@ -93,65 +98,115 @@ final class CameraTranslateViewController: UIViewController {
         stopSession()
     }
 
-    // MARK: - Layout Setup
+    // MARK: - Layout Setup (Native 4:3 Viewfinder + Bottom Language Pill)
 
     private func setupViews() {
+        // Pure dark framing container holding the exact 3:4 (native 4:3 sensor) live preview
+        viewfinderContainer.backgroundColor = .black
+        viewfinderContainer.clipsToBounds = true
+        viewfinderContainer.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(viewfinderContainer)
+
         previewView.translatesAutoresizingMaskIntoConstraints = false
         previewView.previewLayer.videoGravity = .resizeAspectFill
-        view.addSubview(previewView)
+        viewfinderContainer.addSubview(previewView)
 
-        // Safe-area clipped overlay container strictly between topBar and bottomControls
+        // Safe-area clipped overlay container inside the 4:3 viewfinder, staying clear of bottom language pill
         arOverlayContainer.translatesAutoresizingMaskIntoConstraints = false
         arOverlayContainer.clipsToBounds = true
         arOverlayContainer.isUserInteractionEnabled = false
-        view.addSubview(arOverlayContainer)
+        viewfinderContainer.addSubview(arOverlayContainer)
 
-        topBar.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(topBar)
+        // Tap-to-focus subtle reticle inside viewfinder
+        focusIndicatorView.layer.borderColor = UIColor.systemYellow.withAlphaComponent(0.9).cgColor
+        focusIndicatorView.layer.borderWidth = 1.5
+        focusIndicatorView.layer.cornerRadius = 10
+        focusIndicatorView.alpha = 0
+        focusIndicatorView.isUserInteractionEnabled = false
+        focusIndicatorView.frame = CGRect(x: 0, y: 0, width: 64, height: 64)
+        viewfinderContainer.addSubview(focusIndicatorView)
+
+        // Top-center floating status pill inside 4:3 frame (only visible when an offline pack is missing)
+        var dlCfg = UIButton.Configuration.glass()
+        dlCfg.cornerStyle = .capsule
+        dlCfg.image = UIImage(systemName: "arrow.down.circle")
+        dlCfg.imagePadding = 6
+        dlCfg.title = "下载离线语言包可实时翻译"
+        dlCfg.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 14, bottom: 7, trailing: 14)
+        dlCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 13, weight: .semibold)
+            return out
+        }
+        liveDownloadPackButton.configuration = dlCfg
+        liveDownloadPackButton.isHidden = true
+        liveDownloadPackButton.addTarget(self, action: #selector(liveDownloadPackTapped), for: .touchUpInside)
+        liveDownloadPackButton.translatesAutoresizingMaskIntoConstraints = false
+        viewfinderContainer.addSubview(liveDownloadPackButton)
+
+        setupLanguageCapsule()
+        setupZoomButton()
 
         bottomControls.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(bottomControls)
-
-        setupTopBarControls()
         setupBottomControls()
 
+        // Vertical centering helper guide between top safe area and bottom controls
+        let stageGuide = UILayoutGuide()
+        view.addLayoutGuide(stageGuide)
+
+        // Native 4:3 portrait ratio (height = width * 4/3) at high priority, clamped to fit compact screens
+        let aspect43 = viewfinderContainer.heightAnchor.constraint(
+            equalTo: viewfinderContainer.widthAnchor,
+            multiplier: 4.0 / 3.0
+        )
+        aspect43.priority = UILayoutPriority(999)
+
         NSLayoutConstraint.activate([
-            previewView.topAnchor.constraint(equalTo: view.topAnchor),
-            previewView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            previewView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            previewView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-
-            topBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-            topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            topBar.heightAnchor.constraint(equalToConstant: 44),
-
             bottomControls.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 28),
             bottomControls.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -28),
-            bottomControls.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -18),
-            bottomControls.heightAnchor.constraint(equalToConstant: 76),
+            bottomControls.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14),
+            bottomControls.heightAnchor.constraint(equalToConstant: 78),
 
-            // Strict safe zone so AR translation pills NEVER overlap shutter, album, or top bar
-            arOverlayContainer.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 8),
-            arOverlayContainer.bottomAnchor.constraint(equalTo: bottomControls.topAnchor, constant: -8),
-            arOverlayContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            arOverlayContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            stageGuide.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            stageGuide.bottomAnchor.constraint(equalTo: bottomControls.topAnchor, constant: -8),
+            stageGuide.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            stageGuide.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            viewfinderContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            viewfinderContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            viewfinderContainer.centerYAnchor.constraint(equalTo: stageGuide.centerYAnchor),
+            viewfinderContainer.topAnchor.constraint(greaterThanOrEqualTo: stageGuide.topAnchor),
+            viewfinderContainer.bottomAnchor.constraint(lessThanOrEqualTo: stageGuide.bottomAnchor),
+            aspect43,
+
+            previewView.topAnchor.constraint(equalTo: viewfinderContainer.topAnchor),
+            previewView.bottomAnchor.constraint(equalTo: viewfinderContainer.bottomAnchor),
+            previewView.leadingAnchor.constraint(equalTo: viewfinderContainer.leadingAnchor),
+            previewView.trailingAnchor.constraint(equalTo: viewfinderContainer.trailingAnchor),
+
+            liveDownloadPackButton.centerXAnchor.constraint(equalTo: viewfinderContainer.centerXAnchor),
+            liveDownloadPackButton.topAnchor.constraint(equalTo: viewfinderContainer.topAnchor, constant: 14),
+
+            // AR overlay stays strictly inside the 4:3 frame and above the bottom language pill
+            arOverlayContainer.topAnchor.constraint(equalTo: viewfinderContainer.topAnchor, constant: 6),
+            arOverlayContainer.bottomAnchor.constraint(equalTo: languagePill.topAnchor, constant: -8),
+            arOverlayContainer.leadingAnchor.constraint(equalTo: viewfinderContainer.leadingAnchor),
+            arOverlayContainer.trailingAnchor.constraint(equalTo: viewfinderContainer.trailingAnchor),
         ])
     }
 
-    private func setupTopBarControls() {
-        languagePill.layer.cornerRadius = 22
+    private func setupLanguageCapsule() {
+        languagePill.layer.cornerRadius = 20
         languagePill.clipsToBounds = true
         languagePill.translatesAutoresizingMaskIntoConstraints = false
-        topBar.addSubview(languagePill)
+        viewfinderContainer.addSubview(languagePill)
 
         sourceLangButton.showsMenuAsPrimaryAction = true
-        sourceLangButton.tintColor = .white
-        sourceLangButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
         sourceLangButton.accessibilityIdentifier = "terso.cameraSourceLanguage"
 
         swapLangButton.setImage(
-            UIImage(systemName: "arrow.left.arrow.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)),
+            UIImage(systemName: "arrow.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)),
             for: .normal
         )
         swapLangButton.tintColor = .white.withAlphaComponent(0.85)
@@ -159,8 +214,6 @@ final class CameraTranslateViewController: UIViewController {
         swapLangButton.addTarget(self, action: #selector(swapLanguagesTapped), for: .touchUpInside)
 
         targetLangButton.showsMenuAsPrimaryAction = true
-        targetLangButton.tintColor = TersoTheme.uiAccent
-        targetLangButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
         targetLangButton.accessibilityIdentifier = "terso.cameraTargetLanguage"
 
         let pillStack = UIStackView(arrangedSubviews: [sourceLangButton, swapLangButton, targetLangButton])
@@ -170,30 +223,41 @@ final class CameraTranslateViewController: UIViewController {
         pillStack.translatesAutoresizingMaskIntoConstraints = false
         languagePill.contentView.addSubview(pillStack)
 
-        var flashConfig = UIButton.Configuration.glass()
-        flashConfig.cornerStyle = .capsule
-        flashConfig.image = UIImage(systemName: "bolt.slash")
-        flashButton.configuration = flashConfig
-        flashButton.accessibilityLabel = "闪光灯"
-        flashButton.translatesAutoresizingMaskIntoConstraints = false
-        flashButton.addTarget(self, action: #selector(flashTapped), for: .touchUpInside)
-        topBar.addSubview(flashButton)
-
         NSLayoutConstraint.activate([
-            languagePill.leadingAnchor.constraint(equalTo: topBar.leadingAnchor),
-            languagePill.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            languagePill.heightAnchor.constraint(equalToConstant: 44),
-            languagePill.trailingAnchor.constraint(lessThanOrEqualTo: flashButton.leadingAnchor, constant: -10),
+            languagePill.centerXAnchor.constraint(equalTo: viewfinderContainer.centerXAnchor),
+            languagePill.bottomAnchor.constraint(equalTo: viewfinderContainer.bottomAnchor, constant: -14),
+            languagePill.heightAnchor.constraint(equalToConstant: 40),
+            languagePill.leadingAnchor.constraint(greaterThanOrEqualTo: viewfinderContainer.leadingAnchor, constant: 14),
 
-            pillStack.leadingAnchor.constraint(equalTo: languagePill.contentView.leadingAnchor, constant: 16),
-            pillStack.trailingAnchor.constraint(equalTo: languagePill.contentView.trailingAnchor, constant: -16),
+            pillStack.leadingAnchor.constraint(equalTo: languagePill.contentView.leadingAnchor, constant: 14),
+            pillStack.trailingAnchor.constraint(equalTo: languagePill.contentView.trailingAnchor, constant: -14),
             pillStack.topAnchor.constraint(equalTo: languagePill.contentView.topAnchor),
             pillStack.bottomAnchor.constraint(equalTo: languagePill.contentView.bottomAnchor),
+        ])
+    }
 
-            flashButton.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
-            flashButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            flashButton.widthAnchor.constraint(equalToConstant: 44),
-            flashButton.heightAnchor.constraint(equalToConstant: 44),
+    private func setupZoomButton() {
+        var zoomConfig = UIButton.Configuration.glass()
+        zoomConfig.cornerStyle = .capsule
+        zoomConfig.title = "1×"
+        zoomConfig.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
+        zoomConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 12, weight: .semibold)
+            return out
+        }
+        zoomButton.configuration = zoomConfig
+        zoomButton.accessibilityLabel = "切换焦距"
+        zoomButton.translatesAutoresizingMaskIntoConstraints = false
+        zoomButton.addTarget(self, action: #selector(zoomToggleTapped), for: .touchUpInside)
+        viewfinderContainer.addSubview(zoomButton)
+
+        NSLayoutConstraint.activate([
+            zoomButton.trailingAnchor.constraint(equalTo: viewfinderContainer.trailingAnchor, constant: -12),
+            zoomButton.centerYAnchor.constraint(equalTo: languagePill.centerYAnchor),
+            zoomButton.heightAnchor.constraint(equalToConstant: 36),
+            zoomButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 38),
+            languagePill.trailingAnchor.constraint(lessThanOrEqualTo: zoomButton.leadingAnchor, constant: -8),
         ])
     }
 
@@ -214,41 +278,40 @@ final class CameraTranslateViewController: UIViewController {
         shutterButton.addTarget(self, action: #selector(shutterTapped), for: .touchUpInside)
         bottomControls.addSubview(shutterButton)
 
-        var zoomConfig = UIButton.Configuration.glass()
-        zoomConfig.cornerStyle = .capsule
-        zoomConfig.title = "1×"
-        zoomConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-            var out = incoming
-            out.font = .systemFont(ofSize: 13, weight: .semibold)
-            return out
-        }
-        zoomButton.configuration = zoomConfig
-        zoomButton.accessibilityLabel = "切换焦距"
-        zoomButton.translatesAutoresizingMaskIntoConstraints = false
-        zoomButton.addTarget(self, action: #selector(zoomToggleTapped), for: .touchUpInside)
-        bottomControls.addSubview(zoomButton)
+        var flashConfig = UIButton.Configuration.glass()
+        flashConfig.cornerStyle = .capsule
+        flashConfig.image = UIImage(systemName: "flashlight.off.fill")
+        flashButton.configuration = flashConfig
+        flashButton.accessibilityLabel = "手电筒"
+        flashButton.translatesAutoresizingMaskIntoConstraints = false
+        flashButton.addTarget(self, action: #selector(flashTapped), for: .touchUpInside)
+        bottomControls.addSubview(flashButton)
 
         NSLayoutConstraint.activate([
-            albumButton.leadingAnchor.constraint(equalTo: bottomControls.leadingAnchor),
+            albumButton.leadingAnchor.constraint(equalTo: bottomControls.leadingAnchor, constant: 4),
             albumButton.centerYAnchor.constraint(equalTo: bottomControls.centerYAnchor),
-            albumButton.widthAnchor.constraint(equalToConstant: 46),
-            albumButton.heightAnchor.constraint(equalToConstant: 46),
+            albumButton.widthAnchor.constraint(equalToConstant: 48),
+            albumButton.heightAnchor.constraint(equalToConstant: 48),
 
             shutterButton.centerXAnchor.constraint(equalTo: bottomControls.centerXAnchor),
             shutterButton.centerYAnchor.constraint(equalTo: bottomControls.centerYAnchor),
             shutterButton.widthAnchor.constraint(equalToConstant: 72),
             shutterButton.heightAnchor.constraint(equalToConstant: 72),
 
-            zoomButton.trailingAnchor.constraint(equalTo: bottomControls.trailingAnchor),
-            zoomButton.centerYAnchor.constraint(equalTo: bottomControls.centerYAnchor),
-            zoomButton.widthAnchor.constraint(equalToConstant: 44),
-            zoomButton.heightAnchor.constraint(equalToConstant: 44),
+            flashButton.trailingAnchor.constraint(equalTo: bottomControls.trailingAnchor, constant: -4),
+            flashButton.centerYAnchor.constraint(equalTo: bottomControls.centerYAnchor),
+            flashButton.widthAnchor.constraint(equalToConstant: 48),
+            flashButton.heightAnchor.constraint(equalToConstant: 48),
         ])
     }
 
     private func setupGestures() {
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
-        view.addGestureRecognizer(pinch)
+        viewfinderContainer.addGestureRecognizer(pinch)
+
+        let tapFocus = UITapGestureRecognizer(target: self, action: #selector(handleTapToFocus(_:)))
+        tapFocus.cancelsTouchesInView = false
+        previewView.addGestureRecognizer(tapFocus)
     }
 
     private func bindState() {
@@ -257,11 +320,30 @@ final class CameraTranslateViewController: UIViewController {
         }
     }
 
+    private func configureLanguageMenuButton(_ button: UIButton, title: String) {
+        var cfg = UIButton.Configuration.plain()
+        cfg.title = title
+        cfg.baseForegroundColor = .white
+        cfg.image = UIImage(
+            systemName: "chevron.up.chevron.down",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        )
+        cfg.imagePlacement = .trailing
+        cfg.imagePadding = 4
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 2, bottom: 4, trailing: 2)
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 15, weight: .semibold)
+            return out
+        }
+        button.configuration = cfg
+    }
+
     private func syncLanguageButtons() {
         let src = appState.cameraSourceLanguage
         let dst = appState.cameraTargetLanguage
-        sourceLangButton.setTitle(src.shortName, for: .normal)
-        targetLangButton.setTitle(dst.shortName, for: .normal)
+        configureLanguageMenuButton(sourceLangButton, title: src.shortName)
+        configureLanguageMenuButton(targetLangButton, title: dst.shortName)
 
         sourceLangButton.menu = UIMenu(children: TranslationLanguage.sourceLanguages.map { lang in
             UIAction(title: lang.displayName, state: lang == src ? .on : .off) { [weak self] _ in
@@ -336,12 +418,12 @@ final class CameraTranslateViewController: UIViewController {
             config.buttonProperties.primaryAction = UIAction { _ in action() }
             let unavailable = UIContentUnavailableView(configuration: config)
             unavailable.translatesAutoresizingMaskIntoConstraints = false
-            view.insertSubview(unavailable, belowSubview: topBar)
+            viewfinderContainer.addSubview(unavailable)
             NSLayoutConstraint.activate([
-                unavailable.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-                unavailable.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -20),
-                unavailable.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 24),
-                unavailable.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -24),
+                unavailable.centerXAnchor.constraint(equalTo: viewfinderContainer.centerXAnchor),
+                unavailable.centerYAnchor.constraint(equalTo: viewfinderContainer.centerYAnchor, constant: -12),
+                unavailable.leadingAnchor.constraint(greaterThanOrEqualTo: viewfinderContainer.leadingAnchor, constant: 24),
+                unavailable.trailingAnchor.constraint(lessThanOrEqualTo: viewfinderContainer.trailingAnchor, constant: -24),
             ])
             permissionUnavailableView = unavailable
         }
@@ -374,11 +456,16 @@ final class CameraTranslateViewController: UIViewController {
                    self.session.canAddInput(input) {
                     self.session.addInput(input)
                     self.videoInput = input
+                    self.configureDeviceStabilizationAndFocus(camera)
                 }
 
                 if self.session.canAddOutput(self.photoOutput) {
                     self.session.addOutput(self.photoOutput)
                     self.photoOutput.maxPhotoQualityPrioritization = .balanced
+                    if let photoConn = self.photoOutput.connection(with: .video),
+                       photoConn.isVideoStabilizationSupported {
+                        photoConn.preferredVideoStabilizationMode = .auto
+                    }
                 }
 
                 self.videoOutput.alwaysDiscardsLateVideoFrames = true
@@ -388,6 +475,16 @@ final class CameraTranslateViewController: UIViewController {
                 self.videoOutput.setSampleBufferDelegate(self, queue: self.videoOutputQueue)
                 if self.session.canAddOutput(self.videoOutput) {
                     self.session.addOutput(self.videoOutput)
+                    // Enable low-latency standard video stabilization (OIS + EIS) on live OCR feed
+                    if let videoConn = self.videoOutput.connection(with: .video),
+                       videoConn.isVideoStabilizationSupported {
+                        if let activeFormat = self.videoInput?.device.activeFormat,
+                           activeFormat.isVideoStabilizationModeSupported(.standard) {
+                            videoConn.preferredVideoStabilizationMode = .standard
+                        } else {
+                            videoConn.preferredVideoStabilizationMode = .auto
+                        }
+                    }
                 }
 
                 self.session.commitConfiguration()
@@ -404,6 +501,29 @@ final class CameraTranslateViewController: UIViewController {
             if !self.session.isRunning {
                 self.session.startRunning()
             }
+        }
+    }
+
+    /// Configures continuous smooth autofocus, auto-exposure, subject-area monitoring, and lens distortion correction.
+    private nonisolated func configureDeviceStabilizationAndFocus(_ device: AVCaptureDevice) {
+        do {
+            try device.lockForConfiguration()
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            }
+            if device.isSmoothAutoFocusSupported {
+                device.isSmoothAutoFocusEnabled = true
+            }
+            if device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
+            }
+            if device.isGeometricDistortionCorrectionSupported {
+                device.isGeometricDistortionCorrectionEnabled = true
+            }
+            device.isSubjectAreaChangeMonitoringEnabled = true
+            device.unlockForConfiguration()
+        } catch {
+            // Keep default capture device configuration if lock fails
         }
     }
 
@@ -450,7 +570,7 @@ final class CameraTranslateViewController: UIViewController {
         isFlashOn.toggle()
         var cfg = isFlashOn ? UIButton.Configuration.prominentGlass() : UIButton.Configuration.glass()
         cfg.cornerStyle = .capsule
-        cfg.image = UIImage(systemName: isFlashOn ? "bolt.fill" : "bolt.slash")
+        cfg.image = UIImage(systemName: isFlashOn ? "flashlight.on.fill" : "flashlight.off.fill")
         if isFlashOn {
             cfg.baseBackgroundColor = TersoTheme.uiFavoriteGold
         }
@@ -477,6 +597,47 @@ final class CameraTranslateViewController: UIViewController {
             applyZoom(basePinchZoom * recognizer.scale)
         default:
             break
+        }
+    }
+
+    @objc private func handleTapToFocus(_ recognizer: UITapGestureRecognizer) {
+        let pointInPreview = recognizer.location(in: previewView)
+        // Ignore taps near the bottom language pill / zoom button
+        if languagePill.frame.insetBy(dx: -8, dy: -8).contains(pointInPreview)
+            || zoomButton.frame.insetBy(dx: -8, dy: -8).contains(pointInPreview) {
+            return
+        }
+
+        let devicePoint = previewView.previewLayer.captureDevicePointConverted(fromLayerPoint: pointInPreview)
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoInput?.device else { return }
+            try? device.lockForConfiguration()
+            if device.isFocusPointOfInterestSupported {
+                device.focusPointOfInterest = devicePoint
+                if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                } else if device.isFocusModeSupported(.autoFocus) {
+                    device.focusMode = .autoFocus
+                }
+            }
+            if device.isExposurePointOfInterestSupported {
+                device.exposurePointOfInterest = devicePoint
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+            }
+            device.unlockForConfiguration()
+        }
+
+        focusIndicatorView.center = pointInPreview
+        focusIndicatorView.transform = CGAffineTransform(scaleX: 1.25, y: 1.25)
+        focusIndicatorView.alpha = 1.0
+        UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut]) {
+            self.focusIndicatorView.transform = .identity
+        } completion: { _ in
+            UIView.animate(withDuration: 0.28, delay: 0.65, options: [.curveEaseIn]) {
+                self.focusIndicatorView.alpha = 0
+            }
         }
     }
 
@@ -512,6 +673,14 @@ final class CameraTranslateViewController: UIViewController {
         }
     }
 
+    @objc private func liveDownloadPackTapped() {
+        if let lang = liveMissingLanguage {
+            localTranslationBridge.triggerLanguagePackDownload(source: lang, target: appState.cameraTargetLanguage)
+        } else {
+            appState.openSystemSettings()
+        }
+    }
+
     @objc private func albumTapped() {
         var config = PHPickerConfiguration()
         config.selectionLimit = 1
@@ -533,20 +702,21 @@ final class CameraTranslateViewController: UIViewController {
         present(frozenVC, animated: true)
     }
 
-    // MARK: - AR Overlay Rendering (Strictly Clipped Inside Safe Zone)
+    // MARK: - Jitter-Smoothed AR Overlay Rendering (Strictly Inside 4:3 Safe Zone)
 
     private func clearAROverlays() {
         liveBlocks.removeAll()
-        arOverlayContainer.subviews.forEach { $0.removeFromSuperview() }
+        activeARPills.values.forEach { $0.removeFromSuperview() }
+        activeARPills.removeAll()
     }
 
     private func renderAROverlays(_ blocks: [CameraTextBlock]) {
-        arOverlayContainer.subviews.forEach { $0.removeFromSuperview() }
         let fullBounds = previewView.bounds
         guard fullBounds.width > 0, fullBounds.height > 0 else { return }
 
+        var seenKeys = Set<String>()
+
         for block in blocks where block.translatedText != block.sourceText {
-            // Convert normalized top-left camera rect into arOverlayContainer coordinates.
             let previewRect = CGRect(
                 x: block.normalizedRect.minX * fullBounds.width,
                 y: block.normalizedRect.minY * fullBounds.height,
@@ -555,36 +725,71 @@ final class CameraTranslateViewController: UIViewController {
             )
             let localRect = previewView.convert(previewRect, to: arOverlayContainer)
 
-            // Only render pills whose center falls inside the safe zone between top and bottom bars.
             guard arOverlayContainer.bounds.contains(CGPoint(x: localRect.midX, y: localRect.midY)) else {
                 continue
             }
 
-            let pill = UILabel()
-            pill.text = block.translatedText
-            let targetHeight = max(localRect.height, 12)
-            pill.font = .systemFont(ofSize: min(max(targetHeight * 0.72, 9), 18), weight: .semibold)
-            pill.textColor = block.usesLightText ? .white : UIColor(white: 0.08, alpha: 1)
-            pill.backgroundColor = UIColor(
-                red: block.backgroundRed,
-                green: block.backgroundGreen,
-                blue: block.backgroundBlue,
-                alpha: 0.92
-            )
-            pill.layer.cornerRadius = min(5, targetHeight * 0.25)
-            pill.clipsToBounds = true
-            pill.textAlignment = .center
-            pill.numberOfLines = 1
-            pill.adjustsFontSizeToFitWidth = true
-            pill.minimumScaleFactor = 0.55
+            let key = block.sourceText
+            seenKeys.insert(key)
 
+            let targetHeight = max(localRect.height, 12)
             let maxW = min(localRect.width * 1.15 + 6, arOverlayContainer.bounds.width - 12)
             let finalW = max(localRect.width, min(maxW, arOverlayContainer.bounds.width - 12))
             let finalH = targetHeight + 2
             let clampedX = min(max(6, localRect.midX - finalW / 2), arOverlayContainer.bounds.width - finalW - 6)
             let clampedY = min(max(4, localRect.midY - finalH / 2), arOverlayContainer.bounds.height - finalH - 4)
-            pill.frame = CGRect(x: clampedX, y: clampedY, width: finalW, height: finalH)
-            arOverlayContainer.addSubview(pill)
+            let desiredFrame = CGRect(x: clampedX, y: clampedY, width: finalW, height: finalH)
+
+            if let existing = activeARPills[key] {
+                existing.text = block.translatedText
+                // Stabilize live pill position: ignore micro-jitter < 3pt, smoothly interpolate moderate motion
+                let dx = abs(existing.frame.midX - desiredFrame.midX)
+                let dy = abs(existing.frame.midY - desiredFrame.midY)
+                let dw = abs(existing.frame.width - desiredFrame.width)
+                let dh = abs(existing.frame.height - desiredFrame.height)
+                if dx > 3.0 || dy > 3.0 || dw > 6.0 || dh > 4.0 {
+                    let alpha: CGFloat = (dx > 40 || dy > 40) ? 1.0 : 0.45
+                    let smoothed = CGRect(
+                        x: existing.frame.origin.x + (desiredFrame.origin.x - existing.frame.origin.x) * alpha,
+                        y: existing.frame.origin.y + (desiredFrame.origin.y - existing.frame.origin.y) * alpha,
+                        width: existing.frame.width + (desiredFrame.width - existing.frame.width) * alpha,
+                        height: existing.frame.height + (desiredFrame.height - existing.frame.height) * alpha
+                    )
+                    UIView.animate(withDuration: 0.14, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
+                        existing.frame = smoothed
+                    }
+                }
+            } else {
+                let pill = UILabel()
+                pill.text = block.translatedText
+                pill.font = .systemFont(ofSize: min(max(targetHeight * 0.72, 9), 18), weight: .semibold)
+                pill.textColor = block.usesLightText ? .white : UIColor(white: 0.08, alpha: 1)
+                pill.backgroundColor = UIColor(
+                    red: block.backgroundRed,
+                    green: block.backgroundGreen,
+                    blue: block.backgroundBlue,
+                    alpha: 0.92
+                )
+                pill.layer.cornerRadius = min(5, targetHeight * 0.25)
+                pill.clipsToBounds = true
+                pill.textAlignment = .center
+                pill.numberOfLines = 1
+                pill.adjustsFontSizeToFitWidth = true
+                pill.minimumScaleFactor = 0.55
+                pill.frame = desiredFrame
+                pill.alpha = 0
+                arOverlayContainer.addSubview(pill)
+                activeARPills[key] = pill
+                UIView.animate(withDuration: 0.16) {
+                    pill.alpha = 1
+                }
+            }
+        }
+
+        // Remove stale pills no longer present in the stabilized frame
+        for (key, pill) in activeARPills where !seenKeys.contains(key) {
+            activeARPills.removeValue(forKey: key)
+            pill.removeFromSuperview()
         }
     }
 }
@@ -598,14 +803,12 @@ extension CameraTranslateViewController: AVCaptureVideoDataOutputSampleBufferDel
         from connection: AVCaptureConnection
     ) {
         let now = CFAbsoluteTimeGetCurrent()
-        guard frameGate.tryBegin(now: now, minInterval: 0.7) else { return }
+        guard frameGate.tryBegin(now: now, minInterval: 0.35) else { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             frameGate.finish()
             return
         }
 
-        // Run Vision OCR synchronously on videoOutputQueue so CVPixelBuffer never crosses actor boundaries
-        // and late frames are automatically dropped by `alwaysDiscardsLateVideoFrames`.
         let blocks = VisionOCRService.recognizeBlocks(from: pixelBuffer, orientation: .right, maxBlocks: 16)
 
         Task { @MainActor [weak self] in
@@ -621,7 +824,6 @@ extension CameraTranslateViewController: AVCaptureVideoDataOutputSampleBufferDel
             let src = self.appState.cameraSourceLanguage
             let dst = self.appState.cameraTargetLanguage
 
-            // Translate uncached blocks using strictly on-device Apple Translation (zero cloud quota).
             var uncachedIndices: [Int] = []
             var uncachedTexts: [String] = []
             var resolvedBlocks = blocks
@@ -645,9 +847,11 @@ extension CameraTranslateViewController: AVCaptureVideoDataOutputSampleBufferDel
                     texts: uncachedTexts,
                     source: src,
                     target: dst,
-                    timeoutPerGroupSeconds: 2.5,
+                    timeoutPerGroupSeconds: 1.8,
                     debugFixtureEnabled: fixtureOn
                 )
+                self.liveMissingLanguage = batch.missingSourceLanguage
+                self.liveDownloadPackButton.isHidden = !(batch.missingLanguagePack && batch.missingSourceLanguage != nil)
                 if batch.texts.count == uncachedTexts.count {
                     for (offset, idx) in uncachedIndices.enumerated() {
                         let out = batch.texts[offset]
@@ -657,6 +861,8 @@ extension CameraTranslateViewController: AVCaptureVideoDataOutputSampleBufferDel
                         resolvedBlocks[idx].translatedText = out
                     }
                 }
+            } else {
+                self.liveDownloadPackButton.isHidden = true
             }
 
             self.liveBlocks = resolvedBlocks
@@ -718,7 +924,7 @@ extension CameraTranslateViewController: AVCapturePhotoCaptureDelegate, PHPicker
     }
 }
 
-// MARK: - Camera Preview & Apple-style Double-Ring Shutter Button
+// MARK: - Camera Preview & Apple-style Liquid Glass Shutter Button
 
 private final class CameraPreviewView: UIView {
     override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
@@ -726,34 +932,40 @@ private final class CameraPreviewView: UIView {
 }
 
 private final class ShutterButton: UIControl {
-    private let outerRing = UIView()
-    private let innerCircle = UIView()
+    private let glassHalo: UIVisualEffectView = {
+        let glass = UIGlassEffect(style: .regular)
+        glass.isInteractive = true
+        return UIVisualEffectView(effect: glass)
+    }()
+    private let innerRing = UIView()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        outerRing.isUserInteractionEnabled = false
-        outerRing.layer.borderColor = UIColor.white.cgColor
-        outerRing.layer.borderWidth = 4
-        outerRing.layer.cornerRadius = 36
-        outerRing.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(outerRing)
 
-        innerCircle.isUserInteractionEnabled = false
-        innerCircle.backgroundColor = .white
-        innerCircle.layer.cornerRadius = 29
-        innerCircle.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(innerCircle)
+        glassHalo.isUserInteractionEnabled = false
+        glassHalo.layer.cornerRadius = 36
+        glassHalo.clipsToBounds = true
+        glassHalo.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(glassHalo)
+
+        innerRing.isUserInteractionEnabled = false
+        innerRing.backgroundColor = .clear
+        innerRing.layer.borderColor = UIColor.white.cgColor
+        innerRing.layer.borderWidth = 3.5
+        innerRing.layer.cornerRadius = 22
+        innerRing.translatesAutoresizingMaskIntoConstraints = false
+        glassHalo.contentView.addSubview(innerRing)
 
         NSLayoutConstraint.activate([
-            outerRing.topAnchor.constraint(equalTo: topAnchor),
-            outerRing.bottomAnchor.constraint(equalTo: bottomAnchor),
-            outerRing.leadingAnchor.constraint(equalTo: leadingAnchor),
-            outerRing.trailingAnchor.constraint(equalTo: trailingAnchor),
+            glassHalo.topAnchor.constraint(equalTo: topAnchor),
+            glassHalo.bottomAnchor.constraint(equalTo: bottomAnchor),
+            glassHalo.leadingAnchor.constraint(equalTo: leadingAnchor),
+            glassHalo.trailingAnchor.constraint(equalTo: trailingAnchor),
 
-            innerCircle.centerXAnchor.constraint(equalTo: centerXAnchor),
-            innerCircle.centerYAnchor.constraint(equalTo: centerYAnchor),
-            innerCircle.widthAnchor.constraint(equalToConstant: 58),
-            innerCircle.heightAnchor.constraint(equalToConstant: 58),
+            innerRing.centerXAnchor.constraint(equalTo: glassHalo.contentView.centerXAnchor),
+            innerRing.centerYAnchor.constraint(equalTo: glassHalo.contentView.centerYAnchor),
+            innerRing.widthAnchor.constraint(equalToConstant: 44),
+            innerRing.heightAnchor.constraint(equalToConstant: 44),
         ])
     }
 
@@ -765,7 +977,7 @@ private final class ShutterButton: UIControl {
     override var isHighlighted: Bool {
         didSet {
             UIView.animate(springDuration: 0.18, bounce: 0.2) {
-                self.innerCircle.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.90, y: 0.90) : .identity
+                self.innerRing.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.88, y: 0.88) : .identity
             }
         }
     }
