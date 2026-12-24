@@ -1,6 +1,7 @@
 import AVFoundation
 import PhotosUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// Native live camera translation screen (Apple Translate-aligned):
 /// - Native 4:3 portrait viewfinder (3:4 aspect ratio matching `.photo` sensor 1:1 with zero edge crop)
@@ -933,25 +934,53 @@ extension CameraTranslateViewController: AVCapturePhotoCaptureDelegate, PHPicker
         didFinishProcessingPhoto photo: AVCapturePhoto,
         error: Error?
     ) {
-        guard error == nil,
-              let data = photo.fileDataRepresentation(),
-              let image = UIImage(data: data)
-        else { return }
+        guard error == nil, let data = photo.fileDataRepresentation() else { return }
 
-        Task { @MainActor [weak self] in
-            self?.presentFrozenPhoto(image)
+        // Hardware ImageIO downsampling directly on a high-priority background queue (~20ms)
+        // so we never decode a full 12MP–48MP image on the main thread.
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            guard let image = UIImage.tersoFastDownsampled(from: data, maxDimension: 1440)
+                ?? UIImage(data: data)
+            else { return }
+            Task { @MainActor [weak self] in
+                self?.presentFrozenPhoto(image)
+            }
         }
     }
 
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
         picker.dismiss(animated: true)
-        guard let provider = results.first?.itemProvider,
-              provider.canLoadObject(ofClass: UIImage.self)
-        else { return }
-        Self.loadImage(from: provider) { [weak self] image in
-            guard let image else { return }
-            Task { @MainActor [weak self] in
-                self?.presentFrozenPhoto(image)
+        guard let provider = results.first?.itemProvider else { return }
+        if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+            Self.loadDownsampledImage(from: provider) { [weak self] image in
+                guard let image else { return }
+                Task { @MainActor [weak self] in
+                    self?.presentFrozenPhoto(image)
+                }
+            }
+        } else if provider.canLoadObject(ofClass: UIImage.self) {
+            Self.loadImage(from: provider) { [weak self] image in
+                guard let image else { return }
+                Task { @MainActor [weak self] in
+                    self?.presentFrozenPhoto(image)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func loadDownsampledImage(
+        from provider: NSItemProvider,
+        completion: @escaping @Sendable (UIImage?) -> Void
+    ) {
+        provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+            if let data, let image = UIImage.tersoFastDownsampled(from: data, maxDimension: 1440) {
+                completion(image)
+                return
+            }
+            if provider.canLoadObject(ofClass: UIImage.self) {
+                Self.loadImage(from: provider, completion: completion)
+            } else {
+                completion(nil)
             }
         }
     }
@@ -961,7 +990,11 @@ extension CameraTranslateViewController: AVCapturePhotoCaptureDelegate, PHPicker
         completion: @escaping @Sendable (UIImage?) -> Void
     ) {
         provider.loadObject(ofClass: UIImage.self) { object, _ in
-            completion(object as? UIImage)
+            if let raw = object as? UIImage {
+                completion(raw.tersoNormalizedUpright(maxDimension: 1440))
+            } else {
+                completion(nil)
+            }
         }
     }
 }

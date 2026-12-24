@@ -41,6 +41,180 @@ extension UIImage {
 
 /// Pure, unit-tested JSON parser and post-processor for structured menu vision responses.
 nonisolated enum MenuAnalysisParser {
+    /// Auto-detects compact pipe-delimited streaming menu lines (`M|`, `C|`, `D|`, `T|`) first,
+    /// falling back transparently to full JSON parsing (`parse`) when complete and non-pipe formatted.
+    static func parseAuto(
+        rawText: String,
+        engineLabel: String,
+        targetLanguage: TranslationLanguage = .chineseSimplified,
+        isPartial: Bool = false
+    ) -> MenuAnalysisResult? {
+        if let compact = parseCompactLineProtocol(
+            rawText: rawText,
+            engineLabel: engineLabel,
+            targetLanguage: targetLanguage,
+            isPartial: isPartial
+        ) {
+            return compact
+        }
+        guard !isPartial else { return nil }
+        return parse(rawText: rawText, engineLabel: engineLabel, targetLanguage: targetLanguage)
+    }
+
+    /// Parses the ultra-compact streaming pipe protocol (~75% fewer output tokens than JSON):
+    /// - `M|<1|0>|<BCP-47 lang>|<ISO currency>`
+    /// - `C|<category>`
+    /// - `D|<translatedName>|<originalName>|<numericPrice?>` (optional 5th column `|<currency>`)
+    /// - `T|<fallbackParagraph>`
+    static func parseCompactLineProtocol(
+        rawText: String,
+        engineLabel: String,
+        targetLanguage: TranslationLanguage = .chineseSimplified,
+        isPartial: Bool = false
+    ) -> MenuAnalysisResult? {
+        let working: String
+        if isPartial {
+            guard let lastNewline = rawText.lastIndex(of: "\n") else { return nil }
+            working = String(rawText[..<lastNewline])
+        } else {
+            working = rawText
+        }
+
+        let rawLines = working.components(separatedBy: .newlines)
+        var matchedProtocolLine = false
+        var explicitIsMenu: Bool?
+        var detectedLang: String?
+        var rootCurrency: String?
+        var currentCategory: String?
+        var dishes: [MenuDishItem] = []
+        var fallbackParagraphs: [String] = []
+
+        for rawLine in rawLines {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty, !line.hasPrefix("```") else { continue }
+
+            let parts = line.split(separator: "|", omittingEmptySubsequences: false)
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard parts.count >= 2 else { continue }
+
+            let tag = parts[0].uppercased()
+            switch tag {
+            case "M":
+                matchedProtocolLine = true
+                let flag = parts[1].lowercased()
+                if flag == "1" || flag == "true" || flag == "yes" {
+                    explicitIsMenu = true
+                } else if flag == "0" || flag == "false" || flag == "no" {
+                    explicitIsMenu = false
+                }
+                if parts.count >= 3, !parts[2].isEmpty, parts[2].lowercased() != "null" {
+                    detectedLang = parts[2]
+                }
+                if parts.count >= 4 {
+                    rootCurrency = CurrencyInfo.normalizeCode(parts[3]) ?? rootCurrency
+                }
+
+            case "C":
+                matchedProtocolLine = true
+                let rawCat = parts.dropFirst().joined(separator: " ")
+                currentCategory = canonicalizeCategory(rawCat, targetLanguage: targetLanguage)
+
+            case "D":
+                matchedProtocolLine = true
+                guard parts.count >= 3 else { continue }
+                let translated = sanitizeDishName(parts[1])
+                let original = sanitizeDishName(parts[2])
+                guard !translated.isEmpty || !original.isEmpty else { continue }
+                if isLikelyNonDishHeaderOrMetadata(original) || isLikelyNonDishHeaderOrMetadata(translated) {
+                    continue
+                }
+                let priceRaw = parts.count >= 4 ? parts[3] : ""
+                let itemCurrency = (parts.count >= 5 ? CurrencyInfo.normalizeCode(parts[4]) : nil) ?? rootCurrency
+                let price = parsePriceString(priceRaw, currencyCode: itemCurrency)
+
+                dishes.append(MenuDishItem(
+                    translatedName: translated.isEmpty ? original : translated,
+                    originalName: original.isEmpty ? translated : original,
+                    category: currentCategory,
+                    originalPrice: price,
+                    originalCurrency: itemCurrency
+                ))
+
+            case "T":
+                matchedProtocolLine = true
+                let paragraph = parts.dropFirst().joined(separator: "|").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !paragraph.isEmpty {
+                    fallbackParagraphs.append(paragraph)
+                }
+
+            default:
+                continue
+            }
+        }
+
+        guard matchedProtocolLine else { return nil }
+
+        let isMenu = explicitIsMenu ?? !dishes.isEmpty
+        if !isMenu || (dishes.isEmpty && !fallbackParagraphs.isEmpty) {
+            if isPartial && fallbackParagraphs.isEmpty { return nil }
+            return MenuAnalysisResult(
+                isMenu: false,
+                detectedLanguageCode: detectedLang,
+                detectedCurrencyCode: nil,
+                dishes: [],
+                fallbackParagraphs: fallbackParagraphs,
+                engineLabel: engineLabel
+            )
+        }
+
+        guard !dishes.isEmpty else { return nil }
+        let resolvedCurrency = rootCurrency ?? dishes.compactMap(\.originalCurrency).first
+        return MenuAnalysisResult(
+            isMenu: true,
+            detectedLanguageCode: detectedLang,
+            detectedCurrencyCode: resolvedCurrency,
+            dishes: dishes,
+            fallbackParagraphs: [],
+            engineLabel: engineLabel
+        )
+    }
+
+    /// Parses positive numeric prices from compact strings (`"50000"`, `"50,000"`, `"40.000"`, `"50K"`, `"12.50"`).
+    /// Returns `nil` for empty, zero, or non-numeric strings so `₫0` never appears.
+    static func parsePriceString(_ raw: String, currencyCode: String? = nil) -> Double? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower == "null" || lower == "none" || lower == "-" || lower == "n/a" {
+            return nil
+        }
+
+        // Handle "50K" / "50k" shorthand (e.g. Vietnamese menus).
+        if let kRange = lower.range(of: #"([0-9]+(?:[.,][0-9]+)?)\s*k\b"#, options: .regularExpression) {
+            let numStr = String(lower[kRange])
+                .replacingOccurrences(of: "k", with: "")
+                .replacingOccurrences(of: ",", with: ".")
+                .trimmingCharacters(in: .whitespaces)
+            if let val = Double(numStr), val > 0 {
+                return val * 1000.0
+            }
+        }
+
+        // Handle European/Vietnamese dot-thousands like "40.000" or "120.000".
+        let digitsAndSep = trimmed.filter { $0.isNumber || $0 == "." || $0 == "," }
+        guard !digitsAndSep.isEmpty else { return nil }
+        if digitsAndSep.range(of: #"^\d{1,3}(\.\d{3})+$"#, options: .regularExpression) != nil {
+            let plain = digitsAndSep.replacingOccurrences(of: ".", with: "")
+            if let val = Double(plain), val > 0 { return val }
+        }
+
+        let cleaned = digitsAndSep.replacingOccurrences(of: ",", with: "")
+        if let val = Double(cleaned), val > 0 {
+            return val
+        }
+        return nil
+    }
+
     static func parse(
         rawText: String,
         engineLabel: String,
@@ -524,18 +698,23 @@ nonisolated struct MenuAnalysisService: Sendable {
         targetLanguage: TranslationLanguage,
         customPrompt: String? = nil,
         ocrHints: [CameraTextBlock] = [],
+        preencodedLowDetailJPEG: Data? = nil,
         credentials: [ResolvedAICredential],
         engineOrder: [TranslationEngine] = [.customModel, .appleIntelligence, .systemTranslation],
-        debugFixtureEnabled: Bool
+        debugFixtureEnabled: Bool,
+        onPartialResult: (@Sendable (MenuAnalysisResult) -> Void)? = nil
     ) async throws -> MenuAnalysisResult {
         #if DEBUG
         if debugFixtureEnabled {
-            try? await Task.sleep(for: .milliseconds(550))
-            return Self.debugFixtureMenu()
+            try? await Task.sleep(for: .milliseconds(350))
+            let fixture = Self.debugFixtureMenu()
+            onPartialResult?(fixture)
+            return fixture
         }
         #endif
 
-        let normalized = image.tersoNormalizedUpright(maxDimension: 1200)
+        let hasOCRHints = !ocrHints.isEmpty
+        let detailLevel = hasOCRHints ? "low" : "auto"
         let basePrompt = Self.buildMenuPrompt(targetLanguage: targetLanguage, ocrHints: ocrHints)
         let prompt: String
         if let custom = customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
@@ -544,7 +723,7 @@ nonisolated struct MenuAnalysisService: Sendable {
             } else {
                 prompt = """
                 \(basePrompt)
-                Additional instructions from the user (must still strictly follow the JSON schema above):
+                Additional instructions from the user (must still strictly follow the output format above):
                 \(custom)
                 """
             }
@@ -571,7 +750,15 @@ nonisolated struct MenuAnalysisService: Sendable {
             switch stage {
             case .cloudAI:
                 guard !credentials.isEmpty else { continue }
-                guard let jpegData = normalized.jpegData(compressionQuality: 0.68) else {
+                let jpegData: Data?
+                if hasOCRHints, let cached = preencodedLowDetailJPEG {
+                    jpegData = cached
+                } else {
+                    let maxDim: CGFloat = hasOCRHints ? 768 : 1120
+                    let quality: CGFloat = hasOCRHints ? 0.50 : 0.65
+                    jpegData = image.tersoNormalizedUpright(maxDimension: maxDim).jpegData(compressionQuality: quality)
+                }
+                guard let jpegData else {
                     lastFailure = .requestFailed("图片处理失败")
                     continue
                 }
@@ -580,13 +767,18 @@ nonisolated struct MenuAnalysisService: Sendable {
                     do {
                         let rawText = try await callCloudVision(
                             jpegData: jpegData,
+                            detailLevel: detailLevel,
                             prompt: prompt,
-                            credential: credential
+                            credential: credential,
+                            ocrHints: ocrHints,
+                            targetLanguage: targetLanguage,
+                            onPartialResult: onPartialResult
                         )
-                        if let parsed = MenuAnalysisParser.parse(
+                        if let parsed = MenuAnalysisParser.parseAuto(
                             rawText: rawText,
                             engineLabel: credential.badgeLabel,
-                            targetLanguage: targetLanguage
+                            targetLanguage: targetLanguage,
+                            isPartial: false
                         ) {
                             return MenuAnalysisParser.postProcess(
                                 parsed,
@@ -606,7 +798,8 @@ nonisolated struct MenuAnalysisService: Sendable {
                 guard !ocrHints.isEmpty else { continue }
                 if let onDeviceResult = try await analyzeWithOnDeviceAppleIntelligence(
                     ocrHints: ocrHints,
-                    targetLanguage: targetLanguage
+                    targetLanguage: targetLanguage,
+                    onPartialResult: onPartialResult
                 ) {
                     return onDeviceResult
                 }
@@ -623,7 +816,8 @@ nonisolated struct MenuAnalysisService: Sendable {
     /// grounded strictly on verified Vision OCR lines (never instantiates PCC and never invents dishes).
     private func analyzeWithOnDeviceAppleIntelligence(
         ocrHints: [CameraTextBlock],
-        targetLanguage: TranslationLanguage
+        targetLanguage: TranslationLanguage,
+        onPartialResult: (@Sendable (MenuAnalysisResult) -> Void)? = nil
     ) async throws -> MenuAnalysisResult? {
         let model = SystemLanguageModel.default
         guard case .available = model.availability else { return nil }
@@ -632,42 +826,72 @@ nonisolated struct MenuAnalysisService: Sendable {
         guard !compactLines.isEmpty else { return nil }
 
         let instructions = """
-        You are a strict menu organizer. Convert ONLY the provided OCR menu entries into a single valid JSON object.
+        You are a strict, ultra-fast menu organizer. Convert ONLY the provided OCR menu entries into compact pipe-delimited lines.
         Never invent dishes or prices not present in the list.
-        Every dish's `translatedName` MUST be written in \(targetLanguage.displayName) (\(targetLanguage.englishName)) — NEVER copy untranslated English or local-language text into `translatedName`.
-        If a dish entry already provides a `translated:` hint in \(targetLanguage.displayName), use or refine that translation directly.
-        If two lines describe the same dish in two languages (e.g. English + Vietnamese), output ONLY ONE merged dish entry, never two duplicates.
-        Output ONLY raw JSON, no markdown fences, no commentary.
+        Every dish's translated name and category MUST be written in \(targetLanguage.displayName) (\(targetLanguage.englishName)).
+        If a dish entry provides a `translated:` hint in \(targetLanguage.displayName), use or refine it directly.
+        Merge bilingual lines describing the same dish into a single entry.
+        Output ONLY raw pipe lines (`M|`, `C|`, `D|`, `T|`) — no markdown, no JSON, no commentary.
         """
 
         let prompt = """
         Menu OCR entries from a photo (already grouped by dish, section markers, and same-row price):
         \(compactLines)
 
-        Return ONLY valid JSON matching:
-        {"isMenu":true,"detectedLanguageCode":"vi-VN","detectedCurrencyCode":"VND","dishes":[{"category":"主菜","translatedName":"\(targetLanguage.displayName)菜名","originalName":"exact printed dish name","originalPrice":40000,"originalCurrency":"VND"}],"fallbackParagraphs":[]}
+        Output format (strictly one item per line):
+        M|1|vi-VN|VND
+        C|主菜
+        D|生牛肉河粉|PHỞ TÁI|50000
+        C|配菜
+        D|油条|QUẨY|10000
+        (If NOT a menu, output `M|0|lang|` followed by `T|<translated paragraph>` lines.)
+
         Rules:
-        - Include ONLY real orderable food/drink items present above. Strictly SKIP restaurant names/signs/logos at the very top of the menu (above MENU / THỰC ĐƠN or the first section header, e.g. "Phở Bát Đàn"), slogans (e.g. "SINCE 1984"), addresses ("ĐC:"), phone numbers ("ĐT:"), and section headers (e.g. "MENU", "MÓN CHÍNH", "MÓN THÊM", "DRINKS"). Never assign a shared price to a restaurant name.
-        - `category`: translate the menu's printed section header into \(targetLanguage.displayName) (e.g. `[SECTION: MÓN CHÍNH]` -> "主菜", `[SECTION: MÓN THÊM]` / `MÓN PHỤ` -> "配菜", `THỨC UỐNG` / `ĐỒ UỐNG` -> "饮品", `TRÁNG MIỆNG` -> "甜品", `APPETIZERS` -> "前菜", `MAINS` -> "主菜", `SIDES` / `EXTRAS` -> "配菜" or "加料", `DRINKS` -> "饮品"). Preserve original menu order. Use null only if the menu has no section headings.
-        - `originalName` must be a single clean printed dish name (NO prices, NO separators).
-        - `translatedName` MUST be accurate, authentic culinary \(targetLanguage.displayName) (\(targetLanguage.englishName)) (e.g. PHỞ TÁI = 生牛肉河粉, PHỞ NẠM = 牛腩河粉, PHỞ GẦU = 牛胸肉河粉, PHỞ GÂN = 牛筋河粉, PHỞ BÒ VIÊN = 牛肉丸河粉, PHỞ THẬP CẨM = 综合牛肉河粉, PHỞ TÁI BẮP = 生牛肉牛腱河粉, QUẨY = 油条, TRỨNG CHẦN = 溏心蛋). Use the `translated:` hint whenever present.
-        - `originalPrice` must be > 0 (e.g. 40.000VND -> 40000 with "VND"; 50K on a Vietnamese menu -> 50000 with "VND"; range 50.000-60.000 -> 50000). Use null (NEVER 0) if no price is shown. If a group of dishes shares one bracketed price (e.g. 50K beside a vertical line), apply that price to every dish in the group.
-        - Merge bilingual lines for the same dish into a single entry.
-        - If these lines are clearly NOT a menu, set "isMenu":false, "dishes":[], and put translated paragraphs in "fallbackParagraphs".
+        - `M|<1 or 0>|<BCP-47 lang>|<3-letter ISO currency or empty>` MUST be the first line.
+        - `C|<category in \(targetLanguage.displayName)>` switches section whenever `[SECTION: ...]` appears (e.g. MÓN CHÍNH->主菜, MÓN THÊM/MÓN PHỤ->配菜, THỨC UỐNG->饮品, TRÁNG MIỆNG->甜品). Skip `C|` if no sections exist.
+        - `D|<translatedName in \(targetLanguage.displayName)>|<exact printed dish name>|<numeric price > 0 or empty>` for each real orderable food/drink item ONLY.
+        - Strictly SKIP restaurant names/signs at the top (e.g. "Phở Bát Đàn"), slogans ("SINCE 1984"), addresses ("ĐC:"), phones ("ĐT:"), and section headings themselves.
+        - Use authentic culinary \(targetLanguage.displayName) (e.g. PHỞ TÁI=生牛肉河粉, PHỞ NẠM=牛腩河粉, PHỞ GẦU=牛胸肉河粉, PHỞ GÂN=牛筋河粉, PHỞ BÒ VIÊN=牛肉丸河粉, PHỞ THẬP CẨM=综合牛肉河粉, PHỞ TÁI BẮP=生牛肉牛腱河粉, QUẨY=油条, TRỨNG CHẦN=溏心蛋).
+        - Prices must be plain digits > 0 (40.000VND->40000, 50K->50000); leave empty (NEVER 0) if unpriced. Apply shared bracketed price to every dish in that group.
         """
 
         do {
             let session = LanguageModelSession(model: model, instructions: instructions)
             var latest = ""
+            var lastEmitTime: CFAbsoluteTime = 0
+            var lastEmittedItemCount = 0
             let stream = session.streamResponse(to: prompt)
             for try await snapshot in stream {
                 try Task.checkCancellation()
                 latest = snapshot.content
+                if let onPartialResult, latest.contains("\n") {
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - lastEmitTime >= 0.08,
+                       let partial = MenuAnalysisParser.parseCompactLineProtocol(
+                           rawText: latest,
+                           engineLabel: "Apple 智能",
+                           targetLanguage: targetLanguage,
+                           isPartial: true
+                       ) {
+                        let processed = MenuAnalysisParser.postProcess(
+                            partial,
+                            ocrHints: ocrHints,
+                            targetLanguage: targetLanguage
+                        )
+                        let itemCount = processed.isMenu ? processed.dishes.count : processed.fallbackParagraphs.count
+                        if itemCount > lastEmittedItemCount {
+                            lastEmittedItemCount = itemCount
+                            lastEmitTime = now
+                            onPartialResult(processed)
+                        }
+                    }
+                }
             }
-            guard let parsed = MenuAnalysisParser.parse(
+            guard let parsed = MenuAnalysisParser.parseAuto(
                 rawText: latest,
                 engineLabel: "Apple 智能",
-                targetLanguage: targetLanguage
+                targetLanguage: targetLanguage,
+                isPartial: false
             ) else {
                 return nil
             }
@@ -882,22 +1106,50 @@ nonisolated struct MenuAnalysisService: Sendable {
 
     private func callCloudVision(
         jpegData: Data,
+        detailLevel: String,
         prompt: String,
-        credential: ResolvedAICredential
+        credential: ResolvedAICredential,
+        ocrHints: [CameraTextBlock],
+        targetLanguage: TranslationLanguage,
+        onPartialResult: (@Sendable (MenuAnalysisResult) -> Void)?
     ) async throws -> String {
-        // Force fast low/zero reasoning for menu vision JSON extraction (2-3x faster response).
-        let effortsToTry: [ReasoningEffort?] = [.none, .low, nil]
+        // Select the model's actual fastest supported reasoning level directly and skip any cached rejected levels.
+        let hostKey = credential.transportHostKey
+        let modelKey = credential.visionModel
+        var effortsToTry: [ReasoningEffort?] = []
+        if let fastest = credential.fastestReasoningEffort {
+            if !ReasoningEffortRejectionCache.shared.isRejected(host: hostKey, model: modelKey, effort: fastest) {
+                effortsToTry.append(fastest)
+            }
+            if let fallback = fastest.fallbackWhenRejected,
+               fallback != fastest,
+               !ReasoningEffortRejectionCache.shared.isRejected(host: hostKey, model: modelKey, effort: fallback) {
+                effortsToTry.append(fallback)
+            }
+        }
+        effortsToTry.append(nil)
 
         var lastError: MenuAnalysisFailure = .requestFailed("菜单解析失败")
         for effort in effortsToTry {
             do {
                 return try await performCloudVisionAttempt(
                     jpegData: jpegData,
+                    detailLevel: detailLevel,
                     prompt: prompt,
                     credential: credential,
-                    effortOverride: effort
+                    effortOverride: effort,
+                    ocrHints: ocrHints,
+                    targetLanguage: targetLanguage,
+                    onPartialResult: onPartialResult
                 )
             } catch VisionRetryEffort.unsupported(let detail) {
+                if let rejected = effort {
+                    ReasoningEffortRejectionCache.shared.markRejected(
+                        host: hostKey,
+                        model: modelKey,
+                        effort: rejected
+                    )
+                }
                 lastError = .requestFailed(detail)
                 continue
             }
@@ -911,9 +1163,13 @@ nonisolated struct MenuAnalysisService: Sendable {
 
     private func performCloudVisionAttempt(
         jpegData: Data,
+        detailLevel: String,
         prompt: String,
         credential: ResolvedAICredential,
-        effortOverride: ReasoningEffort?
+        effortOverride: ReasoningEffort?,
+        ocrHints: [CameraTextBlock],
+        targetLanguage: TranslationLanguage,
+        onPartialResult: (@Sendable (MenuAnalysisResult) -> Void)?
     ) async throws -> String {
         let base64 = jpegData.base64EncodedString()
         let dataURL = "data:image/jpeg;base64,\(base64)"
@@ -928,12 +1184,13 @@ nonisolated struct MenuAnalysisService: Sendable {
             request = URLRequest(url: endpoint)
             var payload: [String: Any] = [
                 "model": model,
+                "stream": true,
                 "messages": [
                     [
                         "role": "user",
                         "content": [
                             ["type": "text", "text": prompt],
-                            ["type": "image_url", "image_url": ["url": dataURL]],
+                            ["type": "image_url", "image_url": ["url": dataURL, "detail": detailLevel]],
                         ],
                     ],
                 ],
@@ -964,7 +1221,7 @@ nonisolated struct MenuAnalysisService: Sendable {
                         "role": "user",
                         "content": [
                             ["type": "input_text", "text": prompt],
-                            ["type": "input_image", "image_url": dataURL],
+                            ["type": "input_image", "image_url": dataURL, "detail": detailLevel],
                         ],
                     ],
                 ],
@@ -976,93 +1233,122 @@ nonisolated struct MenuAnalysisService: Sendable {
         }
 
         request.httpMethod = "POST"
-        request.timeoutInterval = 45
+        request.timeoutInterval = 35
         request.setValue("Bearer \(credential.bearerToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         for (k, v) in credential.extraHeaders {
             request.setValue(v, forHTTPHeaderField: k)
         }
 
-        if case .openAIResponsesAPI = credential.transport {
-            request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                throw MenuAnalysisFailure.requestFailed("连接超时")
-            }
-            guard (200 ..< 300).contains(http.statusCode) else {
-                var errData = Data()
-                for try await byte in bytes {
-                    errData.append(byte)
-                    if errData.count >= 4096 { break }
-                }
-                let parsed = CustomModelParser.parseHTTPErrorBody(errData, statusCode: http.statusCode)
-                if parsed.isReasoningUnsupported, effortOverride != nil {
-                    throw VisionRetryEffort.unsupported(parsed.detail)
-                }
-                throw MenuAnalysisFailure.requestFailed(parsed.detail)
-            }
-            var accumulated = ""
-            for try await line in bytes.lines {
-                try Task.checkCancellation()
-                switch CustomModelParser.parseSSELine(line) {
-                case .delta(let chunk):
-                    accumulated += chunk
-                case .done:
-                    break
-                case .failure(let message):
-                    throw MenuAnalysisFailure.requestFailed(message)
-                case .ignore:
-                    continue
-                }
-            }
-            guard !accumulated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw MenuAnalysisFailure.requestFailed("返回格式不兼容")
-            }
-            return accumulated
-        }
-
-        let (data, response) = try await session.data(for: request)
+        let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw MenuAnalysisFailure.requestFailed("连接超时")
         }
         guard (200 ..< 300).contains(http.statusCode) else {
-            let parsed = CustomModelParser.parseHTTPErrorBody(data, statusCode: http.statusCode)
+            var errData = Data()
+            for try await byte in bytes {
+                errData.append(byte)
+                if errData.count >= 4096 { break }
+            }
+            let parsed = CustomModelParser.parseHTTPErrorBody(errData, statusCode: http.statusCode)
             if parsed.isReasoningUnsupported, effortOverride != nil {
                 throw VisionRetryEffort.unsupported(parsed.detail)
             }
-            let bodyLower = (String(data: data, encoding: .utf8) ?? "").lowercased()
+            if AIChannelCooldownStore.shouldTriggerCooldown(statusCode: http.statusCode, errorMessage: parsed.detail) {
+                AIChannelCooldownStore.shared.markCooldown(for: credential)
+            }
+            let bodyLower = (String(data: errData, encoding: .utf8) ?? "").lowercased()
             if http.statusCode == 400 && (bodyLower.contains("image") || bodyLower.contains("vision") || bodyLower.contains("multimodal")) {
                 throw MenuAnalysisFailure.visionUnsupported
             }
             throw MenuAnalysisFailure.requestFailed(parsed.detail)
         }
 
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+        if contentType.contains("application/json") {
+            var rawBuffer = Data()
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                rawBuffer.append(byte)
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: rawBuffer) as? [String: Any] else {
+                throw MenuAnalysisFailure.requestFailed("返回格式不兼容")
+            }
+            if let choices = json["choices"] as? [[String: Any]],
+               let message = choices.first?["message"] as? [String: Any],
+               let content = message["content"] as? String {
+                return content
+            }
+            if let text = CustomModelParser.extractResponsesAPIText(from: json) {
+                return text
+            }
             throw MenuAnalysisFailure.requestFailed("返回格式不兼容")
         }
-        if let choices = json["choices"] as? [[String: Any]],
-           let message = choices.first?["message"] as? [String: Any],
-           let content = message["content"] as? String {
-            return content
+
+        var accumulated = ""
+        var lastEmitTime: CFAbsoluteTime = 0
+        var lastEmittedItemCount = 0
+
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            switch CustomModelParser.parseSSELine(line) {
+            case .delta(let chunk):
+                accumulated += chunk
+                if let onPartialResult, chunk.contains("\n") {
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - lastEmitTime >= 0.08,
+                       let partial = MenuAnalysisParser.parseCompactLineProtocol(
+                           rawText: accumulated,
+                           engineLabel: credential.badgeLabel,
+                           targetLanguage: targetLanguage,
+                           isPartial: true
+                       ) {
+                        let processed = MenuAnalysisParser.postProcess(
+                            partial,
+                            ocrHints: ocrHints,
+                            targetLanguage: targetLanguage
+                        )
+                        let itemCount = processed.isMenu ? processed.dishes.count : processed.fallbackParagraphs.count
+                        if itemCount > lastEmittedItemCount {
+                            lastEmittedItemCount = itemCount
+                            lastEmitTime = now
+                            onPartialResult(processed)
+                        }
+                    }
+                }
+            case .done:
+                break
+            case .failure(let message):
+                if AIChannelCooldownStore.shouldTriggerCooldown(statusCode: nil, errorMessage: message) {
+                    AIChannelCooldownStore.shared.markCooldown(for: credential)
+                }
+                throw MenuAnalysisFailure.requestFailed(message)
+            case .ignore:
+                continue
+            }
         }
-        if let text = CustomModelParser.extractResponsesAPIText(from: json) {
-            return text
+
+        guard !accumulated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw MenuAnalysisFailure.requestFailed("返回格式不兼容")
         }
-        throw MenuAnalysisFailure.requestFailed("返回格式不兼容")
+        return accumulated
     }
 
     private static func buildMenuPrompt(targetLanguage: TranslationLanguage, ocrHints: [CameraTextBlock]) -> String {
         let ocrSection: String
         if !ocrHints.isEmpty {
-            let lines = ocrHints.prefix(100).map { block in
-                let x = String(format: "%.3f", block.normalizedRect.minX)
-                let y = String(format: "%.3f", block.normalizedRect.minY)
-                let w = String(format: "%.3f", block.normalizedRect.width)
-                let h = String(format: "%.3f", block.normalizedRect.height)
-                return "- [\(x),\(y),\(w),\(h)] \(block.sourceText)"
-            }.joined(separator: "\n")
+            let lines = ocrHints
+                .filter { !$0.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .prefix(80)
+                .map { block in
+                    let x = String(format: "%.2f", block.normalizedRect.minX)
+                    let y = String(format: "%.2f", block.normalizedRect.minY)
+                    return "[\(x),\(y)] \(block.sourceText)"
+                }
+                .joined(separator: "\n")
             ocrSection = """
-            On-device OCR text lines extracted from this exact photo with normalized [x,y,w,h] bounding boxes (use these exact boxes for `textBox` and exact text to avoid typos or hallucinated dishes):
+            High-res on-device OCR text with [x,y] top-left positions (rely on exact spelling here; use the image for layout, section grouping & shared prices):
             \(lines)
             """
         } else {
@@ -1070,37 +1356,30 @@ nonisolated struct MenuAnalysisService: Sendable {
         }
 
         return """
-        Analyze this menu photo and respond with ONLY a valid JSON object (no markdown, no explanation).
-        Target language for ALL `translatedName` and `category` values: \(targetLanguage.displayName) (\(targetLanguage.englishName)).
+        Analyze this menu photo. Output ONLY ultra-compact pipe-delimited lines (NO markdown, NO JSON, NO explanations).
+        Target language for ALL dish names and categories: \(targetLanguage.displayName) (\(targetLanguage.englishName)).
         \(ocrSection)
-        Schema:
-        {
-          "isMenu": true/false,
-          "detectedLanguageCode": "BCP-47 language code of text in photo, e.g. vi-VN, ja-JP, en-US, ko-KR, th-TH",
-          "detectedCurrencyCode": "3-letter ISO currency code if prices appear, e.g. VND, JPY, USD, EUR, KRW, THB, CNY, or null",
-          "dishes": [
-            {
-              "category": "Menu section/category translated into \(targetLanguage.englishName) matching the printed section heading (e.g. 主菜, 配菜, 加料, 饮品, 甜品, 前菜), or null only if the menu has no sections",
-              "translatedName": "Natural, accurate dish name translated into \(targetLanguage.englishName) (MUST be in \(targetLanguage.englishName), NEVER left in the source language)",
-              "originalName": "Exact dish name as printed on the menu",
-              "originalPrice": 40000,
-              "originalCurrency": "VND",
-              "dishImageBox": [x, y, w, h] or null (ONLY if an actual photo/illustration of this dish appears in the image; normalized 0..1 top-left coordinates),
-              "textBox": [x, y, w, h] (normalized 0..1 top-left coordinates enclosing this dish's name/price entry on the photo)
-            }
-          ],
-          "fallbackParagraphs": ["If isMenu is false, provide translated text paragraphs from the photo in \(targetLanguage.englishName)"]
-        }
+        Exact line format:
+        M|<1 if menu else 0>|<BCP-47 lang e.g. vi-VN>|<3-letter ISO currency e.g. VND or empty>
+        C|<section category in \(targetLanguage.displayName)>
+        D|<dish name in \(targetLanguage.displayName)>|<exact printed dish name>|<numeric price > 0 or empty>
+        (If NOT a menu, output `M|0|<lang>|` followed by `T|<translated paragraph>` lines.)
+
+        Example:
+        M|1|vi-VN|VND
+        C|主菜
+        D|生牛肉河粉|PHỞ TÁI|50000
+        D|生牛肉牛腱河粉|PHỞ TÁI BẮP|60000
+        C|配菜
+        D|油条|QUẨY|10000
+
         Strict rules:
-        - NEVER invent or guess dishes that are not actually printed in the photo.
-        - Include ONLY real orderable food/drink items. Strictly SKIP the restaurant name / shop sign / brand logo printed at the very top of the menu (above MENU / THỰC ĐƠN or the first section header, or next to SINCE 19xx / address / phone, such as "Phở Bát Đàn") — NEVER include a restaurant sign as a dish and NEVER assign a shared price from below to it. Also skip slogans ("SINCE 1984"), addresses ("ĐC:"), phone numbers ("ĐT:"), and section headers themselves ("MENU", "MÓN CHÍNH", "MÓN THÊM", "DRINKS").
-        - Preserve the menu's original section categories in `category` translated into \(targetLanguage.englishName) (e.g. MÓN CHÍNH -> 主菜, MÓN THÊM / MÓN PHỤ -> 配菜, THỨC UỐNG / ĐỒ UỐNG -> 饮品, TRÁNG MIỆNG -> 甜品, APPETIZERS / STARTERS -> 前菜, MAINS -> 主菜, SIDES / EXTRAS -> 配菜 / 加料, DRINKS -> 饮品), keeping dishes strictly in original top-to-bottom / column-by-column order.
-        - EVERY dish's `translatedName` MUST be authentic, accurate culinary \(targetLanguage.englishName) (e.g. Vietnamese PHỞ TÁI = 生牛肉河粉, PHỞ NẠM = 牛腩河粉, PHỞ GẦU = 牛胸肉河粉, PHỞ GÂN = 牛筋河粉, PHỞ BÒ VIÊN = 牛肉丸河粉, PHỞ THẬP CẨM = 综合牛肉河粉, PHỞ TÁI BẮP = 生牛肉牛腱河粉, QUẨY = 油条, TRỨNG CHẦN = 溏心蛋).
-        - Copy each dish's exact printed price number > 0 (e.g. 40.000VND -> 40000 with currency "VND"; 50K on a Vietnamese menu -> 50000 with "VND"; for a price range like 50.000-60.000 use 50000). Use null (NEVER 0) if no price applies. When a vertical bar or bracket links one shared price (like 50K) to a group of dishes, assign that price to every dish in that group.
-        - Do NOT include ingredient lists, allergen tags, or descriptions.
-        - If the photo is NOT a restaurant/cafe/drink menu, set "isMenu": false, leave "dishes": [], and fill "fallbackParagraphs".
-        - Set "dishImageBox" to null whenever a dish has no photo in the menu image.
-        - All coordinates [x, y, w, h] must be normalized numbers in [0, 1] with origin at top-left.
+        - NEVER invent dishes not printed in the photo.
+        - Include ONLY real orderable food/drink items. Strictly SKIP top restaurant name/shop sign/brand logo above MENU / THỰC ĐƠN or the first section header (e.g. "Phở Bát Đàn"), slogans ("SINCE 1984"), addresses ("ĐC:"), phones ("ĐT:"), and section headings themselves. Never assign a shared price to a restaurant name.
+        - Emit `C|<category>` in original menu order matching printed section headings translated into \(targetLanguage.displayName) (MÓN CHÍNH->主菜, MÓN THÊM/MÓN PHỤ->配菜, THỨC UỐNG/ĐỒ UỐNG->饮品, TRÁNG MIỆNG->甜品, APPETIZERS/STARTERS->前菜, MAINS->主菜, SIDES/EXTRAS->配菜/加料, DRINKS->饮品). Omit `C|` if the menu has no sections.
+        - Use authentic culinary \(targetLanguage.displayName) (e.g. PHỞ TÁI=生牛肉河粉, PHỞ NẠM=牛腩河粉, PHỞ GẦU=牛胸肉河粉, PHỞ GÂN=牛筋河粉, PHỞ BÒ VIÊN=牛肉丸河粉, PHỞ THẬP CẨM=综合牛肉河粉, PHỞ TÁI BẮP=生牛肉牛腱河粉, QUẨY=油条, TRỨNG CHẦN=溏心蛋).
+        - Prices must be plain positive numbers only (40.000VND->40000, 50K->50000, range 50.000-60.000->50000); leave empty (NEVER 0) if unpriced. Apply any shared bracketed/vertical-bar price to every dish in that group.
+        - Do NOT output coordinates, descriptions, ingredients, or tags.
         """
     }
 

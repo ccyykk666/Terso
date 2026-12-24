@@ -499,4 +499,137 @@ struct TersoTests {
         #expect(processed.dishes[1].category == "配菜")
         #expect(processed.groupedSections.map(\.title) == ["主菜", "配菜"])
     }
+
+    @Test("Compact pipe menu streaming protocol parses incremental lines, prices, categories, and JSON fallback")
+    func compactStreamingMenuProtocolParsing() throws {
+        // 1. Incremental partial stream drops the incomplete trailing line cleanly.
+        let partialStream = """
+        M|1|vi-VN|VND
+        C|MÓN CHÍNH
+        D|生牛肉河粉|PHỞ TÁI|50000
+        D|牛腩河粉|PHỞ NẠM|50
+        """
+        let partialResult = try #require(MenuAnalysisParser.parseCompactLineProtocol(
+            rawText: partialStream,
+            engineLabel: "OpenRouter",
+            targetLanguage: .chineseSimplified,
+            isPartial: true
+        ))
+        #expect(partialResult.isMenu == true)
+        #expect(partialResult.detectedCurrencyCode == "VND")
+        #expect(partialResult.dishes.count == 1)
+        #expect(partialResult.dishes[0].translatedName == "生牛肉河粉")
+        #expect(partialResult.dishes[0].category == "主菜")
+        #expect(partialResult.dishes[0].originalPrice == 50000)
+
+        // 2. Full compact pipe stream parses categories in order, K/dot-thousand prices, and skips 0/headers.
+        let fullStream = """
+        M|1|vi-VN|VND
+        C|主菜
+        D|生牛肉河粉|PHỞ TÁI|50K
+        D|生牛肉牛腱河粉|PHỞ TÁI BẮP|60.000
+        C|配菜
+        D|油条|QUẨY|10,000
+        D|清汤|NƯỚC DÙNG|0
+        """
+        let fullResult = try #require(MenuAnalysisParser.parseAuto(
+            rawText: fullStream,
+            engineLabel: "ChatGPT",
+            targetLanguage: .chineseSimplified,
+            isPartial: false
+        ))
+        #expect(fullResult.groupedSections.map(\.title) == ["主菜", "配菜"])
+        #expect(fullResult.dishes.count == 4)
+        #expect(fullResult.dishes[0].originalPrice == 50000)
+        #expect(fullResult.dishes[1].originalPrice == 60000)
+        #expect(fullResult.dishes[2].originalPrice == 10000)
+        #expect(fullResult.dishes[3].originalPrice == nil)
+
+        // 3. Non-menu compact pipe stream produces fallback paragraphs.
+        let nonMenuPipe = """
+        M|0|ja-JP|
+        T|前方施工，请绕行。
+        T|营业时间：10:00 - 22:00
+        """
+        let nonMenuResult = try #require(MenuAnalysisParser.parseAuto(
+            rawText: nonMenuPipe,
+            engineLabel: "OpenRouter",
+            isPartial: false
+        ))
+        #expect(nonMenuResult.isMenu == false)
+        #expect(nonMenuResult.fallbackParagraphs == ["前方施工，请绕行。", "营业时间：10:00 - 22:00"])
+
+        // 4. Legacy / custom JSON prompt output seamlessly falls back through `parseAuto`.
+        let legacyJSON = #"{"isMenu":true,"detectedCurrencyCode":"JPY","dishes":[{"category":"主菜","translatedName":"豚骨拉面","originalName":"豚骨ラーメン","originalPrice":1280}]}"#
+        let jsonResult = try #require(MenuAnalysisParser.parseAuto(
+            rawText: legacyJSON,
+            engineLabel: "OpenRouter",
+            isPartial: false
+        ))
+        #expect(jsonResult.dishes.count == 1)
+        #expect(jsonResult.dishes[0].translatedName == "豚骨拉面")
+        #expect(jsonResult.dishes[0].category == "主菜")
+    }
+
+    @Test("Fastest reasoning effort selection, rejection cache, and AI channel cooldown prioritization work accurately")
+    func fastestReasoningAndCooldownStore() {
+        // 1. Fastest reasoning effort picks lowest latency supported tier without guessing unsupported `.none`.
+        #expect(ReasoningEffort.fastest(from: [.low, .medium, .high, .xhigh]) == .low)
+        #expect(ReasoningEffort.fastest(from: [.none, .minimal, .low, .high]) == .none)
+        #expect(ReasoningEffort.fastest(from: [.minimal, .low, .medium]) == .minimal)
+        #expect(ReasoningEffort.fastest(from: [.medium, .high]) == .medium)
+        #expect(ReasoningEffort.fastest(from: []) == nil)
+
+        // 2. Rejection cache skips previously rejected `(host, model, effort)` tuples.
+        let rejectionCache = ReasoningEffortRejectionCache()
+        #expect(rejectionCache.isRejected(host: "api.openai.com", model: "gpt-6-luna", effort: .none) == false)
+        rejectionCache.markRejected(host: "api.openai.com", model: "gpt-6-luna", effort: .none)
+        #expect(rejectionCache.isRejected(host: "api.openai.com", model: "GPT-6-LUNA", effort: .none) == true)
+        #expect(rejectionCache.isRejected(host: "api.openai.com", model: "gpt-6-luna", effort: .low) == false)
+        rejectionCache.reset()
+        #expect(rejectionCache.isRejected(host: "api.openai.com", model: "gpt-6-luna", effort: .none) == false)
+
+        // 3. Cooldown store demotes broken/quota-limited channels and restores on expiry or manual reset.
+        let cooldown = AIChannelCooldownStore()
+        let chatGPT = ResolvedAICredential(
+            channel: .chatGPT,
+            badgeLabel: "ChatGPT",
+            transport: .openAIResponsesAPI,
+            bearerToken: "tok",
+            textModel: "gpt-6-luna",
+            visionModel: "gpt-6-luna",
+            reasoningEffort: .low,
+            fastestReasoningEffort: .low,
+            extraHeaders: [:]
+        )
+        let openRouter = ResolvedAICredential(
+            channel: .openRouter,
+            badgeLabel: "OpenRouter",
+            transport: .openAIChatCompletions(baseURL: "https://openrouter.ai/api/v1"),
+            bearerToken: "key",
+            textModel: "google/gemini-3.5-flash",
+            visionModel: "google/gemini-3.5-flash",
+            reasoningEffort: nil,
+            fastestReasoningEffort: nil,
+            extraHeaders: [:]
+        )
+
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        #expect(AIChannelCooldownStore.shouldTriggerCooldown(statusCode: 429, errorMessage: "") == true)
+        #expect(AIChannelCooldownStore.shouldTriggerCooldown(statusCode: 200, errorMessage: "ChatGPT 共享额度已达上限") == true)
+        #expect(AIChannelCooldownStore.shouldTriggerCooldown(statusCode: 500, errorMessage: "temporary timeout") == false)
+
+        cooldown.markCooldown(for: chatGPT, duration: 300, now: t0)
+        let demoted = cooldown.prioritize([chatGPT, openRouter], now: t0.addingTimeInterval(60))
+        #expect(demoted.map(\.channel) == [.openRouter, .chatGPT])
+
+        // After 5-minute cooldown expires, original priority order resumes automatically.
+        let recovered = cooldown.prioritize([chatGPT, openRouter], now: t0.addingTimeInterval(301))
+        #expect(recovered.map(\.channel) == [.chatGPT, .openRouter])
+
+        // Explicit channel reset (e.g. re-login / model switch / test connection) clears cooldown immediately.
+        cooldown.markCooldown(for: chatGPT, duration: 300, now: t0)
+        cooldown.clear(channel: .chatGPT)
+        #expect(cooldown.isCoolingDown(chatGPT, now: t0.addingTimeInterval(10)) == false)
+    }
 }

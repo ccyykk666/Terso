@@ -60,6 +60,8 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     private var isDownloadingPack = false
 
     private var ocrBlocks: [CameraTextBlock] = []
+    private var preencodedLowDetailJPEG: Data?
+    private var preencodeTask: Task<Void, Never>?
     private var sheetVC: MenuAnalysisSheetViewController?
     private var sheetNav: UINavigationController?
     private var isSheetPresented = false
@@ -108,6 +110,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         super.viewWillDisappear(animated)
         if isBeingDismissed {
             activeTranslationTask?.cancel()
+            preencodeTask?.cancel()
             localTranslationBridge.cancel()
         }
     }
@@ -501,6 +504,20 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             guard !Task.isCancelled else { return }
             self.ocrBlocks = blocks
             self.sheetVC?.updateOCRBlocks(blocks)
+
+            // Zero-cost background pre-encoding of low-detail 768px JPEG so tapping "AI 解析" dispatches in 0ms.
+            if self.preencodedLowDetailJPEG == nil && !blocks.isEmpty {
+                let sourceImage = self.image
+                self.preencodeTask?.cancel()
+                self.preencodeTask = Task.detached(priority: .utility) { [weak self] in
+                    let data = sourceImage.tersoNormalizedUpright(maxDimension: 768).jpegData(compressionQuality: 0.50)
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run { [weak self] in
+                        self?.preencodedLowDetailJPEG = data
+                        self?.sheetVC?.updatePreencodedLowDetailJPEG(data)
+                    }
+                }
+            }
             guard !blocks.isEmpty else { return }
 
             #if DEBUG
@@ -552,52 +569,113 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
 
             self.setTranslationProgress("翻译中…")
 
-            // Tier 2 (Ultra-fast streaming ~0.5–1.5s): Single-shot Cloud AI with forced `.none` reasoning
-            // and live line-by-line incremental overlay rendering as tokens arrive.
+            // Tier 2 (Ultra-fast deduplicated dual-stream Cloud AI):
+            // Deduplicates repeated labels, skips metadata/prices, and splits >= 16 lines into 2 parallel streams.
             let credentials = await self.appState.resolveOrderedAICredentials()
             if !credentials.isEmpty {
-                let normalizedInputs = remainingIndices.map {
-                    LocalTranslationBridge.normalizeAllCapsForTranslation(
-                        resolved[$0].sourceText,
+                var uniqueInputs: [String] = []
+                var uniqueGroups: [[Int]] = []
+                var dedupeKeyToSlot: [String: Int] = [:]
+
+                for idx in remainingIndices {
+                    let rawSource = resolved[idx].sourceText
+                    if MenuAnalysisParser.isLikelyMetadataOrMenuTitle(rawSource) || MenuAnalysisParser.isLikelyPriceLine(rawSource) {
+                        continue
+                    }
+                    let normalized = LocalTranslationBridge.normalizeAllCapsForTranslation(
+                        rawSource,
                         language: batchResult.missingSourceLanguage
                     )
+                    let key = normalized.lowercased()
+                    if let slot = dedupeKeyToSlot[key] {
+                        uniqueGroups[slot].append(idx)
+                    } else {
+                        dedupeKeyToSlot[key] = uniqueInputs.count
+                        uniqueInputs.append(normalized)
+                        uniqueGroups.append([idx])
+                    }
                 }
-                let indexSnapshot = remainingIndices
-                for credential in credentials {
-                    if Task.isCancelled { return }
-                    if let batchMap = try? await self.appState.customModelService.translateNumberedBatch(
-                        lines: normalizedInputs,
-                        target: self.targetLanguage,
-                        credential: credential,
-                        ttftTimeoutSeconds: 3.5,
-                        onProgress: { [weak self] partialMap in
-                            Task { @MainActor [weak self] in
-                                guard let self, !Task.isCancelled else { return }
-                                var updated = self.ocrBlocks
-                                var didChange = false
-                                for (offset, text) in partialMap where indexSnapshot.indices.contains(offset) {
-                                    let targetIdx = indexSnapshot[offset]
-                                    if updated.indices.contains(targetIdx), updated[targetIdx].translatedText != text {
-                                        updated[targetIdx].translatedText = text
-                                        didChange = true
+
+                if !uniqueInputs.isEmpty {
+                    let groupsSnapshot = uniqueGroups
+                    for credential in credentials {
+                        if Task.isCancelled { return }
+                        let batchMap: [Int: String]
+                        if uniqueInputs.count >= 16 {
+                            let mid = uniqueInputs.count / 2
+                            let firstHalf = Array(uniqueInputs[..<mid])
+                            let secondHalf = Array(uniqueInputs[mid...])
+                            let service = self.appState.customModelService
+                            let targetLang = self.targetLanguage
+                            batchMap = await withTaskGroup(of: [Int: String].self, returning: [Int: String].self) { group in
+                                group.addTask {
+                                    (try? await service.translateNumberedBatch(
+                                        lines: firstHalf,
+                                        target: targetLang,
+                                        credential: credential,
+                                        ttftTimeoutSeconds: 3.5,
+                                        onProgress: { [weak self] partialMap in
+                                            Task { @MainActor [weak self] in
+                                                guard let self, !Task.isCancelled else { return }
+                                                self.applyDeduplicatedTranslations(partialMap, offsetBase: 0, groups: groupsSnapshot)
+                                            }
+                                        }
+                                    )) ?? [:]
+                                }
+                                group.addTask {
+                                    let mapped = (try? await service.translateNumberedBatch(
+                                        lines: secondHalf,
+                                        target: targetLang,
+                                        credential: credential,
+                                        ttftTimeoutSeconds: 3.5,
+                                        onProgress: { [weak self] partialMap in
+                                            Task { @MainActor [weak self] in
+                                                guard let self, !Task.isCancelled else { return }
+                                                self.applyDeduplicatedTranslations(partialMap, offsetBase: mid, groups: groupsSnapshot)
+                                            }
+                                        }
+                                    )) ?? [:]
+                                    var shifted: [Int: String] = [:]
+                                    for (k, v) in mapped {
+                                        shifted[k + mid] = v
+                                    }
+                                    return shifted
+                                }
+                                var combined: [Int: String] = [:]
+                                for await part in group {
+                                    for (k, v) in part {
+                                        combined[k] = v
                                     }
                                 }
-                                if didChange {
-                                    self.ocrBlocks = updated
-                                    self.sheetVC?.updateOCRBlocks(updated)
-                                    self.renderOCROverlays()
+                                return combined
+                            }
+                        } else {
+                            batchMap = (try? await self.appState.customModelService.translateNumberedBatch(
+                                lines: uniqueInputs,
+                                target: self.targetLanguage,
+                                credential: credential,
+                                ttftTimeoutSeconds: 3.5,
+                                onProgress: { [weak self] partialMap in
+                                    Task { @MainActor [weak self] in
+                                        guard let self, !Task.isCancelled else { return }
+                                        self.applyDeduplicatedTranslations(partialMap, offsetBase: 0, groups: groupsSnapshot)
+                                    }
+                                }
+                            )) ?? [:]
+                        }
+
+                        if !batchMap.isEmpty {
+                            for (slot, text) in batchMap where groupsSnapshot.indices.contains(slot) {
+                                for targetIdx in groupsSnapshot[slot] where resolved.indices.contains(targetIdx) {
+                                    resolved[targetIdx].translatedText = text
                                 }
                             }
+                            self.ocrBlocks = resolved
+                            self.sheetVC?.updateOCRBlocks(resolved)
+                            self.renderOCROverlays()
+                            remainingIndices = collectUntranslatedIndices()
+                            break
                         }
-                    ), !batchMap.isEmpty {
-                        for (offset, text) in batchMap where indexSnapshot.indices.contains(offset) {
-                            resolved[indexSnapshot[offset]].translatedText = text
-                        }
-                        self.ocrBlocks = resolved
-                        self.sheetVC?.updateOCRBlocks(resolved)
-                        self.renderOCROverlays()
-                        remainingIndices = collectUntranslatedIndices()
-                        break
                     }
                 }
             }
@@ -647,6 +725,26 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             if batchResult.missingSourceLanguage != nil {
                 self.missingPackButton.isHidden = false
             }
+        }
+    }
+
+    private func applyDeduplicatedTranslations(_ partialMap: [Int: String], offsetBase: Int, groups: [[Int]]) {
+        var updated = self.ocrBlocks
+        var didChange = false
+        for (offset, text) in partialMap {
+            let slot = offset + offsetBase
+            guard groups.indices.contains(slot) else { continue }
+            for targetIdx in groups[slot] where updated.indices.contains(targetIdx) {
+                if updated[targetIdx].translatedText != text {
+                    updated[targetIdx].translatedText = text
+                    didChange = true
+                }
+            }
+        }
+        if didChange {
+            self.ocrBlocks = updated
+            self.sheetVC?.updateOCRBlocks(updated)
+            self.renderOCROverlays()
         }
     }
 
@@ -1059,6 +1157,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             image: image,
             targetLanguage: targetLanguage,
             initialOCRBlocks: ocrBlocks,
+            preencodedLowDetailJPEG: preencodedLowDetailJPEG,
             onFocusDish: { [weak self] dish, index, allDishes in
                 self?.focusOnDish(dish, at: index, in: allDishes)
             },
@@ -1216,6 +1315,7 @@ private final class MenuSheetModel {
     }
 
     var phase: Phase = .analyzing
+    var isStreamingMore: Bool = false
     var ocrBlocks: [CameraTextBlock] = []
     var selectedDishID: UUID?
     var selectedCategory: String?
@@ -1228,18 +1328,21 @@ final class MenuAnalysisSheetViewController: UIViewController {
     private let image: UIImage
     private let targetLanguage: TranslationLanguage
     private let model = MenuSheetModel()
+    private var preencodedLowDetailJPEG: Data?
     private let onFocusDish: (MenuDishItem?, Int?, [MenuDishItem]) -> Void
     private let onMenuDishesResolved: ([MenuDishItem]) -> Void
     private let onOpenSettings: () -> Void
     private let onCloseSheet: () -> Void
     private var analysisTask: Task<Void, Never>?
     private let sheetTranslationBridge = LocalTranslationBridge()
+    private var hasAutoFocusedFirstDish = false
 
     init(
         appState: AppState,
         image: UIImage,
         targetLanguage: TranslationLanguage,
         initialOCRBlocks: [CameraTextBlock],
+        preencodedLowDetailJPEG: Data? = nil,
         onFocusDish: @escaping (MenuDishItem?, Int?, [MenuDishItem]) -> Void,
         onMenuDishesResolved: @escaping ([MenuDishItem]) -> Void,
         onOpenSettings: @escaping () -> Void,
@@ -1249,6 +1352,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
         self.image = image
         self.targetLanguage = targetLanguage
         self.model.ocrBlocks = initialOCRBlocks
+        self.preencodedLowDetailJPEG = preencodedLowDetailJPEG
         self.onFocusDish = onFocusDish
         self.onMenuDishesResolved = onMenuDishesResolved
         self.onOpenSettings = onOpenSettings
@@ -1318,6 +1422,10 @@ final class MenuAnalysisSheetViewController: UIViewController {
         model.ocrBlocks = blocks
     }
 
+    func updatePreencodedLowDetailJPEG(_ data: Data?) {
+        preencodedLowDetailJPEG = data
+    }
+
     func clearSelectedDish() {
         model.selectedDishID = nil
     }
@@ -1326,15 +1434,24 @@ final class MenuAnalysisSheetViewController: UIViewController {
         switch model.phase {
         case .analyzing:
             navigationItem.title = "解析中"
+            navigationItem.leftBarButtonItem = nil
             navigationItem.rightBarButtonItems = [
                 UIBarButtonItem(title: "关闭", style: .plain, target: self, action: #selector(closeBarTapped)),
             ]
         case .failure:
             navigationItem.title = "解析失败"
+            navigationItem.leftBarButtonItem = nil
             navigationItem.rightBarButtonItems = [
                 UIBarButtonItem(title: "关闭", style: .plain, target: self, action: #selector(closeBarTapped)),
             ]
         case .result(let result):
+            if model.isStreamingMore {
+                let spinner = UIActivityIndicatorView(style: .medium)
+                spinner.startAnimating()
+                navigationItem.leftBarButtonItem = UIBarButtonItem(customView: spinner)
+            } else {
+                navigationItem.leftBarButtonItem = nil
+            }
             if result.isMenu {
                 navigationItem.title = "菜单"
                 let currency = CurrencyInfo.info(for: activeTargetCurrencyCode)
@@ -1408,7 +1525,10 @@ final class MenuAnalysisSheetViewController: UIViewController {
     private func startAIAnalysis() {
         analysisTask?.cancel()
         model.phase = .analyzing
+        model.isStreamingMore = false
         model.selectedCategory = nil
+        model.selectedDishID = nil
+        hasAutoFocusedFirstDish = false
         updateNavigationBar()
 
         analysisTask = Task { [weak self] in
@@ -1440,13 +1560,21 @@ final class MenuAnalysisSheetViewController: UIViewController {
                     targetLanguage: self.targetLanguage,
                     customPrompt: customMenuPrompt,
                     ocrHints: ocrHints,
+                    preencodedLowDetailJPEG: self.preencodedLowDetailJPEG,
                     credentials: credentials,
                     engineOrder: self.appState.engineOrder,
-                    debugFixtureEnabled: fixtureOn
+                    debugFixtureEnabled: fixtureOn,
+                    onPartialResult: { [weak self] partial in
+                        Task { @MainActor [weak self] in
+                            guard let self, !Task.isCancelled else { return }
+                            self.applyStreamingPartialResult(partial)
+                        }
+                    }
                 )
                 guard !Task.isCancelled else { return }
 
-                let result = await self.ensureDishesTranslated(rawResult, ocrHints: ocrHints)
+                let stabilizedRaw = self.stabilizeDishIDs(incoming: rawResult)
+                let result = await self.ensureDishesTranslated(stabilizedRaw, ocrHints: ocrHints)
                 guard !Task.isCancelled else { return }
 
                 var thumbs: [UUID: UIImage] = [:]
@@ -1456,24 +1584,96 @@ final class MenuAnalysisSheetViewController: UIViewController {
                     }
                 }
                 self.model.thumbnailCache = thumbs
+                self.model.isStreamingMore = false
                 self.model.phase = .result(result)
                 self.updateNavigationBar()
                 if result.isMenu, !result.dishes.isEmpty {
                     self.onMenuDishesResolved(result.dishes)
-                    let first = result.dishes[0]
-                    self.model.selectedDishID = first.id
-                    self.onFocusDish(first, 0, result.dishes)
+                    if !self.hasAutoFocusedFirstDish || self.model.selectedDishID == nil {
+                        self.hasAutoFocusedFirstDish = true
+                        let first = result.dishes[0]
+                        self.model.selectedDishID = first.id
+                        self.onFocusDish(first, 0, result.dishes)
+                    }
                 }
             } catch let failure as MenuAnalysisFailure {
                 guard !Task.isCancelled else { return }
+                self.model.isStreamingMore = false
                 self.model.phase = .failure(failure)
                 self.updateNavigationBar()
             } catch {
                 guard !Task.isCancelled else { return }
+                self.model.isStreamingMore = false
                 self.model.phase = .failure(.requestFailed("菜单解析失败"))
                 self.updateNavigationBar()
             }
         }
+    }
+
+    private func applyStreamingPartialResult(_ partial: MenuAnalysisResult) {
+        let stabilized = stabilizeDishIDs(incoming: partial)
+        let wasAnalyzing: Bool
+        if case .analyzing = model.phase {
+            wasAnalyzing = true
+        } else {
+            wasAnalyzing = false
+        }
+        model.isStreamingMore = true
+        model.phase = .result(stabilized)
+        if wasAnalyzing {
+            updateNavigationBar()
+        }
+        if stabilized.isMenu, !stabilized.dishes.isEmpty, !hasAutoFocusedFirstDish {
+            hasAutoFocusedFirstDish = true
+            let first = stabilized.dishes[0]
+            model.selectedDishID = first.id
+            onFocusDish(first, 0, stabilized.dishes)
+        }
+    }
+
+    /// Preserves stable dish UUIDs across incremental streaming callbacks and the final post-check pass
+    /// so SwiftUI rows never flicker and tapping a dish mid-stream keeps its selection highlight.
+    private func stabilizeDishIDs(incoming: MenuAnalysisResult) -> MenuAnalysisResult {
+        guard incoming.isMenu, !incoming.dishes.isEmpty else { return incoming }
+        guard case .result(let existing) = model.phase, !existing.dishes.isEmpty else { return incoming }
+
+        var existingByKey: [String: [UUID]] = [:]
+        for dish in existing.dishes {
+            let key = dish.originalName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            existingByKey[key, default: []].append(dish.id)
+        }
+
+        var consumedCount: [String: Int] = [:]
+        let stableDishes: [MenuDishItem] = incoming.dishes.map { dish in
+            let key = dish.originalName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let used = consumedCount[key, default: 0]
+            if let ids = existingByKey[key], used < ids.count {
+                consumedCount[key] = used + 1
+                return MenuDishItem(
+                    id: ids[used],
+                    translatedName: dish.translatedName,
+                    originalName: dish.originalName,
+                    category: dish.category,
+                    summary: dish.summary,
+                    tags: dish.tags,
+                    originalPrice: dish.originalPrice,
+                    originalCurrency: dish.originalCurrency,
+                    dishImageBox: dish.dishImageBox,
+                    textBox: dish.textBox
+                )
+            }
+            return dish
+        }
+
+        return MenuAnalysisResult(
+            isMenu: incoming.isMenu,
+            detectedLanguageCode: incoming.detectedLanguageCode,
+            detectedCurrencyCode: incoming.detectedCurrencyCode,
+            dishes: stableDishes,
+            fallbackParagraphs: incoming.fallbackParagraphs,
+            engineLabel: incoming.engineLabel,
+            isDebugFixture: incoming.isDebugFixture
+        )
     }
 
     /// Hard post-check guaranteeing every menu dish has a real target-language translatedName

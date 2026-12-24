@@ -110,6 +110,18 @@ struct ReasoningEffort: RawRepresentable, Codable, Hashable, Identifiable, Senda
         }
     }
 
+    /// Selects the lowest-latency reasoning effort actually supported by a model.
+    /// Returns `nil` when the model is non-reasoning (`supported` is empty).
+    nonisolated static func fastest(from supported: [ReasoningEffort]) -> ReasoningEffort? {
+        guard !supported.isEmpty else { return nil }
+        for preferred in [ReasoningEffort.none, .minimal, .low] {
+            if supported.contains(preferred) {
+                return preferred
+            }
+        }
+        return supported.first
+    }
+
     /// Fallback supported levels when a provider's `/models` API does not enumerate per-level strings.
     static func inferredLevels(forModelID modelID: String) -> (supported: [ReasoningEffort], defaultLevel: ReasoningEffort?) {
         let lower = modelID.lowercased()
@@ -372,7 +384,160 @@ struct ResolvedAICredential: Sendable {
     let textModel: String
     let visionModel: String
     let reasoningEffort: ReasoningEffort?
+    let fastestReasoningEffort: ReasoningEffort?
     let extraHeaders: [String: String]
+
+    init(
+        channel: AIProviderChannel,
+        badgeLabel: String,
+        transport: Transport,
+        bearerToken: String,
+        textModel: String,
+        visionModel: String,
+        reasoningEffort: ReasoningEffort?,
+        fastestReasoningEffort: ReasoningEffort? = nil,
+        extraHeaders: [String: String]
+    ) {
+        self.channel = channel
+        self.badgeLabel = badgeLabel
+        self.transport = transport
+        self.bearerToken = bearerToken
+        self.textModel = textModel
+        self.visionModel = visionModel
+        self.reasoningEffort = reasoningEffort
+        self.fastestReasoningEffort = fastestReasoningEffort
+        self.extraHeaders = extraHeaders
+    }
+
+    nonisolated var transportHostKey: String {
+        switch transport {
+        case .openAIResponsesAPI:
+            return "api.openai.com"
+        case .openAIChatCompletions(let baseURL):
+            return URL(string: baseURL)?.host?.lowercased() ?? baseURL.lowercased()
+        }
+    }
+
+    nonisolated var cooldownKey: String {
+        "\(channel.rawValue)::\(transportHostKey)::\(badgeLabel)"
+    }
+}
+
+/// Thread-safe runtime cache of `(transportHost, model, effort)` combinations rejected by providers (HTTP 400),
+/// preventing repeated wasted round-trips on models that do not accept e.g. `reasoning: none`.
+nonisolated final class ReasoningEffortRejectionCache: @unchecked Sendable {
+    static let shared = ReasoningEffortRejectionCache()
+
+    private let lock = NSLock()
+    private var rejectedKeys: Set<String> = []
+
+    init() {}
+
+    private func makeKey(host: String, model: String, effort: ReasoningEffort) -> String {
+        "\(host.lowercased())::\(model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())::\(effort.rawValue)"
+    }
+
+    func markRejected(host: String, model: String, effort: ReasoningEffort) {
+        let key = makeKey(host: host, model: model, effort: effort)
+        lock.lock()
+        rejectedKeys.insert(key)
+        lock.unlock()
+    }
+
+    func isRejected(host: String, model: String, effort: ReasoningEffort) -> Bool {
+        let key = makeKey(host: host, model: model, effort: effort)
+        lock.lock()
+        defer { lock.unlock() }
+        return rejectedKeys.contains(key)
+    }
+
+    func reset() {
+        lock.lock()
+        rejectedKeys.removeAll()
+        lock.unlock()
+    }
+}
+
+/// Thread-safe 5-minute circuit breaker cooldown store for cloud AI channels returning 401/402/403/429
+/// or quota-exhaustion errors, preventing subsequent photo/menu calls from stalling on known-broken channels.
+nonisolated final class AIChannelCooldownStore: @unchecked Sendable {
+    static let shared = AIChannelCooldownStore()
+
+    private let lock = NSLock()
+    private var cooldownUntil: [String: Date] = [:]
+
+    init() {}
+
+    func markCooldown(
+        for credential: ResolvedAICredential,
+        duration: TimeInterval = 300,
+        now: Date = Date()
+    ) {
+        let key = credential.cooldownKey
+        lock.lock()
+        cooldownUntil[key] = now.addingTimeInterval(duration)
+        lock.unlock()
+    }
+
+    func isCoolingDown(_ credential: ResolvedAICredential, now: Date = Date()) -> Bool {
+        let key = credential.cooldownKey
+        lock.lock()
+        defer { lock.unlock() }
+        guard let expiry = cooldownUntil[key] else { return false }
+        if expiry <= now {
+            cooldownUntil.removeValue(forKey: key)
+            return false
+        }
+        return true
+    }
+
+    func clear(channel: AIProviderChannel) {
+        let prefix = "\(channel.rawValue)::"
+        lock.lock()
+        cooldownUntil = cooldownUntil.filter { !$0.key.hasPrefix(prefix) }
+        lock.unlock()
+    }
+
+    func clear(credential: ResolvedAICredential) {
+        let key = credential.cooldownKey
+        lock.lock()
+        cooldownUntil.removeValue(forKey: key)
+        lock.unlock()
+    }
+
+    func clearAll() {
+        lock.lock()
+        cooldownUntil.removeAll()
+        lock.unlock()
+    }
+
+    /// Moves cooling-down channels to the back while preserving healthy channels in original priority order.
+    func prioritize(_ credentials: [ResolvedAICredential], now: Date = Date()) -> [ResolvedAICredential] {
+        var healthy: [ResolvedAICredential] = []
+        var cooling: [ResolvedAICredential] = []
+        for cred in credentials {
+            if isCoolingDown(cred, now: now) {
+                cooling.append(cred)
+            } else {
+                healthy.append(cred)
+            }
+        }
+        return healthy + cooling
+    }
+
+    static func shouldTriggerCooldown(statusCode: Int?, errorMessage: String) -> Bool {
+        if let statusCode, [401, 402, 403, 429].contains(statusCode) {
+            return true
+        }
+        let lower = errorMessage.lowercased()
+        let signals = [
+            "401", "402", "403", "429",
+            "usage_limit", "rate_limit", "insufficient_quota", "quota",
+            "invalid_api_key", "unauthorized",
+            "额度", "上限", "密钥无效", "登录状态失效", "无权限",
+        ]
+        return signals.contains { lower.contains($0) }
+    }
 }
 
 enum AppleIntelligenceAvailability: Equatable, Sendable {

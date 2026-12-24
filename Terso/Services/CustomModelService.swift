@@ -250,12 +250,18 @@ nonisolated struct CustomModelService: Sendable {
                         )
                     }
 
-                    // Attempt with configured reasoning effort (if supported by model);
-                    // if a model rejects an effort value (HTTP 400), smoothly fall back so translation never breaks.
+                    // Attempt with configured reasoning effort (skipping any cached rejected levels);
+                    // if a model rejects an effort value (HTTP 400), cache the rejection and smoothly fall back.
+                    let hostKey = credential.transportHostKey
+                    let modelKey = credential.textModel
                     var effortsToTry: [ReasoningEffort?] = []
                     if let configured = credential.reasoningEffort {
-                        effortsToTry.append(configured)
-                        if let fallback = configured.fallbackWhenRejected, fallback != configured {
+                        if !ReasoningEffortRejectionCache.shared.isRejected(host: hostKey, model: modelKey, effort: configured) {
+                            effortsToTry.append(configured)
+                        }
+                        if let fallback = configured.fallbackWhenRejected,
+                           fallback != configured,
+                           !ReasoningEffortRejectionCache.shared.isRejected(host: hostKey, model: modelKey, effort: fallback) {
                             effortsToTry.append(fallback)
                         }
                     }
@@ -275,6 +281,13 @@ nonisolated struct CustomModelService: Sendable {
                             continuation.finish()
                             return
                         } catch RetryWithDifferentEffort.unsupported(let detail) {
+                            if let rejected = effort {
+                                ReasoningEffortRejectionCache.shared.markRejected(
+                                    host: hostKey,
+                                    model: modelKey,
+                                    effort: rejected
+                                )
+                            }
                             lastFailure = .customMessage(detail)
                             continue
                         }
@@ -411,6 +424,9 @@ nonisolated struct CustomModelService: Sendable {
             if parsed.isReasoningUnsupported, effortOverride != nil {
                 throw RetryWithDifferentEffort.unsupported(parsed.detail)
             }
+            if AIChannelCooldownStore.shouldTriggerCooldown(statusCode: http.statusCode, errorMessage: parsed.detail) {
+                AIChannelCooldownStore.shared.markCooldown(for: credential)
+            }
             throw TranslationFailure.customMessage(parsed.detail)
         }
 
@@ -451,6 +467,9 @@ nonisolated struct CustomModelService: Sendable {
             case .done:
                 break
             case .failure(let message):
+                if AIChannelCooldownStore.shouldTriggerCooldown(statusCode: nil, errorMessage: message) {
+                    AIChannelCooldownStore.shared.markCooldown(for: credential)
+                }
                 throw TranslationFailure.customMessage(message)
             case .ignore:
                 continue
@@ -469,6 +488,7 @@ nonisolated struct CustomModelService: Sendable {
 
     /// Real end-to-end connection test for ChatGPT OAuth, OpenRouter OAuth, or manual profiles.
     func testCredential(_ credential: ResolvedAICredential) async -> ConnectionTestResult {
+        AIChannelCooldownStore.shared.clear(credential: credential)
         let clock = ContinuousClock()
         let started = clock.now
         do {
@@ -529,7 +549,7 @@ nonisolated struct CustomModelService: Sendable {
         Output ONLY numbered lines in the exact format "1: <translation>" (same line count, concise so it fits printed text, no explanations, no markdown).
         """
 
-        // Force zero-reasoning fast mode for photo OCR batch translation regardless of chat reasoning setting.
+        // Use the model's actual fastest supported reasoning level directly (avoiding guaranteed HTTP 400 retries).
         let fastCredential = ResolvedAICredential(
             channel: credential.channel,
             badgeLabel: credential.badgeLabel,
@@ -537,7 +557,8 @@ nonisolated struct CustomModelService: Sendable {
             bearerToken: credential.bearerToken,
             textModel: credential.textModel,
             visionModel: credential.visionModel,
-            reasoningEffort: .none,
+            reasoningEffort: credential.fastestReasoningEffort,
+            fastestReasoningEffort: credential.fastestReasoningEffort,
             extraHeaders: credential.extraHeaders
         )
 

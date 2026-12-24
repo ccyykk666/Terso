@@ -1,9 +1,33 @@
 import AVFoundation
 import CoreGraphics
+import ImageIO
 import Speech
 import SwiftUI
 import UIKit
 import Vision
+
+extension UIImage {
+    /// Hardware-accelerated ImageIO downsampling that decodes an upright thumbnail directly
+    /// from compressed photo data (JPEG/HEIC) without decoding the full 12MP–48MP bitmap into RAM.
+    nonisolated static func tersoFastDownsampled(from data: Data, maxDimension: CGFloat = 1440) -> UIImage? {
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(1, Int(maxDimension.rounded())),
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage, scale: 1.0, orientation: .up)
+    }
+}
 
 @Observable
 @MainActor
@@ -321,6 +345,9 @@ nonisolated enum VisionOCRService {
         do {
             try handler.perform([request])
             let observations = Array((request.results ?? []).prefix(maxBlocks))
+            // Render the full photo ONCE into a compact <= 256px RGBA buffer so all 100+ OCR boxes
+            // sample perimeter background colors in O(1) memory reads (~3ms total instead of 100 CGContexts).
+            let sampler = SharedBackgroundSampler(cgImage: cgImage, maxDimension: 256)
             return observations.enumerated().compactMap { index, obs in
                 guard let candidate = obs.topCandidates(1).first else { return nil }
                 let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -332,7 +359,7 @@ nonisolated enum VisionOCRService {
                     width: bb.size.width,
                     height: bb.size.height
                 )
-                let (r, g, b, lightText) = sampleBackgroundColor(in: cgImage, normalizedTopLeftRect: topLeftRect)
+                let (r, g, b, lightText) = sampler?.sample(normalizedTopLeftRect: topLeftRect) ?? (0.95, 0.94, 0.91, false)
                 return CameraTextBlock(
                     id: "\(index)-\(text.prefix(12))",
                     sourceText: text,
@@ -349,80 +376,97 @@ nonisolated enum VisionOCRService {
         }
     }
 
-    /// Samples the perimeter border pixels around the recognized text box (avoiding bold ink inside the box)
-    /// and computes the interquartile mean by luminance so paper backgrounds stay uniform while dark banners stay dark.
-    private static func sampleBackgroundColor(
-        in cgImage: CGImage,
-        normalizedTopLeftRect rect: CGRect
-    ) -> (Double, Double, Double, Bool) {
-        let imgW = CGFloat(cgImage.width)
-        let imgH = CGFloat(cgImage.height)
-        let rawRect = CGRect(
-            x: rect.minX * imgW,
-            y: rect.minY * imgH,
-            width: rect.width * imgW,
-            height: rect.height * imgH
-        )
-        let expanded = rawRect.insetBy(dx: -3, dy: -3)
-        let clippedX = max(0, min(imgW - 2, expanded.minX))
-        let clippedY = max(0, min(imgH - 2, expanded.minY))
-        let sampleRect = CGRect(
-            x: clippedX,
-            y: clippedY,
-            width: max(2, min(imgW - clippedX, expanded.width)),
-            height: max(2, min(imgH - clippedY, expanded.height))
-        ).integral
+    /// Single-pass downscaled RGBA bitmap buffer enabling O(1) perimeter background sampling across all OCR blocks.
+    private struct SharedBackgroundSampler {
+        let width: Int
+        let height: Int
+        let pixels: [UInt8]
 
-        guard let cropped = cgImage.cropping(to: sampleRect) else {
-            return (0.95, 0.94, 0.91, false)
-        }
+        init?(cgImage: CGImage, maxDimension: CGFloat = 256) {
+            let srcW = CGFloat(cgImage.width)
+            let srcH = CGFloat(cgImage.height)
+            guard srcW > 0, srcH > 0 else { return nil }
+            let longest = max(srcW, srcH)
+            let scale = longest > maxDimension ? (maxDimension / longest) : 1.0
+            let w = max(8, Int((srcW * scale).rounded()))
+            let h = max(8, Int((srcH * scale).rounded()))
 
-        let gridW = 20
-        let gridH = 10
-        var pixels = [UInt8](repeating: 0, count: gridW * gridH * 4)
-        guard let context = CGContext(
-            data: &pixels,
-            width: gridW,
-            height: gridH,
-            bitsPerComponent: 8,
-            bytesPerRow: gridW * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return (0.95, 0.94, 0.91, false)
-        }
-        context.interpolationQuality = .low
-        context.draw(cropped, in: CGRect(x: 0, y: 0, width: gridW, height: gridH))
-
-        // Collect strictly perimeter border pixels (top, bottom, left, right edges) where paper/banner background lives.
-        var borderSamples: [(lum: Double, r: Double, g: Double, b: Double)] = []
-        borderSamples.reserveCapacity((gridW + gridH) * 2)
-        for y in 0..<gridH {
-            for x in 0..<gridW {
-                if y == 0 || y == gridH - 1 || x == 0 || x == gridW - 1 {
-                    let offset = (y * gridW + x) * 4
-                    let r = Double(pixels[offset]) / 255.0
-                    let g = Double(pixels[offset + 1]) / 255.0
-                    let b = Double(pixels[offset + 2]) / 255.0
-                    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                    borderSamples.append((lum, r, g, b))
-                }
+            var buffer = [UInt8](repeating: 0, count: w * h * 4)
+            guard let context = CGContext(
+                data: &buffer,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                return nil
             }
-        }
-        guard !borderSamples.isEmpty else {
-            return (0.95, 0.94, 0.91, false)
+            context.interpolationQuality = .low
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+            self.width = w
+            self.height = h
+            self.pixels = buffer
         }
 
-        borderSamples.sort { $0.lum < $1.lum }
-        // Interquartile mean (25%..75% by luminance) rejects stray ink strokes touching any edge.
-        let lo = borderSamples.count / 4
-        let hi = max(lo + 1, (borderSamples.count * 3) / 4)
-        let slice = borderSamples[lo..<hi]
-        let count = Double(slice.count)
-        let r = slice.reduce(0.0) { $0 + $1.r } / count
-        let g = slice.reduce(0.0) { $0 + $1.g } / count
-        let b = slice.reduce(0.0) { $0 + $1.b } / count
-        let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        return (r, g, b, luminance < 0.46)
+        func sample(normalizedTopLeftRect rect: CGRect) -> (Double, Double, Double, Bool) {
+            let minX = max(0, min(width - 1, Int(floor(rect.minX * CGFloat(width))) - 1))
+            let maxX = max(minX, min(width - 1, Int(ceil(rect.maxX * CGFloat(width))) + 1))
+            let minY = max(0, min(height - 1, Int(floor(rect.minY * CGFloat(height))) - 1))
+            let maxY = max(minY, min(height - 1, Int(ceil(rect.maxY * CGFloat(height))) + 1))
+
+            var borderSamples: [(lum: Double, r: Double, g: Double, b: Double)] = []
+            let spanX = max(1, maxX - minX)
+            let spanY = max(1, maxY - minY)
+            let stepX = max(1, spanX / 16)
+            let stepY = max(1, spanY / 8)
+            borderSamples.reserveCapacity(48)
+
+            func appendPixel(x: Int, y: Int) {
+                let offset = (y * width + x) * 4
+                let r = Double(pixels[offset]) / 255.0
+                let g = Double(pixels[offset + 1]) / 255.0
+                let b = Double(pixels[offset + 2]) / 255.0
+                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                borderSamples.append((lum, r, g, b))
+            }
+
+            // Top and bottom perimeter edges
+            var x = minX
+            while x <= maxX {
+                appendPixel(x: x, y: minY)
+                if maxY != minY {
+                    appendPixel(x: x, y: maxY)
+                }
+                x += stepX
+            }
+            // Left and right perimeter edges
+            var y = minY + stepY
+            while y < maxY {
+                appendPixel(x: minX, y: y)
+                if maxX != minX {
+                    appendPixel(x: maxX, y: y)
+                }
+                y += stepY
+            }
+
+            guard !borderSamples.isEmpty else {
+                return (0.95, 0.94, 0.91, false)
+            }
+
+            borderSamples.sort { $0.lum < $1.lum }
+            // Interquartile mean (25%..75% by luminance) rejects stray ink strokes touching any edge.
+            let lo = borderSamples.count / 4
+            let hi = max(lo + 1, (borderSamples.count * 3) / 4)
+            let slice = borderSamples[lo..<hi]
+            let count = Double(slice.count)
+            let r = slice.reduce(0.0) { $0 + $1.r } / count
+            let g = slice.reduce(0.0) { $0 + $1.g } / count
+            let b = slice.reduce(0.0) { $0 + $1.b } / count
+            let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            return (r, g, b, luminance < 0.46)
+        }
     }
 }

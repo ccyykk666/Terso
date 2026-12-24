@@ -77,8 +77,74 @@ private struct DownloadPackTriggerView: View {
     }
 }
 
+/// Thread-safe cache for `LanguageAvailability` status queries and installed `TranslationSession` instances,
+/// eliminating redundant per-frame availability IPC and session cold-start overhead in live camera & home drafts.
+nonisolated final class LocalTranslationRuntimeCache: @unchecked Sendable {
+    static let shared = LocalTranslationRuntimeCache()
+
+    private let lock = NSLock()
+    private var availabilityCache: [String: LanguageAvailability.Status] = [:]
+    private var sessionCache: [String: TranslationSession] = [:]
+
+    private init() {}
+
+    private func pairKey(source: Locale.Language, target: Locale.Language) -> String {
+        "\(source.minimalIdentifier.lowercased())->\(target.minimalIdentifier.lowercased())"
+    }
+
+    private func readCachedStatus(forKey key: String) -> LanguageAvailability.Status? {
+        lock.lock()
+        defer { lock.unlock() }
+        return availabilityCache[key]
+    }
+
+    private func writeCachedStatus(_ status: LanguageAvailability.Status, forKey key: String) {
+        lock.lock()
+        availabilityCache[key] = status
+        lock.unlock()
+    }
+
+    func status(from source: Locale.Language, to target: Locale.Language) async -> LanguageAvailability.Status {
+        let key = pairKey(source: source, target: target)
+        if let cached = readCachedStatus(forKey: key) {
+            return cached
+        }
+        let fresh = await LanguageAvailability().status(from: source, to: target)
+        writeCachedStatus(fresh, forKey: key)
+        return fresh
+    }
+
+    func invalidate(from source: Locale.Language, to target: Locale.Language) {
+        let key = pairKey(source: source, target: target)
+        lock.lock()
+        availabilityCache.removeValue(forKey: key)
+        sessionCache.removeValue(forKey: key)
+        lock.unlock()
+    }
+
+    func installedSession(source: Locale.Language, target: Locale.Language) -> TranslationSession {
+        let key = pairKey(source: source, target: target)
+        lock.lock()
+        if let existing = sessionCache[key] {
+            lock.unlock()
+            return existing
+        }
+        lock.unlock()
+
+        let created = TranslationSession(installedSource: source, target: target)
+        lock.lock()
+        if let race = sessionCache[key] {
+            lock.unlock()
+            return race
+        }
+        sessionCache[key] = created
+        lock.unlock()
+        return created
+    }
+}
+
 /// High-speed on-device Apple Translation engine:
-/// - Installed offline packs execute directly via zero-UI `TranslationSession(installedSource:target:)`
+/// - Installed offline packs execute directly via cached zero-UI `TranslationSession(installedSource:target:)`
 ///   with parallel `withTaskGroup` across detected scripts (< 100ms latency, zero SwiftUI overhead).
 /// - Missing packs skip in 0ms and expose a dedicated interactive download sheet trigger (`prepareTranslation()`).
 @MainActor
@@ -117,7 +183,8 @@ final class LocalTranslationBridge {
 
         Task { @MainActor [weak self, weak targetParent] in
             guard let self else { return }
-            let status = await LanguageAvailability().status(from: canonicalSource, to: targetLocale)
+            LocalTranslationRuntimeCache.shared.invalidate(from: canonicalSource, to: targetLocale)
+            let status = await LocalTranslationRuntimeCache.shared.status(from: canonicalSource, to: targetLocale)
             switch status {
             case .installed:
                 completion(.installed)
@@ -133,6 +200,7 @@ final class LocalTranslationBridge {
                     source: canonicalSource,
                     target: targetLocale
                 ) { [weak self] outcome in
+                    LocalTranslationRuntimeCache.shared.invalidate(from: canonicalSource, to: targetLocale)
                     self?.tearDownDownloadHost()
                     completion(outcome)
                 }
@@ -232,7 +300,7 @@ final class LocalTranslationBridge {
         var translatedCount = 0
         var anyMissingPack = false
         let targetLocale = target.localeLanguage ?? Locale.Language(identifier: target.code)
-        let availability = LanguageAvailability()
+        let cache = LocalTranslationRuntimeCache.shared
 
         if !source.isAutoDetect {
             let translatableIndices = texts.indices.filter { Self.shouldTranslate(texts[$0]) }
@@ -240,7 +308,7 @@ final class LocalTranslationBridge {
                 return LocalBatchTranslationResult(texts: output, translatedCount: 0, missingLanguagePack: false)
             }
             let srcLang = Self.canonicalLocaleLanguage(source.localeLanguage ?? Locale.Language(identifier: source.code))
-            let status = await availability.status(from: srcLang, to: targetLocale)
+            let status = await cache.status(from: srcLang, to: targetLocale)
             guard status == .installed else {
                 return LocalBatchTranslationResult(
                     texts: output,
@@ -309,7 +377,7 @@ final class LocalTranslationBridge {
         var missingDownloadableLanguage: Locale.Language?
 
         for group in orderedGroups {
-            let status = await availability.status(from: group.language, to: targetLocale)
+            let status = await cache.status(from: group.language, to: targetLocale)
             if status == .installed {
                 installedGroups.append(group)
             } else {
@@ -375,7 +443,7 @@ final class LocalTranslationBridge {
 
         // Fast second pass for lines misclassified into a minor group when dominant language pack IS installed.
         if let dominantLang = fallbackDetected.map(Self.canonicalLocaleLanguage), !unchangedAfterFirstPass.isEmpty {
-            let dominantStatus = await availability.status(from: dominantLang, to: targetLocale)
+            let dominantStatus = await cache.status(from: dominantLang, to: targetLocale)
             if dominantStatus == .installed {
                 let uniqueRetry = Array(Set(unchangedAfterFirstPass)).sorted()
                 let retryTexts = uniqueRetry.map { Self.normalizeAllCapsForTranslation(texts[$0], language: dominantLang) }
@@ -404,14 +472,38 @@ final class LocalTranslationBridge {
         )
     }
 
-    /// Direct zero-UI Apple on-device batch translation for already-installed packs.
+    /// Zero-UI single-string fast path using cached availability & `TranslationSession` for instant home draft previews.
+    nonisolated static func fastInstalledTranslate(
+        text: String,
+        source: TranslationLanguage,
+        target: TranslationLanguage
+    ) async -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let targetLocale = target.localeLanguage ?? Locale.Language(identifier: target.code)
+        let resolvedSource: Locale.Language?
+        if !source.isAutoDetect {
+            resolvedSource = canonicalLocaleLanguage(source.localeLanguage ?? Locale.Language(identifier: source.code))
+        } else {
+            resolvedSource = detectLocaleLanguage(for: trimmed, excluding: target)
+        }
+        guard let srcLang = resolvedSource else { return nil }
+        let status = await LocalTranslationRuntimeCache.shared.status(from: srcLang, to: targetLocale)
+        guard status == .installed else { return nil }
+        let session = LocalTranslationRuntimeCache.shared.installedSession(source: srcLang, target: targetLocale)
+        guard let response = try? await session.translate(trimmed) else { return nil }
+        let out = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return out.isEmpty ? nil : out
+    }
+
+    /// Direct zero-UI Apple on-device batch translation reusing cached `TranslationSession` for already-installed packs.
     private nonisolated static func translateInstalledBatch(
         _ texts: [String],
         source: Locale.Language,
         target: Locale.Language
     ) async -> [String]? {
         guard !texts.isEmpty else { return [] }
-        let session = TranslationSession(installedSource: source, target: target)
+        let session = LocalTranslationRuntimeCache.shared.installedSession(source: source, target: target)
         do {
             let requests = texts.enumerated().map { index, text in
                 TranslationSession.Request(sourceText: text, clientIdentifier: "\(index)")
