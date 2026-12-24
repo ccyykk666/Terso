@@ -122,21 +122,16 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
         appState.refreshExchangeRatesIfNeeded()
     }
 
-    private func tabIcon(_ named: String, fallbackSystemName: String) -> UIImage? {
-        if let custom = UIImage(named: named) {
-            return custom.withRenderingMode(.alwaysTemplate)
-        }
-        return UIImage(systemName: fallbackSystemName)
-    }
-
     private func setupTabs() {
+        let translateSymbol = UIImage(systemName: "translate") != nil ? "translate" : "character.bubble"
+
         let translateVC = TranslateViewController(appState: appState)
         let translateNav = UINavigationController(rootViewController: translateVC)
         translateNav.navigationBar.prefersLargeTitles = true
         let translateItem = UITabBarItem(
             title: "翻译",
-            image: tabIcon("TabTranslate", fallbackSystemName: "character.bubble"),
-            selectedImage: tabIcon("TabTranslateSelected", fallbackSystemName: "character.bubble")
+            image: UIImage(systemName: translateSymbol),
+            selectedImage: UIImage(systemName: translateSymbol)
         )
         translateItem.tag = TersoTab.translate.rawValue
         translateNav.tabBarItem = translateItem
@@ -146,8 +141,8 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
         cameraNav.setNavigationBarHidden(true, animated: false)
         let cameraItem = UITabBarItem(
             title: "相机",
-            image: tabIcon("TabCamera", fallbackSystemName: "camera"),
-            selectedImage: tabIcon("TabCameraSelected", fallbackSystemName: "camera")
+            image: UIImage(systemName: "text.viewfinder"),
+            selectedImage: UIImage(systemName: "text.viewfinder")
         )
         cameraItem.tag = TersoTab.camera.rawValue
         cameraNav.tabBarItem = cameraItem
@@ -157,8 +152,8 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
         conversationNav.navigationBar.prefersLargeTitles = false
         let convItem = UITabBarItem(
             title: "对话",
-            image: tabIcon("TabConversation", fallbackSystemName: "bubble.left.and.bubble.right"),
-            selectedImage: tabIcon("TabConversationSelected", fallbackSystemName: "bubble.left.and.bubble.right")
+            image: UIImage(systemName: "bubble.left.and.bubble.right"),
+            selectedImage: UIImage(systemName: "bubble.left.and.bubble.right.fill")
         )
         convItem.tag = TersoTab.conversation.rawValue
         conversationNav.tabBarItem = convItem
@@ -168,8 +163,8 @@ final class MainTabBarController: UITabBarController, UITabBarControllerDelegate
         historyNav.navigationBar.prefersLargeTitles = true
         let historyItem = UITabBarItem(
             title: "历史",
-            image: tabIcon("TabHistory", fallbackSystemName: "clock.arrow.trianglehead.counterclockwise.rotate.90"),
-            selectedImage: tabIcon("TabHistorySelected", fallbackSystemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+            image: UIImage(systemName: "clock"),
+            selectedImage: UIImage(systemName: "clock.fill")
         )
         historyItem.tag = TersoTab.history.rawValue
         historyNav.tabBarItem = historyItem
