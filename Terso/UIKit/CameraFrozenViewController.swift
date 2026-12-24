@@ -50,6 +50,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     private var isSheetPresented = false
     private var isShowingOriginalToggle = false
     private var isLongPressingOriginal = false
+    private var missingDownloadLanguage: Locale.Language?
     private let localTranslationBridge = LocalTranslationBridge()
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
@@ -314,11 +315,11 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         missingCfg.cornerStyle = .capsule
         missingCfg.image = UIImage(systemName: "arrow.down.circle")
         missingCfg.imagePadding = 6
-        missingCfg.title = "缺少离线语言包，前往下载"
-        missingCfg.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14)
+        missingCfg.title = "下载离线语言包"
+        missingCfg.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 14, bottom: 7, trailing: 14)
         missingCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var out = incoming
-            out.font = .systemFont(ofSize: 13, weight: .medium)
+            out.font = .systemFont(ofSize: 13, weight: .semibold)
             return out
         }
         missingPackButton.configuration = missingCfg
@@ -333,12 +334,16 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             bottomActionBar.heightAnchor.constraint(equalToConstant: 50),
 
             missingPackButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            missingPackButton.bottomAnchor.constraint(equalTo: bottomActionBar.topAnchor, constant: -10),
+            missingPackButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
         ])
     }
 
     @objc private func openLanguagePackSettings() {
-        appState.openSystemSettings()
+        if let lang = missingDownloadLanguage {
+            localTranslationBridge.triggerLanguagePackDownload(source: lang, target: targetLanguage)
+        } else {
+            appState.openSystemSettings()
+        }
     }
 
     private func makeNativeGlassCircleConfig(symbol: String) -> UIButton.Configuration {
@@ -418,35 +423,77 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             self.sheetVC?.updateOCRBlocks(resolved)
             self.renderOCROverlays()
 
-            // When an offline language pack is missing or unsupported (e.g. Vietnamese on iOS),
-            // automatically translate remaining untranslated OCR lines via on-device Apple Intelligence
-            // so in-place photo translation still works seamlessly without leaving raw foreign text.
-            let remainingIndices = resolved.indices.filter { idx in
-                let src = resolved[idx].sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
-                let dst = resolved[idx].translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
-                return LocalTranslationBridge.shouldTranslate(src)
-                    && (dst.isEmpty || dst.caseInsensitiveCompare(src) == .orderedSame)
+            self.missingDownloadLanguage = batchResult.missingSourceLanguage
+            self.missingPackButton.isHidden = (batchResult.missingSourceLanguage == nil)
+
+            func collectUntranslatedIndices() -> [Int] {
+                resolved.indices.filter { idx in
+                    let src = resolved[idx].sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let dst = resolved[idx].translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return LocalTranslationBridge.shouldTranslate(src)
+                        && (dst.isEmpty || dst.caseInsensitiveCompare(src) == .orderedSame)
+                }
             }
+
+            var remainingIndices = collectUntranslatedIndices()
             guard !remainingIndices.isEmpty else { return }
 
-            let model = SystemLanguageModel.default
-            if case .available = model.availability {
-                let chunkSize = 14
-                for start in stride(from: 0, to: remainingIndices.count, by: chunkSize) {
-                    if Task.isCancelled { return }
-                    let chunkIndices = Array(remainingIndices[start ..< min(start + chunkSize, remainingIndices.count)])
-                    let translatedMap = await Self.translateChunkWithAppleIntelligence(
-                        blocks: resolved,
-                        indices: chunkIndices,
-                        target: self.targetLanguage
-                    )
-                    guard !translatedMap.isEmpty, !Task.isCancelled else { continue }
-                    for (blockIdx, text) in translatedMap {
-                        resolved[blockIdx].translatedText = text
+            // Fast Path A: Single-shot Cloud AI batch translation when configured & ordered ahead of Apple Intelligence.
+            let cloudIndex = self.appState.engineOrder.firstIndex(of: .customModel) ?? 0
+            let appleIndex = self.appState.engineOrder.firstIndex(of: .appleIntelligence) ?? 1
+            let tryCloudFirst = cloudIndex <= appleIndex
+
+            if tryCloudFirst {
+                let credentials = await self.appState.resolveOrderedAICredentials()
+                if !credentials.isEmpty {
+                    let normalizedInputs = remainingIndices.map {
+                        LocalTranslationBridge.normalizeAllCapsForTranslation(resolved[$0].sourceText, language: batchResult.missingSourceLanguage)
                     }
-                    self.ocrBlocks = resolved
-                    self.sheetVC?.updateOCRBlocks(resolved)
-                    self.renderOCROverlays()
+                    for credential in credentials {
+                        if Task.isCancelled { return }
+                        if let batchMap = try? await self.appState.customModelService.translateNumberedBatch(
+                            lines: normalizedInputs,
+                            target: self.targetLanguage,
+                            credential: credential
+                        ), !batchMap.isEmpty {
+                            for (offset, text) in batchMap where remainingIndices.indices.contains(offset) {
+                                resolved[remainingIndices[offset]].translatedText = text
+                            }
+                            self.ocrBlocks = resolved
+                            self.sheetVC?.updateOCRBlocks(resolved)
+                            self.renderOCROverlays()
+                            remainingIndices = collectUntranslatedIndices()
+                            if remainingIndices.isEmpty { return }
+                            break
+                        }
+                    }
+                }
+            }
+
+            // Fast Path B: Reliable on-device Apple Intelligence in compact chunks (8 lines) + automatic retry on missed lines.
+            let model = SystemLanguageModel.default
+            if case .available = model.availability, !remainingIndices.isEmpty {
+                let chunkSize = 8
+                for pass in 0..<2 {
+                    let toTranslate = (pass == 0) ? remainingIndices : collectUntranslatedIndices()
+                    if toTranslate.isEmpty { break }
+                    for start in stride(from: 0, to: toTranslate.count, by: chunkSize) {
+                        if Task.isCancelled { return }
+                        let chunkIndices = Array(toTranslate[start ..< min(start + chunkSize, toTranslate.count)])
+                        let translatedMap = await Self.translateChunkWithAppleIntelligence(
+                            blocks: resolved,
+                            indices: chunkIndices,
+                            hintLanguage: batchResult.missingSourceLanguage,
+                            target: self.targetLanguage
+                        )
+                        guard !translatedMap.isEmpty, !Task.isCancelled else { continue }
+                        for (blockIdx, text) in translatedMap {
+                            resolved[blockIdx].translatedText = text
+                        }
+                        self.ocrBlocks = resolved
+                        self.sheetVC?.updateOCRBlocks(resolved)
+                        self.renderOCROverlays()
+                    }
                 }
             }
 
@@ -457,24 +504,29 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                     && !dst.isEmpty
                     && dst.caseInsensitiveCompare(src) != .orderedSame
             }.count
-            self.missingPackButton.isHidden = !(batchResult.missingLanguagePack && finalTranslatedCount == 0)
+            if batchResult.missingSourceLanguage == nil && batchResult.missingLanguagePack && finalTranslatedCount == 0 {
+                self.missingPackButton.isHidden = false
+            }
         }
     }
 
     private nonisolated static func translateChunkWithAppleIntelligence(
         blocks: [CameraTextBlock],
         indices: [Int],
+        hintLanguage: Locale.Language?,
         target: TranslationLanguage
     ) async -> [Int: String] {
-        let numberedInput = indices.enumerated().map { offset, blockIdx in
-            "\(offset + 1): \(blocks[blockIdx].sourceText.trimmingCharacters(in: .whitespacesAndNewlines))"
+        let normalizedOriginals = indices.map {
+            LocalTranslationBridge.normalizeAllCapsForTranslation(blocks[$0].sourceText, language: hintLanguage)
+        }
+        let numberedInput = normalizedOriginals.enumerated().map { offset, text in
+            "\(offset + 1): \(text)"
         }.joined(separator: "\n")
 
         let instructions = """
-        You are a concise translator for photo/menu text overlays.
-        Translate every numbered line naturally into \(target.displayName) (\(target.englishName)).
-        Output ONLY numbered lines in the exact format "1: <translation>" (one per input line, no explanations, no markdown).
-        Keep each translation short and accurate so it fits neatly over the original printed text.
+        Translate every numbered line naturally and concisely into \(target.displayName) (\(target.englishName)).
+        Output ONLY numbered lines in the exact format "1: <translation>" (exact same count, no explanations, no markdown).
+        Keep menu/sign translations brief and accurate.
         """
 
         do {
@@ -485,20 +537,16 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                 try Task.checkCancellation()
                 latest = snapshot.content
             }
+            let parsedByOffset = CustomModelService.parseNumberedBatchOutput(
+                latest,
+                expectedCount: indices.count,
+                originalLines: normalizedOriginals
+            )
             var mapped: [Int: String] = [:]
-            for rawLine in latest.components(separatedBy: .newlines) {
-                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !line.isEmpty else { continue }
-                let separators: [Character] = [":", "：", ".", ")"]
-                guard let sepIndex = line.firstIndex(where: { separators.contains($0) }) else { continue }
-                let numStr = String(line[..<sepIndex]).trimmingCharacters(in: .whitespaces)
-                guard let num = Int(numStr), num >= 1, num <= indices.count else { continue }
-                let translated = String(line[line.index(after: sepIndex)...])
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !translated.isEmpty else { continue }
-                let blockIdx = indices[num - 1]
-                if translated.caseInsensitiveCompare(blocks[blockIdx].sourceText) != .orderedSame {
-                    mapped[blockIdx] = translated
+            for (offset, text) in parsedByOffset where indices.indices.contains(offset) {
+                let blockIdx = indices[offset]
+                if text.caseInsensitiveCompare(blocks[blockIdx].sourceText) != .orderedSame {
+                    mapped[blockIdx] = text
                 }
             }
             return mapped
