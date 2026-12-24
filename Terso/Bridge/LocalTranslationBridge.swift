@@ -188,7 +188,7 @@ final class LocalTranslationBridge {
             guard !translatableIndices.isEmpty else {
                 return LocalBatchTranslationResult(texts: output, translatedCount: 0, missingLanguagePack: false)
             }
-            let batchTexts = translatableIndices.map { texts[$0] }
+            let batchTexts = translatableIndices.map { Self.normalizeAllCapsForTranslation(texts[$0], language: source.localeLanguage) }
             let (results, missing) = await model.runBatch(
                 texts: batchTexts,
                 source: source.localeLanguage,
@@ -198,8 +198,9 @@ final class LocalTranslationBridge {
             if let results, results.count == translatableIndices.count {
                 for (offset, idx) in translatableIndices.enumerated() {
                     let translated = results[offset]
-                    output[idx] = translated
-                    if translated != texts[idx] {
+                    if translated.caseInsensitiveCompare(texts[idx]) != .orderedSame,
+                       translated.caseInsensitiveCompare(batchTexts[offset]) != .orderedSame {
+                        output[idx] = translated
                         translatedCount += 1
                     }
                 }
@@ -213,19 +214,31 @@ final class LocalTranslationBridge {
             )
         }
 
-        // Auto-detect mode: detect each line's language with NLLanguageRecognizer so mixed-language
-        // menus (e.g. English + Vietnamese) translate cleanly per language group instead of failing
-        // Apple's single-language auto-identification.
-        let joinedSample = texts.filter { Self.shouldTranslate($0) }.joined(separator: "\n")
-        let fallbackDetected = Self.detectLocaleLanguage(for: joinedSample, excluding: target)
+        // Auto-detect mode: detect each line's language with Vietnamese diacritic + lowercased NLLanguageRecognizer
+        // so ALL-CAPS menus (e.g. "PHỞ TÁI", "CHÉN GÂN") group cleanly instead of misclassifying as random languages.
+        let translatableLines = texts.filter { Self.shouldTranslate($0) }
+        let vietnameseLineCount = translatableLines.filter { Self.containsVietnameseDiacritics($0) }.count
+        let joinedSample = translatableLines.joined(separator: "\n")
+        let fallbackDetected: Locale.Language? = {
+            if vietnameseLineCount >= 2, !target.code.lowercased().hasPrefix("vi") {
+                return Locale.Language(identifier: "vi")
+            }
+            return Self.detectLocaleLanguage(for: joinedSample, excluding: target)
+        }()
 
         var groups: [String: (language: Locale.Language, indices: [Int])] = [:]
         for index in texts.indices {
             let line = texts[index]
             guard Self.shouldTranslate(line) else { continue }
-            guard let detected = Self.detectLocaleLanguage(for: line, excluding: target) ?? fallbackDetected else {
-                continue
+            let detected: Locale.Language?
+            if Self.containsVietnameseDiacritics(line), !target.code.lowercased().hasPrefix("vi") {
+                detected = Locale.Language(identifier: "vi")
+            } else if vietnameseLineCount >= 3, line.count <= 18, !Self.isLikelyCommonEnglishWord(line) {
+                detected = Locale.Language(identifier: "vi")
+            } else {
+                detected = Self.detectLocaleLanguage(for: line, excluding: target) ?? fallbackDetected
             }
+            guard let detected else { continue }
             let key = detected.minimalIdentifier
             if var existing = groups[key] {
                 existing.indices.append(index)
@@ -240,24 +253,62 @@ final class LocalTranslationBridge {
             .sorted { $0.indices.count > $1.indices.count }
             .prefix(6)
 
+        let availability = LanguageAvailability()
+        var unchangedAfterFirstPass: [Int] = []
         for group in orderedGroups {
-            let batchTexts = group.indices.map { texts[$0] }
+            let status = await availability.status(from: group.language, to: targetLocale)
+            if status == .unsupported {
+                anyMissingPack = true
+                unchangedAfterFirstPass.append(contentsOf: group.indices)
+                continue
+            }
+            let effectiveTimeout = (status == .installed) ? timeoutPerGroupSeconds : min(timeoutPerGroupSeconds, 2.0)
+            let batchTexts = group.indices.map { Self.normalizeAllCapsForTranslation(texts[$0], language: group.language) }
             let (results, missing) = await model.runBatch(
                 texts: batchTexts,
                 source: group.language,
                 target: targetLocale,
-                timeoutSeconds: timeoutPerGroupSeconds
+                timeoutSeconds: effectiveTimeout
             )
             if let results, results.count == group.indices.count {
                 for (offset, idx) in group.indices.enumerated() {
                     let translated = results[offset]
-                    output[idx] = translated
-                    if translated != texts[idx] {
+                    if translated.caseInsensitiveCompare(texts[idx]) != .orderedSame,
+                       translated.caseInsensitiveCompare(batchTexts[offset]) != .orderedSame {
+                        output[idx] = translated
                         translatedCount += 1
+                    } else {
+                        unchangedAfterFirstPass.append(idx)
                     }
                 }
-            } else if missing {
-                anyMissingPack = true
+            } else {
+                if missing { anyMissingPack = true }
+                unchangedAfterFirstPass.append(contentsOf: group.indices)
+            }
+        }
+
+        // Second pass: retry any lines returned unchanged using the page's dominant language (e.g. ALL-CAPS short dishes).
+        if let dominantLang = fallbackDetected, !unchangedAfterFirstPass.isEmpty {
+            let dominantStatus = await availability.status(from: dominantLang, to: targetLocale)
+            if dominantStatus != .unsupported {
+                let uniqueRetry = Array(Set(unchangedAfterFirstPass)).sorted()
+                let retryTexts = uniqueRetry.map { Self.normalizeAllCapsForTranslation(texts[$0], language: dominantLang) }
+                let (results, _) = await model.runBatch(
+                    texts: retryTexts,
+                    source: dominantLang,
+                    target: targetLocale,
+                    timeoutSeconds: min(timeoutPerGroupSeconds, 3.0)
+                )
+                if let results, results.count == uniqueRetry.count {
+                    for (offset, idx) in uniqueRetry.enumerated() {
+                        let translated = results[offset]
+                        if translated.caseInsensitiveCompare(texts[idx]) != .orderedSame,
+                           translated.caseInsensitiveCompare(retryTexts[offset]) != .orderedSame {
+                            output[idx] = translated
+                            translatedCount += 1
+                        }
+                    }
+                }
             }
         }
 
@@ -268,11 +319,30 @@ final class LocalTranslationBridge {
         )
     }
 
-    private static func shouldTranslate(_ text: String) -> Bool {
+    /// Converts ALL-CAPS Latin/Vietnamese lines (e.g. "PHỞ TÁI", "MÓN CHÍNH") to localized lowercase
+    /// before translation so Apple's Translation engine does not treat them as acronyms/proper nouns.
+    static func normalizeAllCapsForTranslation(_ text: String, language: Locale.Language?) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+        var upperCount = 0
+        var lowerCount = 0
+        for scalar in trimmed.unicodeScalars where CharacterSet.letters.contains(scalar) {
+            if CharacterSet.uppercaseLetters.contains(scalar) {
+                upperCount += 1
+            } else if CharacterSet.lowercaseLetters.contains(scalar) {
+                lowerCount += 1
+            }
+        }
+        guard upperCount >= 3 && lowerCount == 0 else { return trimmed }
+        let locale = language.map { Locale(identifier: $0.minimalIdentifier) } ?? Locale(identifier: "en_US")
+        return trimmed.lowercased(with: locale)
+    }
+
+    static func shouldTranslate(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else { return false }
 
-        // Skip pure prices & currency codes (e.g. "40.000VND", "50.000 - 60.000 VND", "$12.50", "¥1,280")
+        // Skip pure prices & currency codes (e.g. "40.000VND", "50.000 - 60.000 VND", "50K", "$12.50", "¥1,280")
         // so numbers stay crisp in place instead of expanding into "40,000 越南盾" and overlapping columns.
         let strippedPrice = trimmed.replacingOccurrences(
             of: #"(?i)\b(vnd|usd|jpy|krw|thb|eur|cny|rmb|hkd|twd|sgd|aud|cad|gbp|chf|php|myr|idr|nt|k|đ|d)\b"#,
@@ -288,15 +358,32 @@ final class LocalTranslationBridge {
         return letters.count >= 2
     }
 
+    private static let vietnameseExclusiveChars = CharacterSet(
+        charactersIn: "đĐăĂơƠưƯấầẩẫậẤẦẨẪẬắằẳẵặẮẰẲẴẶếềểễệẾỀỂỄỆốồổỗộỐỒỔỖỘớờởỡợỚỜỞỠỢứừửữựỨỪỬỮỰảạẢẠẻẽẹẺẼẸỉĩịỈĨỊỏọỎỌủũụỦŨỤỷỹỵỶỸỴ"
+    )
+
+    private static func containsVietnameseDiacritics(_ text: String) -> Bool {
+        text.unicodeScalars.contains { vietnameseExclusiveChars.contains($0) }
+    }
+
+    private static func isLikelyCommonEnglishWord(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let common: Set<String> = ["menu", "since", "open", "close", "hot", "cold", "ice", "tea", "coffee", "soup", "rice", "noodle", "beef", "chicken", "pork", "drinks", "food"]
+        return common.contains(lower)
+    }
+
     private static func detectLocaleLanguage(for text: String, excluding target: TranslationLanguage) -> Locale.Language? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        let targetPrefix = target.code.split(separator: "-").first.map(String.init)?.lowercased()
+        if containsVietnameseDiacritics(trimmed) {
+            return targetPrefix == "vi" ? nil : Locale.Language(identifier: "vi")
+        }
         let recognizer = NLLanguageRecognizer()
-        recognizer.processString(trimmed)
+        recognizer.processString(trimmed.lowercased())
         guard let dominant = recognizer.dominantLanguage, dominant != .undetermined else {
             return nil
         }
-        let targetPrefix = target.code.split(separator: "-").first.map(String.init)?.lowercased()
         let detectedCode = dominant.rawValue
         let detectedPrefix = detectedCode.split(separator: "-").first.map(String.init)?.lowercased()
         if let targetPrefix, let detectedPrefix, targetPrefix == detectedPrefix {

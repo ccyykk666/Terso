@@ -1,3 +1,4 @@
+import FoundationModels
 import NaturalLanguage
 import SwiftUI
 import UIKit
@@ -42,6 +43,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     private let bottomActionBar = UIStackView()
     private let compareButton = UIButton(type: .system)
     private let analyzeFloatingButton = UIButton(type: .system)
+    private let missingPackButton = UIButton(type: .system)
 
     private var ocrBlocks: [CameraTextBlock] = []
     private var sheetVC: MenuAnalysisSheetViewController?
@@ -308,11 +310,35 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         bottomActionBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(bottomActionBar)
 
+        var missingCfg = UIButton.Configuration.glass()
+        missingCfg.cornerStyle = .capsule
+        missingCfg.image = UIImage(systemName: "arrow.down.circle")
+        missingCfg.imagePadding = 6
+        missingCfg.title = "缺少离线语言包，前往下载"
+        missingCfg.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14)
+        missingCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 13, weight: .medium)
+            return out
+        }
+        missingPackButton.configuration = missingCfg
+        missingPackButton.isHidden = true
+        missingPackButton.addTarget(self, action: #selector(openLanguagePackSettings), for: .touchUpInside)
+        missingPackButton.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(missingPackButton)
+
         NSLayoutConstraint.activate([
             bottomActionBar.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             bottomActionBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20),
             bottomActionBar.heightAnchor.constraint(equalToConstant: 50),
+
+            missingPackButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            missingPackButton.bottomAnchor.constraint(equalTo: bottomActionBar.topAnchor, constant: -10),
         ])
+    }
+
+    @objc private func openLanguagePackSettings() {
+        appState.openSystemSettings()
     }
 
     private func makeNativeGlassCircleConfig(symbol: String) -> UIButton.Configuration {
@@ -391,6 +417,93 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             self.ocrBlocks = resolved
             self.sheetVC?.updateOCRBlocks(resolved)
             self.renderOCROverlays()
+
+            // When an offline language pack is missing or unsupported (e.g. Vietnamese on iOS),
+            // automatically translate remaining untranslated OCR lines via on-device Apple Intelligence
+            // so in-place photo translation still works seamlessly without leaving raw foreign text.
+            let remainingIndices = resolved.indices.filter { idx in
+                let src = resolved[idx].sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let dst = resolved[idx].translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                return LocalTranslationBridge.shouldTranslate(src)
+                    && (dst.isEmpty || dst.caseInsensitiveCompare(src) == .orderedSame)
+            }
+            guard !remainingIndices.isEmpty else { return }
+
+            let model = SystemLanguageModel.default
+            if case .available = model.availability {
+                let chunkSize = 14
+                for start in stride(from: 0, to: remainingIndices.count, by: chunkSize) {
+                    if Task.isCancelled { return }
+                    let chunkIndices = Array(remainingIndices[start ..< min(start + chunkSize, remainingIndices.count)])
+                    let translatedMap = await Self.translateChunkWithAppleIntelligence(
+                        blocks: resolved,
+                        indices: chunkIndices,
+                        target: self.targetLanguage
+                    )
+                    guard !translatedMap.isEmpty, !Task.isCancelled else { continue }
+                    for (blockIdx, text) in translatedMap {
+                        resolved[blockIdx].translatedText = text
+                    }
+                    self.ocrBlocks = resolved
+                    self.sheetVC?.updateOCRBlocks(resolved)
+                    self.renderOCROverlays()
+                }
+            }
+
+            let finalTranslatedCount = resolved.filter { block in
+                let src = block.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let dst = block.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                return LocalTranslationBridge.shouldTranslate(src)
+                    && !dst.isEmpty
+                    && dst.caseInsensitiveCompare(src) != .orderedSame
+            }.count
+            self.missingPackButton.isHidden = !(batchResult.missingLanguagePack && finalTranslatedCount == 0)
+        }
+    }
+
+    private nonisolated static func translateChunkWithAppleIntelligence(
+        blocks: [CameraTextBlock],
+        indices: [Int],
+        target: TranslationLanguage
+    ) async -> [Int: String] {
+        let numberedInput = indices.enumerated().map { offset, blockIdx in
+            "\(offset + 1): \(blocks[blockIdx].sourceText.trimmingCharacters(in: .whitespacesAndNewlines))"
+        }.joined(separator: "\n")
+
+        let instructions = """
+        You are a concise translator for photo/menu text overlays.
+        Translate every numbered line naturally into \(target.displayName) (\(target.englishName)).
+        Output ONLY numbered lines in the exact format "1: <translation>" (one per input line, no explanations, no markdown).
+        Keep each translation short and accurate so it fits neatly over the original printed text.
+        """
+
+        do {
+            let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: instructions)
+            var latest = ""
+            let stream = session.streamResponse(to: numberedInput)
+            for try await snapshot in stream {
+                try Task.checkCancellation()
+                latest = snapshot.content
+            }
+            var mapped: [Int: String] = [:]
+            for rawLine in latest.components(separatedBy: .newlines) {
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !line.isEmpty else { continue }
+                let separators: [Character] = [":", "：", ".", ")"]
+                guard let sepIndex = line.firstIndex(where: { separators.contains($0) }) else { continue }
+                let numStr = String(line[..<sepIndex]).trimmingCharacters(in: .whitespaces)
+                guard let num = Int(numStr), num >= 1, num <= indices.count else { continue }
+                let translated = String(line[line.index(after: sepIndex)...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !translated.isEmpty else { continue }
+                let blockIdx = indices[num - 1]
+                if translated.caseInsensitiveCompare(blocks[blockIdx].sourceText) != .orderedSame {
+                    mapped[blockIdx] = translated
+                }
+            }
+            return mapped
+        } catch {
+            return [:]
         }
     }
 
@@ -679,6 +792,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         guard !isSheetPresented else { return }
         TersoHaptics.light()
         isSheetPresented = true
+        missingPackButton.isHidden = true
 
         UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0.0 : 0.20) {
             self.bottomActionBar.alpha = 0
