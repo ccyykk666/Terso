@@ -474,11 +474,9 @@ final class SettingsViewController: UITableViewController, UIAdaptivePresentatio
             cell.accessibilityIdentifier = "terso.modelSelectionRow"
 
         case .autoOrder:
-            var config = UIListContentConfiguration.valueCell()
+            var config = cell.defaultContentConfiguration()
             config.text = "翻译顺序"
             config.textProperties.numberOfLines = 1
-            config.secondaryText = appState.engineOrderSummary
-            config.secondaryTextProperties.numberOfLines = 1
             cell.contentConfiguration = config
             cell.accessoryType = .disclosureIndicator
             cell.selectionStyle = .default
