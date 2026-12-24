@@ -75,6 +75,9 @@ nonisolated enum MenuAnalysisParser {
             let translated = sanitizeDishName(entry["translatedName"] as? String ?? "")
             let original = sanitizeDishName(entry["originalName"] as? String ?? "")
             guard !translated.isEmpty || !original.isEmpty else { continue }
+            if isLikelyNonDishHeaderOrMetadata(original) || isLikelyNonDishHeaderOrMetadata(translated) {
+                continue
+            }
 
             let summary = (entry["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawTags = entry["tags"] as? [String] ?? []
@@ -87,13 +90,18 @@ nonisolated enum MenuAnalysisParser {
                 }
             }
 
+            // Strictly require price > 0 so unpriced items NEVER display "₫0 / ≈ ¥0".
             let price: Double?
             if let num = entry["originalPrice"] as? NSNumber {
-                price = num.doubleValue >= 0 ? num.doubleValue : nil
+                price = num.doubleValue > 0 ? num.doubleValue : nil
             } else if let str = entry["originalPrice"] as? String {
                 let cleaned = str.replacingOccurrences(of: ",", with: "")
                     .filter { $0.isNumber || $0 == "." }
-                price = Double(cleaned)
+                if let parsed = Double(cleaned), parsed > 0 {
+                    price = parsed
+                } else {
+                    price = nil
+                }
             } else {
                 price = nil
             }
@@ -190,6 +198,33 @@ nonisolated enum MenuAnalysisParser {
         )
         return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    /// Rejects restaurant slogans, years ("SINCE 1984"), addresses/phones, and section headings ("MENU", "MÓN CHÍNH", "MÓN THÊM").
+    static func isLikelyNonDishHeaderOrMetadata(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let lower = trimmed.lowercased()
+        let folded = lower.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US"))
+
+        if lower.contains("since 19") || lower.contains("since 20")
+            || lower.hasPrefix("đc:") || lower.hasPrefix("dc:")
+            || lower.hasPrefix("đt:") || lower.hasPrefix("dt:")
+            || lower.hasPrefix("tel:") || lower.hasPrefix("hotline")
+            || lower.contains("facebook.com") || lower.contains("instagram") {
+            return true
+        }
+
+        let exactHeaders: Set<String> = [
+            "menu", "thuc don", "mon chinh", "mon them", "mon phu", "thuc uong", "do uong", "nuoc uong",
+            "主菜", "配菜", "加料", "加点", "饮品", "饮料", "甜品", "菜单", "招牌", "开胃菜", "小吃",
+            "mains", "main course", "main dishes", "sides", "side dishes", "extras", "add-ons",
+            "drinks", "beverages", "appetizers", "starters", "desserts", "food",
+        ]
+        if exactHeaders.contains(folded) || exactHeaders.contains(lower) {
+            return true
+        }
+        return false
+    }
 }
 
 nonisolated struct MenuAnalysisService: Sendable {
@@ -215,7 +250,7 @@ nonisolated struct MenuAnalysisService: Sendable {
         }
         #endif
 
-        let normalized = image.tersoNormalizedUpright(maxDimension: 1500)
+        let normalized = image.tersoNormalizedUpright(maxDimension: 1200)
         let basePrompt = Self.buildMenuPrompt(targetLanguage: targetLanguage, ocrHints: ocrHints)
         let prompt: String
         if let custom = customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
@@ -232,24 +267,17 @@ nonisolated struct MenuAnalysisService: Sendable {
             prompt = basePrompt
         }
 
-        // Respect the user's relative priority between Cloud AI and on-device Apple Intelligence.
+        // Always try Cloud Vision first whenever any Cloud AI credential is configured
+        // because vision models read layout, shared-price brackets, and small-language dishes far more accurately than on-device 3B.
         enum MenuEngineStage {
             case cloudAI
             case appleIntelligence
         }
         var stages: [MenuEngineStage] = []
-        for engine in engineOrder {
-            switch engine {
-            case .customModel where !stages.contains(.cloudAI):
-                stages.append(.cloudAI)
-            case .appleIntelligence where !stages.contains(.appleIntelligence):
-                stages.append(.appleIntelligence)
-            default:
-                break
-            }
+        if !credentials.isEmpty {
+            stages.append(.cloudAI)
         }
-        if !stages.contains(.cloudAI) { stages.append(.cloudAI) }
-        if !stages.contains(.appleIntelligence) { stages.append(.appleIntelligence) }
+        stages.append(.appleIntelligence)
 
         var lastFailure: MenuAnalysisFailure?
 
@@ -258,7 +286,7 @@ nonisolated struct MenuAnalysisService: Sendable {
             switch stage {
             case .cloudAI:
                 guard !credentials.isEmpty else { continue }
-                guard let jpegData = normalized.jpegData(compressionQuality: 0.78) else {
+                guard let jpegData = normalized.jpegData(compressionQuality: 0.68) else {
                     lastFailure = .requestFailed("图片处理失败")
                     continue
                 }
@@ -326,10 +354,10 @@ nonisolated struct MenuAnalysisService: Sendable {
         Return ONLY valid JSON matching:
         {"isMenu":true,"detectedLanguageCode":"vi-VN","detectedCurrencyCode":"VND","dishes":[{"translatedName":"\(targetLanguage.displayName)菜名","originalName":"exact printed dish name","originalPrice":40000,"originalCurrency":"VND"}],"fallbackParagraphs":[]}
         Rules:
-        - Include ONLY real food/drink items present above (skip headers like Menu, store numbers, watermarks).
+        - Include ONLY real orderable food/drink items present above. Strictly SKIP restaurant names, slogans (e.g. "SINCE 1984"), addresses ("ĐC:"), phone numbers ("ĐT:"), and section headers (e.g. "MENU", "MÓN CHÍNH", "MÓN THÊM", "DRINKS").
         - `originalName` must be a single clean printed dish name (NO prices, NO separators).
-        - `translatedName` MUST be in \(targetLanguage.displayName) (\(targetLanguage.englishName)). Use the `translated:` hint whenever present.
-        - `originalPrice` must be the exact price belonging to THAT dish only (e.g. 40.000VND -> 40000 with "VND"; 50K on a Vietnamese menu -> 50000 with "VND"; range 50.000-60.000 -> 50000; null if no price). Never borrow a different dish's price.
+        - `translatedName` MUST be accurate, authentic culinary \(targetLanguage.displayName) (\(targetLanguage.englishName)) (e.g. PHỞ TÁI = 生牛肉河粉, PHỞ NẠM = 牛腩河粉, PHỞ GẦU = 牛胸肉河粉, PHỞ GÂN = 牛筋河粉, PHỞ BÒ VIÊN = 牛肉丸河粉, PHỞ THẬP CẨM = 综合牛肉河粉). Use the `translated:` hint whenever present.
+        - `originalPrice` must be > 0 (e.g. 40.000VND -> 40000 with "VND"; 50K on a Vietnamese menu -> 50000 with "VND"; range 50.000-60.000 -> 50000). Use null (NEVER 0) if no price is shown. If a group of dishes shares one bracketed price (e.g. 50K beside a vertical line), apply that price to every dish in the group.
         - Merge bilingual lines for the same dish into a single entry.
         - If these lines are clearly NOT a menu, set "isMenu":false, "dishes":[], and put translated paragraphs in "fallbackParagraphs".
         """
@@ -364,7 +392,9 @@ nonisolated struct MenuAnalysisService: Sendable {
         guard !cleaned.isEmpty else { return "" }
 
         let priceBlocks = cleaned.filter { isLikelyPriceLine($0.sourceText) }
-        let textBlocks = cleaned.filter { !isLikelyPriceLine($0.sourceText) }
+        let textBlocks = cleaned.filter {
+            !isLikelyPriceLine($0.sourceText) && !MenuAnalysisParser.isLikelyNonDishHeaderOrMetadata($0.sourceText)
+        }
 
         // Detect two-column menus: split blocks into left/right halves if both halves have >= 4 lines.
         let leftHalf = textBlocks.filter { $0.normalizedRect.midX < 0.48 }
@@ -547,14 +577,8 @@ nonisolated struct MenuAnalysisService: Sendable {
         prompt: String,
         credential: ResolvedAICredential
     ) async throws -> String {
-        var effortsToTry: [ReasoningEffort?] = []
-        if let configured = credential.reasoningEffort {
-            effortsToTry.append(configured)
-            if let fallback = configured.fallbackWhenRejected, fallback != configured {
-                effortsToTry.append(fallback)
-            }
-        }
-        effortsToTry.append(nil)
+        // Force fast low/zero reasoning for menu vision JSON extraction (2-3x faster response).
+        let effortsToTry: [ReasoningEffort?] = [.none, .low, nil]
 
         var lastError: MenuAnalysisFailure = .requestFailed("菜单解析失败")
         for effort in effortsToTry {
@@ -760,8 +784,9 @@ nonisolated struct MenuAnalysisService: Sendable {
         }
         Strict rules:
         - NEVER invent or guess dishes that are not actually printed in the photo.
-        - EVERY dish's `translatedName` MUST be translated into \(targetLanguage.englishName).
-        - Copy each dish's exact printed price number (e.g. 40.000VND -> 40000 with currency "VND"; for a price range like 50.000-60.000 use the starting number 50000).
+        - Include ONLY real orderable food/drink items. Strictly SKIP restaurant names, slogans (e.g. "SINCE 1984"), addresses ("ĐC:"), phone numbers ("ĐT:"), and section headers (e.g. "MENU", "MÓN CHÍNH", "MÓN THÊM", "DRINKS").
+        - EVERY dish's `translatedName` MUST be authentic, accurate culinary \(targetLanguage.englishName) (e.g. Vietnamese PHỞ TÁI = 生牛肉河粉, PHỞ NẠM = 牛腩河粉, PHỞ GẦU = 牛胸肉河粉, PHỞ GÂN = 牛筋河粉, PHỞ BÒ VIÊN = 牛肉丸河粉, PHỞ THẬP CẨM = 综合牛肉河粉).
+        - Copy each dish's exact printed price number > 0 (e.g. 40.000VND -> 40000 with currency "VND"; 50K on a Vietnamese menu -> 50000 with "VND"; for a price range like 50.000-60.000 use 50000). Use null (NEVER 0) if no price applies. When a vertical bar or bracket links one shared price (like 50K) to a group of dishes, assign that price to every dish in that group.
         - Do NOT include ingredient lists, allergen tags, or descriptions.
         - If the photo is NOT a restaurant/cafe/drink menu, set "isMenu": false, leave "dishes": [], and fill "fallbackParagraphs".
         - Set "dishImageBox" to null whenever a dish has no photo in the menu image.

@@ -57,6 +57,7 @@ final class CameraTranslateViewController: UIViewController {
     private let shutterButton = ShutterButton()
     private let flashButton = UIButton(type: .system)
     private var liveMissingLanguage: Locale.Language?
+    private var isDownloadingLanguagePack = false
     private var permissionUnavailableView: UIContentUnavailableView?
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
@@ -289,20 +290,20 @@ final class CameraTranslateViewController: UIViewController {
         bottomControls.addSubview(flashButton)
 
         NSLayoutConstraint.activate([
-            albumButton.leadingAnchor.constraint(equalTo: bottomControls.leadingAnchor, constant: 4),
-            albumButton.centerYAnchor.constraint(equalTo: bottomControls.centerYAnchor),
-            albumButton.widthAnchor.constraint(equalToConstant: 48),
-            albumButton.heightAnchor.constraint(equalToConstant: 48),
+            flashButton.leadingAnchor.constraint(equalTo: bottomControls.leadingAnchor, constant: 4),
+            flashButton.centerYAnchor.constraint(equalTo: bottomControls.centerYAnchor),
+            flashButton.widthAnchor.constraint(equalToConstant: 48),
+            flashButton.heightAnchor.constraint(equalToConstant: 48),
 
             shutterButton.centerXAnchor.constraint(equalTo: bottomControls.centerXAnchor),
             shutterButton.centerYAnchor.constraint(equalTo: bottomControls.centerYAnchor),
             shutterButton.widthAnchor.constraint(equalToConstant: 72),
             shutterButton.heightAnchor.constraint(equalToConstant: 72),
 
-            flashButton.trailingAnchor.constraint(equalTo: bottomControls.trailingAnchor, constant: -4),
-            flashButton.centerYAnchor.constraint(equalTo: bottomControls.centerYAnchor),
-            flashButton.widthAnchor.constraint(equalToConstant: 48),
-            flashButton.heightAnchor.constraint(equalToConstant: 48),
+            albumButton.trailingAnchor.constraint(equalTo: bottomControls.trailingAnchor, constant: -4),
+            albumButton.centerYAnchor.constraint(equalTo: bottomControls.centerYAnchor),
+            albumButton.widthAnchor.constraint(equalToConstant: 48),
+            albumButton.heightAnchor.constraint(equalToConstant: 48),
         ])
     }
 
@@ -674,10 +675,36 @@ final class CameraTranslateViewController: UIViewController {
     }
 
     @objc private func liveDownloadPackTapped() {
-        if let lang = liveMissingLanguage {
-            localTranslationBridge.triggerLanguagePackDownload(source: lang, target: appState.cameraTargetLanguage)
-        } else {
+        guard !isDownloadingLanguagePack else { return }
+        guard let lang = liveMissingLanguage else {
             appState.openSystemSettings()
+            return
+        }
+        isDownloadingLanguagePack = true
+        liveDownloadPackButton.isEnabled = false
+        liveDownloadPackButton.configuration?.showsActivityIndicator = true
+        localTranslationBridge.triggerLanguagePackDownload(
+            source: lang,
+            target: appState.cameraTargetLanguage,
+            from: self
+        ) { [weak self] outcome in
+            guard let self else { return }
+            self.isDownloadingLanguagePack = false
+            self.liveDownloadPackButton.isEnabled = true
+            self.liveDownloadPackButton.configuration?.showsActivityIndicator = false
+            switch outcome {
+            case .installed:
+                self.liveMissingLanguage = nil
+                self.liveDownloadPackButton.isHidden = true
+                self.translationCache.removeAll()
+                self.appState.showToast("离线语言包已就绪")
+            case .unsupported:
+                self.liveDownloadPackButton.isHidden = true
+                self.appState.showToast("苹果系统暂不支持该语种离线包，拍照即可极速云端翻译")
+            case .failedOrDismissed:
+                self.appState.showToast("可在系统设置 → 翻译 → 已下载的语言中下载")
+                self.appState.openSystemSettings()
+            }
         }
     }
 
@@ -691,7 +718,7 @@ final class CameraTranslateViewController: UIViewController {
     }
 
     private func presentFrozenPhoto(_ image: UIImage) {
-        let normalized = image.tersoNormalizedUpright(maxDimension: 1800)
+        let normalized = image.tersoNormalizedUpright(maxDimension: 1440)
         let frozenVC = CameraFrozenViewController(
             appState: appState,
             image: normalized,
@@ -814,7 +841,7 @@ extension CameraTranslateViewController: AVCaptureVideoDataOutputSampleBufferDel
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.frameGate.finish() }
-            guard self.presentedViewController == nil else { return }
+            guard self.presentedViewController == nil, !self.isDownloadingLanguagePack else { return }
 
             if blocks.isEmpty {
                 self.clearAROverlays()
@@ -851,7 +878,13 @@ extension CameraTranslateViewController: AVCaptureVideoDataOutputSampleBufferDel
                     debugFixtureEnabled: fixtureOn
                 )
                 self.liveMissingLanguage = batch.missingSourceLanguage
-                self.liveDownloadPackButton.isHidden = !(batch.missingLanguagePack && batch.missingSourceLanguage != nil)
+                if let missingLang = batch.missingSourceLanguage, batch.missingLanguagePack {
+                    let langName = LocalTranslationBridge.localizedLanguageName(for: missingLang)
+                    self.liveDownloadPackButton.configuration?.title = "下载\(langName)离线包"
+                    self.liveDownloadPackButton.isHidden = false
+                } else {
+                    self.liveDownloadPackButton.isHidden = true
+                }
                 if batch.texts.count == uncachedTexts.count {
                     for (offset, idx) in uncachedIndices.enumerated() {
                         let out = batch.texts[offset]

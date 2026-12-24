@@ -243,10 +243,20 @@ nonisolated enum VisionOCRService {
         accurate: Bool = true,
         maxBlocks: Int = 18
     ) async -> [CameraTextBlock] {
-        let upright = image.tersoNormalizedUpright(maxDimension: accurate ? 1600 : 1080)
-        guard let cgImage = upright.cgImage else { return [] }
+        let maxDim: CGFloat = accurate ? 1440 : 1080
         return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
+            DispatchQueue.global(qos: .userInteractive).async {
+                // Skip redundant redraw when image is already upright and within maxDim.
+                let prepared: UIImage
+                if image.imageOrientation == .up && max(image.size.width, image.size.height) <= maxDim {
+                    prepared = image
+                } else {
+                    prepared = image.tersoNormalizedUpright(maxDimension: maxDim)
+                }
+                guard let cgImage = prepared.cgImage else {
+                    continuation.resume(returning: [])
+                    return
+                }
                 let blocks = performOCR(cgImage: cgImage, orientation: .up, accurate: accurate, maxBlocks: maxBlocks)
                 continuation.resume(returning: blocks)
             }
@@ -259,9 +269,12 @@ nonisolated enum VisionOCRService {
         maxBlocks: Int = 18
     ) -> [CameraTextBlock] {
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .fast
+        // Always use `.accurate` on Neural Engine so Vietnamese diacritics, CJK, Thai, Arabic, etc.
+        // are recognized accurately instead of `.fast` (which only handles basic Latin).
+        request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
         request.automaticallyDetectsLanguage = true
+        request.minimumTextHeight = 0.016
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: orientation, options: [:])
         do {
             try handler.perform([request])

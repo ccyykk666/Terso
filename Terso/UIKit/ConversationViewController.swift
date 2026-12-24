@@ -968,12 +968,6 @@ private final class ConversationInputBubble: SpeechBubbleContainerView, UITextVi
         langConfig.titleLineBreakMode = .byTruncatingTail
         langConfig.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)
         langConfig.baseForegroundColor = .secondaryLabel
-        langConfig.image = UIImage(
-            systemName: "chevron.up.chevron.down",
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
-        )
-        langConfig.imagePlacement = .trailing
-        langConfig.imagePadding = 4
         langConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var out = incoming
             out.font = .systemFont(ofSize: 15, weight: .medium)
@@ -1158,12 +1152,6 @@ private final class FaceToFaceBubble: SpeechBubbleContainerView, UITextViewDeleg
         langConfig.titleLineBreakMode = .byTruncatingTail
         langConfig.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)
         langConfig.baseForegroundColor = .secondaryLabel
-        langConfig.image = UIImage(
-            systemName: "chevron.up.chevron.down",
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
-        )
-        langConfig.imagePlacement = .trailing
-        langConfig.imagePadding = 4
         langConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var out = incoming
             out.font = .systemFont(ofSize: 15, weight: .medium)

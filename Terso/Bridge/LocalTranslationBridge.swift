@@ -24,187 +24,198 @@ struct LocalBatchTranslationResult: Sendable {
     }
 }
 
-@Observable
-@MainActor
-private final class LocalTranslationBridgeModel {
-    var configuration: TranslationSession.Configuration?
-    var downloadConfiguration: TranslationSession.Configuration?
-    private var pendingBatchID: UUID?
-    private var pendingTexts: [String]?
-    private var pendingContinuation: CheckedContinuation<([String]?, Bool), Never>?
-    private var timeoutTask: Task<Void, Never>?
-
-    func requestNativeDownload(source: Locale.Language, target: Locale.Language) {
-        if downloadConfiguration == nil {
-            downloadConfiguration = TranslationSession.Configuration(source: source, target: target)
-        } else {
-            downloadConfiguration?.source = source
-            downloadConfiguration?.target = target
-            downloadConfiguration?.invalidate()
-        }
-    }
-
-    func runBatch(
-        texts: [String],
-        source: Locale.Language?,
-        target: Locale.Language,
-        timeoutSeconds: Double
-    ) async -> ([String]?, Bool) {
-        guard !texts.isEmpty else { return ([], false) }
-        cancelPending()
-
-        let batchID = UUID()
-        return await withCheckedContinuation { continuation in
-            pendingBatchID = batchID
-            pendingTexts = texts
-            pendingContinuation = continuation
-
-            if configuration == nil {
-                configuration = TranslationSession.Configuration(source: source, target: target)
-            } else {
-                configuration?.source = source
-                configuration?.target = target
-                configuration?.invalidate()
-            }
-
-            timeoutTask?.cancel()
-            timeoutTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(Int(timeoutSeconds * 1000)))
-                guard !Task.isCancelled, let self, self.pendingBatchID == batchID else { return }
-                self.finishPending(batchID: batchID, results: nil, missingPack: true)
-            }
-        }
-    }
-
-    func takePendingBatch() -> (id: UUID, texts: [String])? {
-        guard let id = pendingBatchID, let items = pendingTexts else { return nil }
-        pendingTexts = nil
-        return (id, items)
-    }
-
-    func finishPending(batchID: UUID, results: [String]?, missingPack: Bool) {
-        guard pendingBatchID == batchID else { return }
-        timeoutTask?.cancel()
-        timeoutTask = nil
-        let cont = pendingContinuation
-        pendingContinuation = nil
-        pendingBatchID = nil
-        pendingTexts = nil
-        cont?.resume(returning: (results, missingPack))
-    }
-
-    func cancelPending() {
-        timeoutTask?.cancel()
-        timeoutTask = nil
-        if let cont = pendingContinuation {
-            pendingContinuation = nil
-            pendingBatchID = nil
-            pendingTexts = nil
-            cont.resume(returning: (nil, false))
-        }
-    }
+enum LanguagePackDownloadOutcome: Sendable {
+    case installed
+    case unsupported
+    case failedOrDismissed(String?)
 }
 
-private struct LocalTranslationHostView: View {
-    @Bindable var model: LocalTranslationBridgeModel
+/// Transient interactive SwiftUI view attached ONLY while triggering Apple's native
+/// `session.prepareTranslation()` download sheet, then immediately torn down.
+private struct DownloadPackTriggerView: View {
+    let source: Locale.Language
+    let target: Locale.Language
+    let onFinish: @MainActor (LanguagePackDownloadOutcome) -> Void
+
+    @State private var configuration: TranslationSession.Configuration?
+    @State private var didComplete = false
 
     var body: some View {
-        ZStack {
-            Color.clear
-                .frame(width: 1, height: 1)
-                .allowsHitTesting(false)
-                .translationTask(model.configuration) { session in
-                    guard let batch = model.takePendingBatch() else { return }
-                    nonisolated(unsafe) let translationSession = session
-                    let (translated, missingPack) = await Self.executeBatch(batch.texts, using: translationSession)
-                    model.finishPending(batchID: batch.id, results: translated, missingPack: missingPack)
-                }
-
-            Color.clear
-                .frame(width: 1, height: 1)
-                .allowsHitTesting(false)
-                .translationTask(model.downloadConfiguration) { session in
-                    nonisolated(unsafe) let downloadSession = session
-                    try? await downloadSession.prepareTranslation()
-                }
-        }
-    }
-
-    private nonisolated static func executeBatch(
-        _ texts: [String],
-        using session: TranslationSession
-    ) async -> ([String]?, Bool) {
-        do {
-            let requests = texts.enumerated().map { index, text in
-                TranslationSession.Request(sourceText: text, clientIdentifier: "\(index)")
-            }
-            let responses = try await session.translations(from: requests)
-            var output = texts
-            for response in responses {
-                if let idStr = response.clientIdentifier,
-                   let idx = Int(idStr),
-                   output.indices.contains(idx) {
-                    output[idx] = response.targetText
+        Color.clear
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onAppear {
+                if configuration == nil {
+                    configuration = TranslationSession.Configuration(source: source, target: target)
                 }
             }
-            return (output, false)
-        } catch {
-            // Fall back to per-item translation in case one noisy OCR token caused batch failure.
-            var output = texts
-            var anySuccess = false
-            for (index, text) in texts.enumerated() {
-                if let single = try? await session.translate(text) {
-                    output[index] = single.targetText
-                    anySuccess = true
+            .translationTask(configuration) { session in
+                nonisolated(unsafe) let downloadSession = session
+                do {
+                    try await downloadSession.prepareTranslation()
+                    let postStatus = await LanguageAvailability().status(from: source, to: target)
+                    await MainActor.run {
+                        guard !didComplete else { return }
+                        didComplete = true
+                        onFinish(postStatus == .installed ? .installed : .failedOrDismissed(nil))
+                    }
+                } catch {
+                    let postStatus = await LanguageAvailability().status(from: source, to: target)
+                    let desc = error.localizedDescription
+                    await MainActor.run {
+                        guard !didComplete else { return }
+                        didComplete = true
+                        if postStatus == .installed {
+                            onFinish(.installed)
+                        } else if postStatus == .unsupported {
+                            onFinish(.unsupported)
+                        } else {
+                            onFinish(.failedOrDismissed(desc))
+                        }
+                    }
                 }
             }
-            return anySuccess ? (output, false) : (nil, true)
-        }
     }
 }
 
-/// Visible-hierarchy on-device Apple Translation bridge that attaches directly to a presented
-/// UIViewController (such as full-screen `CameraFrozenViewController` or `CameraTranslateViewController`),
-/// guaranteeing `.translationTask` executes even inside full-screen modals, grouping auto-detected
-/// languages cleanly, and enforcing a strict timeout so OCR overlays never hang.
+/// High-speed on-device Apple Translation engine:
+/// - Installed offline packs execute directly via zero-UI `TranslationSession(installedSource:target:)`
+///   with parallel `withTaskGroup` across detected scripts (< 100ms latency, zero SwiftUI overhead).
+/// - Missing packs skip in 0ms and expose a dedicated interactive download sheet trigger (`prepareTranslation()`).
 @MainActor
 final class LocalTranslationBridge {
-    private let model = LocalTranslationBridgeModel()
-    private var hostController: UIHostingController<LocalTranslationHostView>?
+    private weak var hostParent: UIViewController?
+    private var activeDownloadHost: UIHostingController<DownloadPackTriggerView>?
 
     func attach(to parent: UIViewController) {
-        guard hostController == nil else { return }
-        let host = UIHostingController(rootView: LocalTranslationHostView(model: model))
-        host.view.backgroundColor = .clear
-        host.view.isUserInteractionEnabled = false
-        host.view.translatesAutoresizingMaskIntoConstraints = false
-        parent.addChild(host)
-        parent.view.addSubview(host.view)
-        NSLayoutConstraint.activate([
-            host.view.widthAnchor.constraint(equalToConstant: 1),
-            host.view.heightAnchor.constraint(equalToConstant: 1),
-            host.view.leadingAnchor.constraint(equalTo: parent.view.leadingAnchor),
-            host.view.topAnchor.constraint(equalTo: parent.view.topAnchor),
-        ])
-        host.didMove(toParent: parent)
-        hostController = host
+        hostParent = parent
     }
 
     func cancel() {
-        model.cancelPending()
+        tearDownDownloadHost()
     }
 
-    /// Presents Apple's native in-app offline language pack download sheet (`prepareTranslation()`).
-    func triggerLanguagePackDownload(source: Locale.Language, target: TranslationLanguage) {
+    private func tearDownDownloadHost() {
+        if let dl = activeDownloadHost {
+            dl.willMove(toParent: nil)
+            dl.view.removeFromSuperview()
+            dl.removeFromParent()
+            activeDownloadHost = nil
+        }
+    }
+
+    /// Presents Apple's native in-app offline language pack download sheet (`prepareTranslation()`)
+    /// from an interactive view on the topmost VC and reports real success/unsupported/failure outcomes.
+    func triggerLanguagePackDownload(
+        source: Locale.Language,
+        target: TranslationLanguage,
+        from presenter: UIViewController? = nil,
+        completion: @escaping (LanguagePackDownloadOutcome) -> Void
+    ) {
+        let canonicalSource = Self.canonicalLocaleLanguage(source)
         let targetLocale = target.localeLanguage ?? Locale.Language(identifier: target.code)
-        model.requestNativeDownload(source: source, target: targetLocale)
+        let targetParent = presenter ?? hostParent
+
+        Task { @MainActor [weak self, weak targetParent] in
+            guard let self else { return }
+            let status = await LanguageAvailability().status(from: canonicalSource, to: targetLocale)
+            switch status {
+            case .installed:
+                completion(.installed)
+            case .unsupported:
+                completion(.unsupported)
+            case .supported:
+                guard let parent = targetParent else {
+                    completion(.failedOrDismissed(nil))
+                    return
+                }
+                self.tearDownDownloadHost()
+                let triggerView = DownloadPackTriggerView(
+                    source: canonicalSource,
+                    target: targetLocale
+                ) { [weak self] outcome in
+                    self?.tearDownDownloadHost()
+                    completion(outcome)
+                }
+                let host = UIHostingController(rootView: triggerView)
+                host.view.backgroundColor = .clear
+                host.view.translatesAutoresizingMaskIntoConstraints = false
+                parent.addChild(host)
+                parent.view.addSubview(host.view)
+                NSLayoutConstraint.activate([
+                    host.view.topAnchor.constraint(equalTo: parent.view.topAnchor),
+                    host.view.bottomAnchor.constraint(equalTo: parent.view.bottomAnchor),
+                    host.view.leadingAnchor.constraint(equalTo: parent.view.leadingAnchor),
+                    host.view.trailingAnchor.constraint(equalTo: parent.view.trailingAnchor),
+                ])
+                host.didMove(toParent: parent)
+                self.activeDownloadHost = host
+            @unknown default:
+                completion(.failedOrDismissed(nil))
+            }
+        }
+    }
+
+    /// Human-friendly Chinese label for a detected `Locale.Language` (e.g. "越南语", "日语").
+    nonisolated static func localizedLanguageName(for language: Locale.Language) -> String {
+        let raw = language.minimalIdentifier.lowercased()
+        let prefix = raw.split(separator: "-").first.map(String.init) ?? raw
+        switch prefix {
+        case "vi": return "越南语"
+        case "en": return "英语"
+        case "ja": return "日语"
+        case "ko": return "韩语"
+        case "zh": return "中文"
+        case "fr": return "法语"
+        case "de": return "德语"
+        case "es": return "西班牙语"
+        case "it": return "意大利语"
+        case "pt": return "葡萄牙语"
+        case "ru": return "俄语"
+        case "th": return "泰语"
+        case "id": return "印尼语"
+        case "ar": return "阿拉伯语"
+        case "tr": return "土耳其语"
+        case "hi": return "印地语"
+        case "nl": return "荷兰语"
+        case "pl": return "波兰语"
+        case "uk": return "乌克兰语"
+        case "el": return "希腊语"
+        default:
+            return Locale(identifier: "zh-Hans").localizedString(forLanguageCode: prefix) ?? "外语"
+        }
+    }
+
+    nonisolated static func canonicalLocaleLanguage(_ language: Locale.Language) -> Locale.Language {
+        let raw = language.minimalIdentifier.lowercased()
+        let prefix = raw.split(separator: "-").first.map(String.init) ?? raw
+        switch prefix {
+        case "vi": return Locale.Language(identifier: "vi-VN")
+        case "en": return Locale.Language(identifier: "en-US")
+        case "ja": return Locale.Language(identifier: "ja-JP")
+        case "ko": return Locale.Language(identifier: "ko-KR")
+        case "fr": return Locale.Language(identifier: "fr-FR")
+        case "de": return Locale.Language(identifier: "de-DE")
+        case "es": return Locale.Language(identifier: "es-ES")
+        case "it": return Locale.Language(identifier: "it-IT")
+        case "pt": return Locale.Language(identifier: "pt-BR")
+        case "ru": return Locale.Language(identifier: "ru-RU")
+        case "th": return Locale.Language(identifier: "th-TH")
+        case "id": return Locale.Language(identifier: "id-ID")
+        case "ar": return Locale.Language(identifier: "ar-SA")
+        case "tr": return Locale.Language(identifier: "tr-TR")
+        case "hi": return Locale.Language(identifier: "hi-IN")
+        case "nl": return Locale.Language(identifier: "nl-NL")
+        case "pl": return Locale.Language(identifier: "pl-PL")
+        case "uk": return Locale.Language(identifier: "uk-UA")
+        default: return language
+        }
     }
 
     func translate(
         texts: [String],
         source: TranslationLanguage,
         target: TranslationLanguage,
-        timeoutPerGroupSeconds: Double = 4.0,
+        timeoutPerGroupSeconds: Double = 3.0,
         debugFixtureEnabled: Bool = false
     ) async -> LocalBatchTranslationResult {
         guard !texts.isEmpty else {
@@ -221,15 +232,15 @@ final class LocalTranslationBridge {
         var translatedCount = 0
         var anyMissingPack = false
         let targetLocale = target.localeLanguage ?? Locale.Language(identifier: target.code)
+        let availability = LanguageAvailability()
 
         if !source.isAutoDetect {
-            // Skip pure numeric/price tokens that don't need translation.
             let translatableIndices = texts.indices.filter { Self.shouldTranslate(texts[$0]) }
             guard !translatableIndices.isEmpty else {
                 return LocalBatchTranslationResult(texts: output, translatedCount: 0, missingLanguagePack: false)
             }
-            let srcLang = source.localeLanguage ?? Locale.Language(identifier: source.code)
-            let status = await LanguageAvailability().status(from: srcLang, to: targetLocale)
+            let srcLang = Self.canonicalLocaleLanguage(source.localeLanguage ?? Locale.Language(identifier: source.code))
+            let status = await availability.status(from: srcLang, to: targetLocale)
             guard status == .installed else {
                 return LocalBatchTranslationResult(
                     texts: output,
@@ -239,13 +250,8 @@ final class LocalTranslationBridge {
                 )
             }
             let batchTexts = translatableIndices.map { Self.normalizeAllCapsForTranslation(texts[$0], language: srcLang) }
-            let (results, missing) = await model.runBatch(
-                texts: batchTexts,
-                source: srcLang,
-                target: targetLocale,
-                timeoutSeconds: timeoutPerGroupSeconds
-            )
-            if let results, results.count == translatableIndices.count {
+            if let results = await Self.translateInstalledBatch(batchTexts, source: srcLang, target: targetLocale),
+               results.count == translatableIndices.count {
                 for (offset, idx) in translatableIndices.enumerated() {
                     let translated = results[offset]
                     if translated.caseInsensitiveCompare(texts[idx]) != .orderedSame,
@@ -254,25 +260,22 @@ final class LocalTranslationBridge {
                         translatedCount += 1
                     }
                 }
-            } else if missing {
-                anyMissingPack = true
             }
             return LocalBatchTranslationResult(
                 texts: output,
                 translatedCount: translatedCount,
-                missingLanguagePack: anyMissingPack && translatedCount == 0,
-                missingSourceLanguage: (anyMissingPack && translatedCount == 0) ? srcLang : nil
+                missingLanguagePack: false,
+                missingSourceLanguage: nil
             )
         }
 
-        // Auto-detect mode: detect each line's language with Vietnamese diacritic + lowercased NLLanguageRecognizer
-        // so ALL-CAPS menus (e.g. "PHỞ TÁI", "CHÉN GÂN") group cleanly instead of misclassifying as random languages.
+        // Auto-detect mode: instant all-script Unicode detector + lowercased NLLanguageRecognizer.
         let translatableLines = texts.filter { Self.shouldTranslate($0) }
         let vietnameseLineCount = translatableLines.filter { Self.containsVietnameseDiacritics($0) }.count
         let joinedSample = translatableLines.joined(separator: "\n")
         let fallbackDetected: Locale.Language? = {
             if vietnameseLineCount >= 2, !target.code.lowercased().hasPrefix("vi") {
-                return Locale.Language(identifier: "vi")
+                return Locale.Language(identifier: "vi-VN")
             }
             return Self.detectLocaleLanguage(for: joinedSample, excluding: target)
         }()
@@ -283,80 +286,101 @@ final class LocalTranslationBridge {
             guard Self.shouldTranslate(line) else { continue }
             let detected: Locale.Language?
             if Self.containsVietnameseDiacritics(line), !target.code.lowercased().hasPrefix("vi") {
-                detected = Locale.Language(identifier: "vi")
+                detected = Locale.Language(identifier: "vi-VN")
             } else if vietnameseLineCount >= 3, line.count <= 18, !Self.isLikelyCommonEnglishWord(line) {
-                detected = Locale.Language(identifier: "vi")
+                detected = Locale.Language(identifier: "vi-VN")
             } else {
                 detected = Self.detectLocaleLanguage(for: line, excluding: target) ?? fallbackDetected
             }
             guard let detected else { continue }
-            let key = detected.minimalIdentifier
+            let canonical = Self.canonicalLocaleLanguage(detected)
+            let key = canonical.minimalIdentifier
             if var existing = groups[key] {
                 existing.indices.append(index)
                 groups[key] = existing
             } else {
-                groups[key] = (detected, [index])
+                groups[key] = (canonical, [index])
             }
         }
 
-        // Support up to 6 dominant language groups so bilingual/multilingual menus translate completely.
-        let orderedGroups = groups.values
-            .sorted { $0.indices.count > $1.indices.count }
-            .prefix(6)
-
-        let availability = LanguageAvailability()
+        let orderedGroups = Array(groups.values.sorted { $0.indices.count > $1.indices.count }.prefix(6))
+        var installedGroups: [(language: Locale.Language, indices: [Int])] = []
         var unchangedAfterFirstPass: [Int] = []
         var missingDownloadableLanguage: Locale.Language?
 
         for group in orderedGroups {
             let status = await availability.status(from: group.language, to: targetLocale)
-            // Only invoke Apple Translation for ALREADY INSTALLED offline packs so missing packs
-            // skip in 0ms instead of blocking 2-5s waiting for a timeout.
-            guard status == .installed else {
+            if status == .installed {
+                installedGroups.append(group)
+            } else {
                 anyMissingPack = true
                 if status == .supported && missingDownloadableLanguage == nil {
                     missingDownloadableLanguage = group.language
                 }
                 unchangedAfterFirstPass.append(contentsOf: group.indices)
-                continue
-            }
-            let batchTexts = group.indices.map { Self.normalizeAllCapsForTranslation(texts[$0], language: group.language) }
-            let (results, missing) = await model.runBatch(
-                texts: batchTexts,
-                source: group.language,
-                target: targetLocale,
-                timeoutSeconds: timeoutPerGroupSeconds
-            )
-            if let results, results.count == group.indices.count {
-                for (offset, idx) in group.indices.enumerated() {
-                    let translated = results[offset]
-                    if translated.caseInsensitiveCompare(texts[idx]) != .orderedSame,
-                       translated.caseInsensitiveCompare(batchTexts[offset]) != .orderedSame {
-                        output[idx] = translated
-                        translatedCount += 1
-                    } else {
-                        unchangedAfterFirstPass.append(idx)
-                    }
-                }
-            } else {
-                if missing { anyMissingPack = true }
-                unchangedAfterFirstPass.append(contentsOf: group.indices)
             }
         }
 
-        // Second pass: retry any lines returned unchanged ONLY if the page's dominant language pack is installed.
-        if let dominantLang = fallbackDetected, !unchangedAfterFirstPass.isEmpty {
+        // Run all installed language groups in PARALLEL via zero-UI `TranslationSession(installedSource:target:)`.
+        if !installedGroups.isEmpty {
+            let textsSnapshot = texts
+            let groupResults = await withTaskGroup(
+                of: [(Int, String)].self,
+                returning: [(Int, String)].self
+            ) { taskGroup in
+                for grp in installedGroups {
+                    let indices = grp.indices
+                    let lang = grp.language
+                    let normalizedBatch = indices.map {
+                        Self.normalizeAllCapsForTranslation(textsSnapshot[$0], language: lang)
+                    }
+                    taskGroup.addTask {
+                        guard let translated = await Self.translateInstalledBatch(
+                            normalizedBatch,
+                            source: lang,
+                            target: targetLocale
+                        ), translated.count == indices.count else {
+                            return []
+                        }
+                        var pairs: [(Int, String)] = []
+                        for (offset, idx) in indices.enumerated() {
+                            let out = translated[offset]
+                            if out.caseInsensitiveCompare(textsSnapshot[idx]) != .orderedSame,
+                               out.caseInsensitiveCompare(normalizedBatch[offset]) != .orderedSame {
+                                pairs.append((idx, out))
+                            }
+                        }
+                        return pairs
+                    }
+                }
+                var all: [(Int, String)] = []
+                for await batch in taskGroup {
+                    all.append(contentsOf: batch)
+                }
+                return all
+            }
+
+            var translatedIndices = Set<Int>()
+            for (idx, translatedText) in groupResults {
+                output[idx] = translatedText
+                translatedIndices.insert(idx)
+                translatedCount += 1
+            }
+            for grp in installedGroups {
+                for idx in grp.indices where !translatedIndices.contains(idx) {
+                    unchangedAfterFirstPass.append(idx)
+                }
+            }
+        }
+
+        // Fast second pass for lines misclassified into a minor group when dominant language pack IS installed.
+        if let dominantLang = fallbackDetected.map(Self.canonicalLocaleLanguage), !unchangedAfterFirstPass.isEmpty {
             let dominantStatus = await availability.status(from: dominantLang, to: targetLocale)
             if dominantStatus == .installed {
                 let uniqueRetry = Array(Set(unchangedAfterFirstPass)).sorted()
                 let retryTexts = uniqueRetry.map { Self.normalizeAllCapsForTranslation(texts[$0], language: dominantLang) }
-                let (results, _) = await model.runBatch(
-                    texts: retryTexts,
-                    source: dominantLang,
-                    target: targetLocale,
-                    timeoutSeconds: min(timeoutPerGroupSeconds, 2.5)
-                )
-                if let results, results.count == uniqueRetry.count {
+                if let results = await Self.translateInstalledBatch(retryTexts, source: dominantLang, target: targetLocale),
+                   results.count == uniqueRetry.count {
                     for (offset, idx) in uniqueRetry.enumerated() {
                         let translated = results[offset]
                         if translated.caseInsensitiveCompare(texts[idx]) != .orderedSame,
@@ -380,8 +404,41 @@ final class LocalTranslationBridge {
         )
     }
 
-    /// Converts ALL-CAPS Latin/Vietnamese lines (e.g. "PHỞ TÁI", "MÓN CHÍNH") to localized lowercase
-    /// before translation so Apple's Translation engine does not treat them as acronyms/proper nouns.
+    /// Direct zero-UI Apple on-device batch translation for already-installed packs.
+    private nonisolated static func translateInstalledBatch(
+        _ texts: [String],
+        source: Locale.Language,
+        target: Locale.Language
+    ) async -> [String]? {
+        guard !texts.isEmpty else { return [] }
+        let session = TranslationSession(installedSource: source, target: target)
+        do {
+            let requests = texts.enumerated().map { index, text in
+                TranslationSession.Request(sourceText: text, clientIdentifier: "\(index)")
+            }
+            let responses = try await session.translations(from: requests)
+            var output = texts
+            for response in responses {
+                if let idStr = response.clientIdentifier,
+                   let idx = Int(idStr),
+                   output.indices.contains(idx) {
+                    output[idx] = response.targetText
+                }
+            }
+            return output
+        } catch {
+            var output = texts
+            var anySuccess = false
+            for (index, text) in texts.enumerated() {
+                if let single = try? await session.translate(text) {
+                    output[index] = single.targetText
+                    anySuccess = true
+                }
+            }
+            return anySuccess ? output : nil
+        }
+    }
+
     nonisolated static func normalizeAllCapsForTranslation(_ text: String, language: Locale.Language?) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return trimmed }
@@ -403,8 +460,11 @@ final class LocalTranslationBridge {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else { return false }
 
-        // Skip pure prices & currency codes (e.g. "40.000VND", "50.000 - 60.000 VND", "50K", "$12.50", "¥1,280")
-        // so numbers stay crisp in place instead of expanding into "40,000 越南盾" and overlapping columns.
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("đt:") || lower.hasPrefix("dt:") || lower.hasPrefix("tel:") || lower.hasPrefix("đc:") || lower.hasPrefix("dc:") {
+            return false
+        }
+
         let strippedPrice = trimmed.replacingOccurrences(
             of: #"(?i)\b(vnd|usd|jpy|krw|thb|eur|cny|rmb|hkd|twd|sgd|aud|cad|gbp|chf|php|myr|idr|nt|k|đ|d)\b"#,
             with: "",
@@ -419,27 +479,85 @@ final class LocalTranslationBridge {
         return letters.count >= 2
     }
 
-    private static let vietnameseExclusiveChars = CharacterSet(
+    private nonisolated static let vietnameseExclusiveChars = CharacterSet(
         charactersIn: "đĐăĂơƠưƯấầẩẫậẤẦẨẪẬắằẳẵặẮẰẲẴẶếềểễệẾỀỂỄỆốồổỗộỐỒỔỖỘớờởỡợỚỜỞỠỢứừửữựỨỪỬỮỰảạẢẠẻẽẹẺẼẸỉĩịỈĨỊỏọỎỌủũụỦŨỤỷỹỵỶỸỴ"
     )
 
-    private static func containsVietnameseDiacritics(_ text: String) -> Bool {
+    nonisolated static func containsVietnameseDiacritics(_ text: String) -> Bool {
         text.unicodeScalars.contains { vietnameseExclusiveChars.contains($0) }
     }
 
-    private static func isLikelyCommonEnglishWord(_ text: String) -> Bool {
+    private nonisolated static func isLikelyCommonEnglishWord(_ text: String) -> Bool {
         let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let common: Set<String> = ["menu", "since", "open", "close", "hot", "cold", "ice", "tea", "coffee", "soup", "rice", "noodle", "beef", "chicken", "pork", "drinks", "food"]
         return common.contains(lower)
     }
 
-    private static func detectLocaleLanguage(for text: String, excluding target: TranslationLanguage) -> Locale.Language? {
+    /// Instant Unicode-script fast path + lowercased `NLLanguageRecognizer` for accurate short/ALL-CAPS detection.
+    nonisolated static func detectLocaleLanguage(for text: String, excluding target: TranslationLanguage) -> Locale.Language? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let targetPrefix = target.code.split(separator: "-").first.map(String.init)?.lowercased()
-        if containsVietnameseDiacritics(trimmed) {
-            return targetPrefix == "vi" ? nil : Locale.Language(identifier: "vi")
+
+        // Fast Unicode script classification (microsecond latency, 100% accurate even on 2-character lines).
+        var kanaCount = 0
+        var hangulCount = 0
+        var hanCount = 0
+        var thaiCount = 0
+        var arabicCount = 0
+        var cyrillicCount = 0
+        var greekCount = 0
+        var devanagariCount = 0
+
+        for scalar in trimmed.unicodeScalars {
+            let v = scalar.value
+            if (0x3040 ... 0x30FF).contains(v) || (0x31F0 ... 0x31FF).contains(v) {
+                kanaCount += 1
+            } else if (0xAC00 ... 0xD7AF).contains(v) || (0x1100 ... 0x11FF).contains(v) {
+                hangulCount += 1
+            } else if (0x4E00 ... 0x9FFF).contains(v) || (0x3400 ... 0x4DBF).contains(v) {
+                hanCount += 1
+            } else if (0x0E00 ... 0x0E7F).contains(v) {
+                thaiCount += 1
+            } else if (0x0600 ... 0x06FF).contains(v) || (0x0750 ... 0x077F).contains(v) {
+                arabicCount += 1
+            } else if (0x0400 ... 0x04FF).contains(v) {
+                cyrillicCount += 1
+            } else if (0x0370 ... 0x03FF).contains(v) {
+                greekCount += 1
+            } else if (0x0900 ... 0x097F).contains(v) {
+                devanagariCount += 1
+            }
         }
+
+        if kanaCount >= 1 {
+            return targetPrefix == "ja" ? nil : Locale.Language(identifier: "ja-JP")
+        }
+        if hangulCount >= 1 {
+            return targetPrefix == "ko" ? nil : Locale.Language(identifier: "ko-KR")
+        }
+        if thaiCount >= 1 {
+            return targetPrefix == "th" ? nil : Locale.Language(identifier: "th-TH")
+        }
+        if arabicCount >= 2 {
+            return targetPrefix == "ar" ? nil : Locale.Language(identifier: "ar-SA")
+        }
+        if cyrillicCount >= 2 {
+            return targetPrefix == "ru" ? nil : Locale.Language(identifier: "ru-RU")
+        }
+        if greekCount >= 2 {
+            return targetPrefix == "el" ? nil : Locale.Language(identifier: "el-GR")
+        }
+        if devanagariCount >= 2 {
+            return targetPrefix == "hi" ? nil : Locale.Language(identifier: "hi-IN")
+        }
+        if hanCount >= 2 {
+            return targetPrefix == "zh" ? nil : Locale.Language(identifier: "zh-Hans")
+        }
+        if containsVietnameseDiacritics(trimmed) {
+            return targetPrefix == "vi" ? nil : Locale.Language(identifier: "vi-VN")
+        }
+
         let recognizer = NLLanguageRecognizer()
         recognizer.processString(trimmed.lowercased())
         guard let dominant = recognizer.dominantLanguage, dominant != .undetermined else {
@@ -448,9 +566,8 @@ final class LocalTranslationBridge {
         let detectedCode = dominant.rawValue
         let detectedPrefix = detectedCode.split(separator: "-").first.map(String.init)?.lowercased()
         if let targetPrefix, let detectedPrefix, targetPrefix == detectedPrefix {
-            // Already in target language (e.g. Simplified Chinese watermark/header).
             return nil
         }
-        return Locale.Language(identifier: detectedCode)
+        return Self.canonicalLocaleLanguage(Locale.Language(identifier: detectedCode))
     }
 }

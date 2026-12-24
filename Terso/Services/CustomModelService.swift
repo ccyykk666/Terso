@@ -509,19 +509,37 @@ nonisolated struct CustomModelService: Sendable {
         return await testCredential(credential)
     }
 
-    /// Translates a batch of numbered OCR lines in one fast single-shot cloud AI call.
+    /// Translates a batch of numbered OCR lines in one ultra-fast streaming cloud AI call:
+    /// - Forces `.none` reasoning effort (with graceful automatic fallback to `.low` / `nil`) to eliminate thinking delay.
+    /// - Enforces a fast time-to-first-token (TTFT) watchdog so rate-limited channels fail over immediately.
+    /// - Streams incremental line updates via `onProgress` as each numbered line completes.
     func translateNumberedBatch(
         lines: [String],
         target: TranslationLanguage,
-        credential: ResolvedAICredential
+        credential: ResolvedAICredential,
+        ttftTimeoutSeconds: Double = 3.5,
+        onProgress: (@Sendable ([Int: String]) -> Void)? = nil
     ) async throws -> [Int: String] {
         guard !lines.isEmpty else { return [:] }
         let numberedInput = lines.enumerated().map { "\($0.offset + 1): \($0.element)" }.joined(separator: "\n")
         let systemPrompt = """
-        Translate every numbered photo/menu line naturally and concisely into \(target.displayName) (\(target.englishName)).
-        Output ONLY numbered lines in the exact format "1: <translation>" (one line per input, same count, no explanations, no markdown).
-        Keep dish and sign translations short so they fit over printed text.
+        You are a fast, expert multilingual translator for signs and restaurant menus.
+        Translate every numbered line naturally and accurately into \(target.displayName) (\(target.englishName)).
+        Use authentic culinary translations for dishes (e.g. Vietnamese phở beef cuts, Japanese/Korean/Thai/European dishes).
+        Output ONLY numbered lines in the exact format "1: <translation>" (same line count, concise so it fits printed text, no explanations, no markdown).
         """
+
+        // Force zero-reasoning fast mode for photo OCR batch translation regardless of chat reasoning setting.
+        let fastCredential = ResolvedAICredential(
+            channel: credential.channel,
+            badgeLabel: credential.badgeLabel,
+            transport: credential.transport,
+            bearerToken: credential.bearerToken,
+            textModel: credential.textModel,
+            visionModel: credential.visionModel,
+            reasoningEffort: .none,
+            extraHeaders: credential.extraHeaders
+        )
 
         let stream = streamTranslate(
             text: numberedInput,
@@ -529,14 +547,78 @@ nonisolated struct CustomModelService: Sendable {
             target: target,
             includeUsageNote: false,
             customSystemPrompt: systemPrompt,
-            credential: credential
+            credential: fastCredential
         )
-        var latest = ""
-        for try await output in stream {
-            try Task.checkCancellation()
-            latest = output.translatedText
+
+        let expectedCount = lines.count
+        let firstTokenFlag = StreamFirstTokenFlag()
+        let streamTask = Task<[Int: String], Error> {
+            var latest = ""
+            var lastEmittedCount = 0
+            var lastEmitTime: CFAbsoluteTime = 0
+            for try await output in stream {
+                try Task.checkCancellation()
+                firstTokenFlag.markReceived()
+                latest = output.translatedText
+                if let onProgress, latest.contains("\n") {
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - lastEmitTime >= 0.09 {
+                        if let lastNL = latest.lastIndex(of: "\n") {
+                            let completedPrefix = String(latest[..<lastNL])
+                            let partial = Self.parseNumberedBatchOutput(
+                                completedPrefix,
+                                expectedCount: expectedCount,
+                                originalLines: lines
+                            )
+                            if partial.count > lastEmittedCount {
+                                lastEmittedCount = partial.count
+                                lastEmitTime = now
+                                onProgress(partial)
+                            }
+                        }
+                    }
+                }
+            }
+            let finalMap = Self.parseNumberedBatchOutput(latest, expectedCount: expectedCount, originalLines: lines)
+            if let onProgress, !finalMap.isEmpty {
+                onProgress(finalMap)
+            }
+            return finalMap
         }
-        return Self.parseNumberedBatchOutput(latest, expectedCount: lines.count, originalLines: lines)
+
+        // Real TTFT watchdog: if no token arrives within `ttftTimeoutSeconds`, cancel so caller fails over immediately.
+        let watchdog = Task {
+            try? await Task.sleep(for: .milliseconds(Int(ttftTimeoutSeconds * 1000)))
+            guard !Task.isCancelled else { return }
+            if !firstTokenFlag.hasReceived {
+                streamTask.cancel()
+            }
+        }
+        defer { watchdog.cancel() }
+
+        return try await withTaskCancellationHandler {
+            try await streamTask.value
+        } onCancel: {
+            watchdog.cancel()
+            streamTask.cancel()
+        }
+    }
+
+    private final class StreamFirstTokenFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var received = false
+
+        var hasReceived: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return received
+        }
+
+        func markReceived() {
+            lock.lock()
+            received = true
+            lock.unlock()
+        }
     }
 
     /// Flexible parser accepting "1: text", "1. text", "1) text", "- text", or plain line-count-matched output.
