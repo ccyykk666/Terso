@@ -384,4 +384,119 @@ struct TersoTests {
         #expect(abs(ganLocated.y - 0.32) < 0.001)
         #expect(abs(ganLocated.h - 0.017) < 0.001)
     }
+
+    @Test("MenuAnalysisParser parses categories, groups sections in original order, and filters top restaurant signs")
+    func menuCategoriesAndRestaurantSignFiltering() throws {
+        // 1. Flat dishes with categories + section header accidentally emitted as a dish (must be skipped).
+        let categorizedJSON = """
+        {
+          "isMenu": true,
+          "detectedLanguageCode": "vi-VN",
+          "detectedCurrencyCode": "VND",
+          "dishes": [
+            { "category": "MÓN CHÍNH", "translatedName": "主菜", "originalName": "MÓN CHÍNH", "originalPrice": null },
+            { "category": "MÓN CHÍNH", "translatedName": "生牛肉河粉", "originalName": "PHỞ TÁI", "originalPrice": 50000 },
+            { "category": "MÓN CHÍNH", "translatedName": "生牛肉牛腱河粉", "originalName": "PHỞ TÁI BẮP", "originalPrice": 60000 },
+            { "category": "MÓN THÊM", "translatedName": "油条", "originalName": "QUẨY", "originalPrice": 10000 },
+            { "category": "THỨC UỐNG", "translatedName": "冰茶", "originalName": "TRÀ ĐÁ", "originalPrice": 5000 }
+          ]
+        }
+        """
+        let parsed = try #require(MenuAnalysisParser.parse(rawText: categorizedJSON, engineLabel: "OpenRouter"))
+        #expect(parsed.dishes.count == 4)
+        #expect(parsed.dishes[0].category == "主菜")
+        #expect(parsed.dishes[2].category == "配菜")
+        #expect(parsed.dishes[3].category == "饮品")
+
+        let sections = parsed.groupedSections
+        #expect(sections.map(\.title) == ["主菜", "配菜", "饮品"])
+        #expect(sections[0].dishes.map(\.originalName) == ["PHỞ TÁI", "PHỞ TÁI BẮP"])
+        #expect(sections[1].dishes.map(\.originalName) == ["QUẨY"])
+        #expect(sections[2].dishes.map(\.originalName) == ["TRÀ ĐÁ"])
+
+        // 2. Nested `sections` array fallback also flattens cleanly while preserving category order.
+        let nestedJSON = """
+        {
+          "isMenu": true,
+          "detectedCurrencyCode": "JPY",
+          "sections": [
+            { "title": "Mains", "dishes": [{ "translatedName": "豚骨拉面", "originalName": "豚骨ラーメン", "originalPrice": 1200 }] },
+            { "title": "Sides", "dishes": [{ "translatedName": "毛豆", "originalName": "枝豆", "originalPrice": 400 }] }
+          ]
+        }
+        """
+        let nestedParsed = try #require(MenuAnalysisParser.parse(rawText: nestedJSON, engineLabel: "OpenRouter"))
+        #expect(nestedParsed.groupedSections.map(\.title) == ["主菜", "配菜"])
+
+        // 3. Uncategorized dishes return a single untitled flat section without inventing fake headers.
+        let flatResult = MenuAnalysisResult(
+            isMenu: true,
+            dishes: [
+                MenuDishItem(translatedName: "牛肉河粉", originalName: "PHỞ BÒ"),
+                MenuDishItem(translatedName: "鸡肉河粉", originalName: "PHỞ GÀ"),
+            ]
+        )
+        #expect(flatResult.groupedSections.count == 1)
+        #expect(flatResult.groupedSections[0].title == nil)
+        #expect(flatResult.distinctCategoryTitles.isEmpty)
+
+        // 4. Unpriced restaurant sign above `MENU` / `MÓN CHÍNH` (e.g. "Phở Bát Đàn") is reliably filtered out
+        // even when AI wrongly assigns a shared price, while missing dish categories backfill from OCR headers.
+        let ocrHints: [CameraTextBlock] = [
+            CameraTextBlock(
+                id: "sign", sourceText: "Phở Bát Đàn", translatedText: "笨蛋乐队",
+                normalizedRect: CGRect(x: 0.25, y: 0.05, width: 0.50, height: 0.05),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "menu", sourceText: "MENU", translatedText: "菜单",
+                normalizedRect: CGRect(x: 0.40, y: 0.13, width: 0.20, height: 0.03),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "h1", sourceText: "MÓN CHÍNH", translatedText: "主菜",
+                normalizedRect: CGRect(x: 0.06, y: 0.19, width: 0.28, height: 0.025),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "d1", sourceText: "PHỞ TÁI", translatedText: "生牛肉河粉",
+                normalizedRect: CGRect(x: 0.06, y: 0.24, width: 0.22, height: 0.02),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "p1", sourceText: "50K", translatedText: "50K",
+                normalizedRect: CGRect(x: 0.40, y: 0.24, width: 0.08, height: 0.02),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "h2", sourceText: "MÓN THÊM", translatedText: "配菜",
+                normalizedRect: CGRect(x: 0.56, y: 0.19, width: 0.28, height: 0.025),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "d2", sourceText: "QUẨY", translatedText: "油条",
+                normalizedRect: CGRect(x: 0.56, y: 0.24, width: 0.16, height: 0.02),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+            CameraTextBlock(
+                id: "p2", sourceText: "10K", translatedText: "10K",
+                normalizedRect: CGRect(x: 0.86, y: 0.24, width: 0.08, height: 0.02),
+                backgroundRed: 1, backgroundGreen: 1, backgroundBlue: 1, usesLightText: false
+            ),
+        ]
+        let rawWithSign = MenuAnalysisResult(
+            isMenu: true,
+            detectedCurrencyCode: "VND",
+            dishes: [
+                MenuDishItem(translatedName: "笨蛋乐队", originalName: "Phở Bát Đàn", originalPrice: 50000, originalCurrency: "VND"),
+                MenuDishItem(translatedName: "生牛肉河粉", originalName: "PHỞ TÁI", originalPrice: 50000, originalCurrency: "VND"),
+                MenuDishItem(translatedName: "油条", originalName: "QUẨY", originalPrice: 10000, originalCurrency: "VND"),
+            ]
+        )
+        let processed = MenuAnalysisParser.postProcess(rawWithSign, ocrHints: ocrHints, targetLanguage: .chineseSimplified)
+        #expect(processed.dishes.map(\.originalName) == ["PHỞ TÁI", "QUẨY"])
+        #expect(processed.dishes[0].category == "主菜")
+        #expect(processed.dishes[1].category == "配菜")
+        #expect(processed.groupedSections.map(\.title) == ["主菜", "配菜"])
+    }
 }
