@@ -3,13 +3,119 @@ import NaturalLanguage
 import SwiftUI
 import UIKit
 
-/// Frozen photo translation & on-demand AI menu analysis screen:
-/// - Clean vertically-centered photo by default (zero collisions with top/bottom controls)
-/// - 100% native iOS 26 Liquid Glass controls (`.glass()` / `.prominentGlass()`)
-/// - Dual original comparison: tap top "原图" toggle button OR long-press anywhere on the photo
-/// - Crisp anti-overlap in-place OCR translation patches covering the entire menu
-/// - Standalone floating "AI 解析菜单" Liquid Glass button; tapping smoothly lifts the photo upward
-///   while presenting the native dismissible menu sheet; dismissing slides the photo smoothly back to center
+/// Active overlay translation layer on the frozen photo screen:
+/// - `.system`: pure on-device Apple `Translation` framework output (default, 0 AI blocking)
+/// - `.ai`: user-triggered in-place AI re-translation on top of the original photo
+enum PhotoOverlaySource: Equatable, Sendable {
+    case system
+    case ai
+}
+
+/// Dual-layer overlay translation store keeping system translations and on-demand AI translations
+/// completely isolated so switching between "系统译文" and "AI 译文" is 0ms and lossless.
+struct PhotoOverlayTranslationStore: Sendable {
+    var activeSource: PhotoOverlaySource = .system
+    var systemByIndex: [Int: String] = [:]
+    var aiByIndex: [Int: String] = [:]
+
+    var hasAITranslations: Bool {
+        !aiByIndex.isEmpty
+    }
+
+    func displayedTranslation(at index: Int, sourceText: String) -> String? {
+        let orig = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        func valid(_ candidate: String?) -> String? {
+            guard let raw = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty,
+                  raw.caseInsensitiveCompare(orig) != .orderedSame
+            else { return nil }
+            return raw
+        }
+        switch activeSource {
+        case .system:
+            return valid(systemByIndex[index])
+        case .ai:
+            // While AI streaming is still filling later lines, gracefully fall back to the system layer
+            // so already-translated chips never flash blank.
+            return valid(aiByIndex[index]) ?? valid(systemByIndex[index])
+        }
+    }
+
+    mutating func resetForNewBlocks() {
+        systemByIndex.removeAll()
+        aiByIndex.removeAll()
+        activeSource = .system
+    }
+
+    /// Toggles between `.ai` and `.system` once AI translations exist.
+    /// If currently viewing original (`wasShowingOriginal == true`), activates `.ai` directly.
+    @discardableResult
+    mutating func toggleAISourceIfAvailable(wasShowingOriginal: Bool = false) -> PhotoOverlaySource {
+        guard hasAITranslations else { return activeSource }
+        if wasShowingOriginal {
+            activeSource = .ai
+        } else {
+            activeSource = (activeSource == .ai) ? .system : .ai
+        }
+        return activeSource
+    }
+}
+
+/// Pure, unit-testable planner for visual-priority ordering and deduplication of photo OCR lines
+/// prior to parallel streaming AI in-place translation.
+struct PhotoAITranslationBatchPlan: Equatable, Sendable {
+    let uniqueInputs: [String]
+    let uniqueGroups: [[Int]]
+}
+
+enum PhotoAITranslationPlanner {
+    static func visualPriorityIndices(in blocks: [CameraTextBlock], filter: (Int) -> Bool) -> [Int] {
+        blocks.indices.filter(filter).sorted { lhs, rhs in
+            let a = blocks[lhs].normalizedRect
+            let b = blocks[rhs].normalizedRect
+            let scoreA = a.minY - min(0.18, a.height * 2.2)
+            let scoreB = b.minY - min(0.18, b.height * 2.2)
+            if abs(scoreA - scoreB) > 0.015 {
+                return scoreA < scoreB
+            }
+            return a.minX < b.minX
+        }
+    }
+
+    static func makePlan(
+        blocks: [CameraTextBlock],
+        hintLanguage: Locale.Language? = nil
+    ) -> PhotoAITranslationBatchPlan {
+        let orderedIndices = visualPriorityIndices(in: blocks) { idx in
+            LocalTranslationBridge.isTranslatableOverlayText(blocks[idx].sourceText)
+        }
+        var uniqueInputs: [String] = []
+        var uniqueGroups: [[Int]] = []
+        var dedupeKeyToSlot: [String: Int] = [:]
+
+        for idx in orderedIndices {
+            let normalized = LocalTranslationBridge.normalizeAllCapsForTranslation(
+                blocks[idx].sourceText,
+                language: hintLanguage
+            )
+            let key = normalized.lowercased()
+            if let slot = dedupeKeyToSlot[key] {
+                uniqueGroups[slot].append(idx)
+            } else {
+                dedupeKeyToSlot[key] = uniqueInputs.count
+                uniqueInputs.append(normalized)
+                uniqueGroups.append([idx])
+            }
+        }
+        return PhotoAITranslationBatchPlan(uniqueInputs: uniqueInputs, uniqueGroups: uniqueGroups)
+    }
+}
+
+/// Frozen photo translation screen with decoupled default system translation, in-place AI translation,
+/// and dedicated Menu Recognition:
+/// - Default mode strictly uses on-device Vision OCR + Apple `Translation` (0ms live-camera inheritance, zero auto-AI blocking)
+/// - Bottom 3-button native iOS 26 Liquid Glass bar: `原图` | `AI 翻译` (in-place on photo) | `菜单识别` (structured dish sheet)
+/// - Independent dual-layer overlay state (`systemByIndex` vs `aiByIndex`) for instant 0ms comparison switching
 final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, UISheetPresentationControllerDelegate {
     private let appState: AppState
     private let image: UIImage
@@ -18,6 +124,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     private let initialTranslationCache: [String: String]
     private var prefetchedOCRTask: Task<[CameraTextBlock], Never>?
     private let hintedSourceLanguage: Locale.Language?
+    private let initialLiveBlocks: [CameraTextBlock]
 
     private let scrollView = UIScrollView()
     private let imageContainer = UIView()
@@ -45,7 +152,8 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     private let shareButton = UIButton(type: .system)
     private let bottomActionBar = UIStackView()
     private let compareButton = UIButton(type: .system)
-    private let analyzeFloatingButton = UIButton(type: .system)
+    private let aiTranslateButton = UIButton(type: .system)
+    private let menuRecognizeButton = UIButton(type: .system)
     private let missingPackButton = UIButton(type: .system)
     private let progressPill: UIVisualEffectView = {
         let glass = UIGlassEffect(style: .regular)
@@ -60,9 +168,15 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     private let progressSpinner = UIActivityIndicatorView(style: .medium)
     private let progressLabel = UILabel()
     private var activeTranslationTask: Task<Void, Never>?
+    private var activeAITranslateTask: Task<Void, Never>?
+    private var fullPageOCRTask: Task<[CameraTextBlock], Never>?
+    private var isFullPageOCRCompleted = false
+    private var isLocalTranslating = false
+    private var isAITranslating = false
     private var isDownloadingPack = false
 
     private var ocrBlocks: [CameraTextBlock] = []
+    private var overlayStore = PhotoOverlayTranslationStore()
     private var cachedOverlayFrames: [Int: CGRect] = [:]
     private var cachedOverlayCanvasSize: CGSize = .zero
     private var activeOverlayChips: [Int: InPlaceTranslationChip] = [:]
@@ -90,7 +204,8 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         targetLanguage: TranslationLanguage,
         initialTranslationCache: [String: String] = [:],
         prefetchedOCRTask: Task<[CameraTextBlock], Never>? = nil,
-        hintedSourceLanguage: Locale.Language? = nil
+        hintedSourceLanguage: Locale.Language? = nil,
+        initialLiveBlocks: [CameraTextBlock] = []
     ) {
         self.appState = appState
         self.image = image
@@ -99,6 +214,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         self.initialTranslationCache = initialTranslationCache
         self.prefetchedOCRTask = prefetchedOCRTask
         self.hintedSourceLanguage = hintedSourceLanguage
+        self.initialLiveBlocks = initialLiveBlocks
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -114,10 +230,11 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         localTranslationBridge.attach(to: self)
         setupCanvas()
         setupTopBar()
-        setupFloatingAnalyzeButton()
+        setupBottomActionBar()
+        seedLiveBlocksForZeroFlashIfAvailable()
         runLocalOCRAndTranslation()
         appState.refreshExchangeRatesIfNeeded()
-        // Pre-resolve OAuth credentials & warm TLS/HTTP2 socket in background so tapping "AI 解析" starts at 0ms.
+        // Pre-resolve OAuth credentials & warm TLS/HTTP2 socket in background so tapping "AI 翻译" or "菜单识别" starts at 0ms.
         cloudPrewarmTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             let creds = await self.appState.resolveOrderedAICredentials()
@@ -130,6 +247,8 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         super.viewWillDisappear(animated)
         if isBeingDismissed {
             activeTranslationTask?.cancel()
+            activeAITranslateTask?.cancel()
+            fullPageOCRTask?.cancel()
             prefetchedOCRTask?.cancel()
             preencodeTask?.cancel()
             cloudPrewarmTask?.cancel()
@@ -329,34 +448,42 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         ])
     }
 
-    private func setupFloatingAnalyzeButton() {
+    private func setupBottomActionBar() {
         updateCompareButtonAppearance()
         compareButton.accessibilityLabel = "切换原图与译文"
         compareButton.addTarget(self, action: #selector(compareToggleTapped), for: .touchUpInside)
         compareButton.translatesAutoresizingMaskIntoConstraints = false
 
-        var config = UIButton.Configuration.prominentGlass()
-        config.cornerStyle = .capsule
-        config.image = UIImage(systemName: "sparkles")
-        config.imagePadding = 8
-        config.title = "AI 解析"
-        config.baseBackgroundColor = TersoTheme.uiAccent
-        config.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 22, bottom: 12, trailing: 22)
-        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+        updateAITranslateButtonAppearance()
+        aiTranslateButton.accessibilityIdentifier = "terso.cameraAITranslateButton"
+        aiTranslateButton.accessibilityLabel = "原图 AI 翻译"
+        aiTranslateButton.addTarget(self, action: #selector(aiTranslateTapped), for: .touchUpInside)
+        aiTranslateButton.translatesAutoresizingMaskIntoConstraints = false
+
+        var menuConfig = UIButton.Configuration.glass()
+        menuConfig.cornerStyle = .capsule
+        menuConfig.image = UIImage(systemName: "menucard")
+        menuConfig.imagePadding = 5
+        menuConfig.title = "菜单识别"
+        menuConfig.titleLineBreakMode = .byClipping
+        menuConfig.contentInsets = NSDirectionalEdgeInsets(top: 11, leading: 14, bottom: 11, trailing: 14)
+        menuConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var out = incoming
-            out.font = .systemFont(ofSize: 16, weight: .semibold)
+            out.font = .systemFont(ofSize: 14, weight: .semibold)
             return out
         }
-        analyzeFloatingButton.configuration = config
-        analyzeFloatingButton.accessibilityIdentifier = "terso.cameraAnalyzeMenuButton"
-        analyzeFloatingButton.addTarget(self, action: #selector(analyzeMenuTapped), for: .touchUpInside)
-        analyzeFloatingButton.translatesAutoresizingMaskIntoConstraints = false
+        menuRecognizeButton.configuration = menuConfig
+        menuRecognizeButton.accessibilityIdentifier = "terso.cameraAnalyzeMenuButton"
+        menuRecognizeButton.accessibilityLabel = "菜单识别"
+        menuRecognizeButton.addTarget(self, action: #selector(analyzeMenuTapped), for: .touchUpInside)
+        menuRecognizeButton.translatesAutoresizingMaskIntoConstraints = false
 
         bottomActionBar.axis = .horizontal
         bottomActionBar.alignment = .fill
-        bottomActionBar.spacing = 12
+        bottomActionBar.spacing = 10
         bottomActionBar.addArrangedSubview(compareButton)
-        bottomActionBar.addArrangedSubview(analyzeFloatingButton)
+        bottomActionBar.addArrangedSubview(aiTranslateButton)
+        bottomActionBar.addArrangedSubview(menuRecognizeButton)
         bottomActionBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(bottomActionBar)
 
@@ -394,8 +521,10 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
 
         NSLayoutConstraint.activate([
             bottomActionBar.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            bottomActionBar.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 12),
+            bottomActionBar.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -12),
             bottomActionBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20),
-            bottomActionBar.heightAnchor.constraint(equalToConstant: 50),
+            bottomActionBar.heightAnchor.constraint(equalToConstant: 46),
 
             missingPackButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             missingPackButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
@@ -420,6 +549,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         } else {
             progressSpinner.stopAnimating()
             progressPill.isHidden = true
+            missingPackButton.isHidden = (missingDownloadLanguage == nil || isSheetPresented)
         }
     }
 
@@ -453,7 +583,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                 case .unsupported:
                     self.missingDownloadLanguage = nil
                     self.missingPackButton.isHidden = true
-                    self.appState.showToast("系统离线包暂不支持该语种，已自动使用 AI 翻译")
+                    self.appState.showToast("系统离线包暂不支持该语种，可点击底部「AI 翻译」")
                 case .failedOrDismissed:
                     self.appState.showToast("可在系统设置 → 翻译 → 已下载的语言中下载")
                     self.appState.openSystemSettings()
@@ -481,18 +611,44 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         var config = active ? UIButton.Configuration.prominentGlass() : UIButton.Configuration.glass()
         config.cornerStyle = .capsule
         config.image = UIImage(systemName: active ? "eye.fill" : "eye")
-        config.imagePadding = 7
+        config.imagePadding = 5
         config.title = active ? "译文" : "原图"
+        config.titleLineBreakMode = .byClipping
         if active {
             config.baseBackgroundColor = TersoTheme.uiAccent
         }
-        config.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 18, bottom: 12, trailing: 18)
+        config.contentInsets = NSDirectionalEdgeInsets(top: 11, leading: 14, bottom: 11, trailing: 14)
         config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var out = incoming
-            out.font = .systemFont(ofSize: 16, weight: .semibold)
+            out.font = .systemFont(ofSize: 14, weight: .semibold)
             return out
         }
         compareButton.configuration = config
+    }
+
+    private func updateAITranslateButtonAppearance() {
+        let showingAI = !isAITranslating
+            && !isShowingOriginalToggle
+            && overlayStore.hasAITranslations
+            && overlayStore.activeSource == .ai
+
+        var config = showingAI ? UIButton.Configuration.prominentGlass() : UIButton.Configuration.glass()
+        config.cornerStyle = .capsule
+        config.image = UIImage(systemName: "sparkles")
+        config.imagePadding = 5
+        config.title = showingAI ? "AI 译文" : "AI 翻译"
+        config.titleLineBreakMode = .byClipping
+        config.showsActivityIndicator = isAITranslating
+        if showingAI {
+            config.baseBackgroundColor = TersoTheme.uiAccent
+        }
+        config.contentInsets = NSDirectionalEdgeInsets(top: 11, leading: 14, bottom: 11, trailing: 14)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 14, weight: .semibold)
+            return out
+        }
+        aiTranslateButton.configuration = config
     }
 
     private func updateOverlayVisibility(animated: Bool) {
@@ -512,34 +668,61 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         }
     }
 
-    // MARK: - High-Speed 3-Tier Streaming OCR & In-Place Translation
+    // MARK: - Default Pure-System OCR & Local Translation (Zero Auto-AI Blocking)
 
-    private func runLocalOCRAndTranslation() {
-        activeTranslationTask?.cancel()
-        setTranslationProgress("识别中…")
+    /// 0ms shutter handoff: immediately renders already-translated live viewfinder blocks so there is
+    /// zero blank flash while high-res full-page OCR finishes in the background.
+    private func seedLiveBlocksForZeroFlashIfAvailable() {
+        let translatedLive = initialLiveBlocks.filter { block in
+            let src = block.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let dst = block.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !dst.isEmpty && dst.caseInsensitiveCompare(src) != .orderedSame
+        }
+        guard !translatedLive.isEmpty else { return }
+        ocrBlocks = translatedLive
+        overlayStore.resetForNewBlocks()
+        for (idx, block) in translatedLive.enumerated() {
+            overlayStore.systemByIndex[idx] = block.translatedText
+        }
+    }
 
-        activeTranslationTask = Task { [weak self] in
-            guard let self else { return }
-            defer { self.setTranslationProgress(nil) }
+    /// Ensures full-page high-resolution OCR runs exactly once and commits `ocrBlocks` atomically on MainActor
+    /// before either default system translation or on-demand "AI 翻译" proceeds.
+    private func ensureFullPageOCRBlocks() async -> [CameraTextBlock] {
+        if isFullPageOCRCompleted {
+            return ocrBlocks
+        }
+        if let existingTask = fullPageOCRTask {
+            return await existingTask.value
+        }
 
+        let headStart = prefetchedOCRTask
+        prefetchedOCRTask = nil
+        let sourceImage = image
+        let srcLang = sourceLanguage
+        let hintedLang = hintedSourceLanguage
+
+        let task = Task<[CameraTextBlock], Never> { @MainActor [weak self] in
             let blocks: [CameraTextBlock]
-            if let headStartTask = self.prefetchedOCRTask {
-                self.prefetchedOCRTask = nil
-                blocks = await headStartTask.value
+            if let headStart {
+                blocks = await headStart.value
             } else {
-                blocks = await VisionOCRService.recognizeBlocks(
-                    from: self.image,
-                    accurate: true,
-                    sourceLanguage: self.sourceLanguage,
-                    hintedSourceLanguage: self.hintedSourceLanguage,
-                    maxBlocks: 120
-                )
+                blocks = await Task.detached(priority: .userInteractive) {
+                    await VisionOCRService.recognizeBlocks(
+                        from: sourceImage,
+                        accurate: true,
+                        sourceLanguage: srcLang,
+                        hintedSourceLanguage: hintedLang,
+                        maxBlocks: 120
+                    )
+                }.value
             }
-            guard !Task.isCancelled else { return }
-
-            // 0ms live-camera + global phrase memory cache handoff: paint known lines immediately before Tier 1.
+            guard let self, !Task.isCancelled else { return [] }
+            self.isFullPageOCRCompleted = true
             var resolved = blocks
-            var cacheHitCount = 0
+            let preservedSource = self.overlayStore.activeSource
+            self.overlayStore.resetForNewBlocks()
+            self.overlayStore.activeSource = preservedSource
             for i in resolved.indices {
                 let src = resolved[i].sourceText
                 if let cached = self.initialTranslationCache[src]
@@ -551,18 +734,40 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                    !cached.isEmpty,
                    cached.caseInsensitiveCompare(src) != .orderedSame {
                     resolved[i].translatedText = cached
-                    cacheHitCount += 1
+                    self.overlayStore.systemByIndex[i] = cached
                 }
             }
             self.ocrBlocks = resolved
             self.sheetVC?.updateOCRBlocks(resolved)
             self.recomputeOverlayFrames(force: true)
-            if cacheHitCount > 0 {
-                self.renderOCROverlays(animateNew: false)
+            self.renderOCROverlays(animateNew: false)
+            return resolved
+        }
+        fullPageOCRTask = task
+        return await task.value
+    }
+
+    private func runLocalOCRAndTranslation() {
+        activeTranslationTask?.cancel()
+        isLocalTranslating = true
+        if !isAITranslating {
+            setTranslationProgress("识别中…")
+        }
+
+        activeTranslationTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isLocalTranslating = false
+                if !self.isAITranslating {
+                    self.setTranslationProgress(nil)
+                }
             }
 
+            let blocks = await self.ensureFullPageOCRBlocks()
+            guard !Task.isCancelled else { return }
+
             // Zero-cost background pre-encoding of ultra-light 512px/0.42 JPEG (~22–35KB, matching detail: "low")
-            // so tapping "AI 解析" uploads 3–4× faster with zero wait.
+            // so tapping "菜单识别" uploads 3–4× faster with zero wait.
             if self.preencodedLowDetailJPEG == nil && !blocks.isEmpty {
                 let sourceImage = self.image
                 self.preencodeTask?.cancel()
@@ -577,28 +782,12 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             }
             guard !blocks.isEmpty else { return }
 
-            func collectUntranslatedIndices(in current: [CameraTextBlock]) -> [Int] {
-                current.indices.filter { idx in
-                    let src = current[idx].sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let dst = current[idx].translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return LocalTranslationBridge.isTranslatableOverlayText(src)
-                        && (dst.isEmpty || dst.caseInsensitiveCompare(src) == .orderedSame)
-                }
-            }
-
-            let totalTranslatableCount = resolved.filter {
-                LocalTranslationBridge.isTranslatableOverlayText($0.sourceText)
-            }.count
-            // Visual-priority order: larger headings and higher-on-screen items translate & paint first (25–40ms).
-            let uncachedIndices = collectUntranslatedIndices(in: resolved).sorted { lhs, rhs in
-                let a = resolved[lhs].normalizedRect
-                let b = resolved[rhs].normalizedRect
-                let scoreA = a.minY - min(0.18, a.height * 2.2)
-                let scoreB = b.minY - min(0.18, b.height * 2.2)
-                if abs(scoreA - scoreB) > 0.015 {
-                    return scoreA < scoreB
-                }
-                return a.minX < b.minX
+            // Visual-priority order: larger headings and higher-on-screen items translate & paint first.
+            let uncachedIndices = PhotoAITranslationPlanner.visualPriorityIndices(in: blocks) { idx in
+                let src = blocks[idx].sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let dst = self.overlayStore.systemByIndex[idx]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return LocalTranslationBridge.isTranslatableOverlayText(src)
+                    && (dst.isEmpty || dst.caseInsensitiveCompare(src) == .orderedSame)
             }
 
             #if DEBUG
@@ -614,9 +803,9 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                 missingSourceLanguage: nil
             )
 
-            // Tier 1 (< 100ms streaming): Dominant-language zero-UI `session.translate(batch:)` for installed packs.
+            // Pure Apple Translation framework streaming batch (ZERO automatic Cloud AI or 3B fallback).
             if !uncachedIndices.isEmpty {
-                let uncachedTexts = uncachedIndices.map { resolved[$0].sourceText }
+                let uncachedTexts = uncachedIndices.map { blocks[$0].sourceText }
                 let uncachedSnapshot = uncachedIndices
                 batchResult = await self.localTranslationBridge.translate(
                     texts: uncachedTexts,
@@ -626,19 +815,21 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                     debugFixtureEnabled: fixtureOn,
                     onPartialUpdate: { [weak self] partialTexts in
                         guard let self, !Task.isCancelled else { return }
-                        var updated = self.ocrBlocks
                         var didChange = false
                         for (offset, origIdx) in uncachedSnapshot.enumerated()
-                        where partialTexts.indices.contains(offset) && updated.indices.contains(origIdx) {
+                        where partialTexts.indices.contains(offset) && self.ocrBlocks.indices.contains(origIdx) {
                             let nextText = partialTexts[offset]
-                            if updated[origIdx].translatedText != nextText {
-                                updated[origIdx].translatedText = nextText
+                            let orig = self.ocrBlocks[origIdx].sourceText
+                            if !nextText.isEmpty,
+                               nextText.caseInsensitiveCompare(orig) != .orderedSame,
+                               self.overlayStore.systemByIndex[origIdx] != nextText {
+                                self.overlayStore.systemByIndex[origIdx] = nextText
+                                self.ocrBlocks[origIdx].translatedText = nextText
                                 didChange = true
                             }
                         }
                         if didChange {
-                            self.ocrBlocks = updated
-                            self.sheetVC?.updateOCRBlocks(updated)
+                            self.sheetVC?.updateOCRBlocks(self.ocrBlocks)
                             self.renderOCROverlays()
                         }
                     }
@@ -646,13 +837,23 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                 guard !Task.isCancelled else { return }
 
                 if batchResult.texts.count == uncachedIndices.count {
-                    for (offset, origIdx) in uncachedIndices.enumerated() where resolved.indices.contains(origIdx) {
-                        resolved[origIdx].translatedText = batchResult.texts[offset]
+                    var didChange = false
+                    for (offset, origIdx) in uncachedIndices.enumerated() where self.ocrBlocks.indices.contains(origIdx) {
+                        let nextText = batchResult.texts[offset]
+                        let orig = self.ocrBlocks[origIdx].sourceText
+                        if !nextText.isEmpty,
+                           nextText.caseInsensitiveCompare(orig) != .orderedSame,
+                           self.overlayStore.systemByIndex[origIdx] != nextText {
+                            self.overlayStore.systemByIndex[origIdx] = nextText
+                            self.ocrBlocks[origIdx].translatedText = nextText
+                            didChange = true
+                        }
+                    }
+                    if didChange {
+                        self.sheetVC?.updateOCRBlocks(self.ocrBlocks)
+                        self.renderOCROverlays()
                     }
                 }
-                self.ocrBlocks = resolved
-                self.sheetVC?.updateOCRBlocks(resolved)
-                self.renderOCROverlays()
             }
 
             self.missingDownloadLanguage = batchResult.missingSourceLanguage
@@ -660,227 +861,253 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                 let langName = LocalTranslationBridge.localizedLanguageName(for: missingLang)
                 self.missingPackButton.configuration?.title = "下载\(langName)离线包"
             }
+        }
+    }
 
-            let remainingIndices = collectUntranslatedIndices(in: resolved)
-            let localTranslatedCount = max(0, totalTranslatableCount - remainingIndices.count)
+    // MARK: - On-Demand In-Place AI Photo Translation (Independent from Menu Recognition)
 
-            // Hard stop after Tier 1 whenever local offline packs already covered the photo (>= 65%
-            // or only a few stubborn proper nouns/brand names remain): NEVER stall on Cloud AI or 3B LLM!
-            if LocalTranslationBridge.shouldStopAfterLocalTranslation(
-                totalTranslatableCount: totalTranslatableCount,
-                translatedCount: localTranslatedCount,
-                missingLanguagePack: batchResult.missingLanguagePack,
-                remainingCount: remainingIndices.count
-            ) {
-                self.missingPackButton.isHidden = (batchResult.missingSourceLanguage == nil)
+    @objc private func aiTranslateTapped() {
+        // 1. Tapping while AI translation is in-flight cancels it cleanly.
+        if isAITranslating {
+            activeAITranslateTask?.cancel()
+            activeAITranslateTask = nil
+            isAITranslating = false
+            if !overlayStore.hasAITranslations {
+                overlayStore.activeSource = .system
+            }
+            setTranslationProgress(isLocalTranslating ? "识别中…" : nil)
+            updateAITranslateButtonAppearance()
+            renderOCROverlays(animateNew: false)
+            return
+        }
+
+        // 2. Once AI translations already exist on this photo, toggle AI <-> System at 0ms.
+        if overlayStore.hasAITranslations {
+            TersoHaptics.light()
+            let wasShowingOriginal = isShowingOriginalToggle
+            if wasShowingOriginal {
+                isShowingOriginalToggle = false
+                updateCompareButtonAppearance()
+                updateOverlayVisibility(animated: true)
+            }
+            overlayStore.toggleAISourceIfAvailable(wasShowingOriginal: wasShowingOriginal)
+            updateAITranslateButtonAppearance()
+            renderOCROverlays(animateNew: false)
+            return
+        }
+
+        // 3. First trigger: stream full-page in-place AI re-translation directly onto the original photo.
+        TersoHaptics.light()
+        if isShowingOriginalToggle {
+            isShowingOriginalToggle = false
+            updateCompareButtonAppearance()
+            updateOverlayVisibility(animated: true)
+        }
+        runOnDemandAITranslation()
+    }
+
+    private func runOnDemandAITranslation() {
+        activeAITranslateTask?.cancel()
+        isAITranslating = true
+        overlayStore.activeSource = .ai
+        updateAITranslateButtonAppearance()
+        setTranslationProgress("AI 翻译中…")
+
+        activeAITranslateTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isAITranslating = false
+                self.activeAITranslateTask = nil
+                self.setTranslationProgress(self.isLocalTranslating ? "识别中…" : nil)
+                self.updateAITranslateButtonAppearance()
+            }
+
+            let blocks = await self.ensureFullPageOCRBlocks()
+            guard !Task.isCancelled else { return }
+
+            let plan = PhotoAITranslationPlanner.makePlan(
+                blocks: blocks,
+                hintLanguage: self.missingDownloadLanguage ?? self.hintedSourceLanguage
+            )
+            guard !plan.uniqueInputs.isEmpty else {
+                self.overlayStore.activeSource = .system
+                self.appState.showToast("未识别到可翻译文字")
                 return
             }
 
-            self.setTranslationProgress("云端翻译中…")
-
-            // Tier 2 (Deduplicated dual-stream Cloud AI — only when offline pack is missing):
-            // Deduplicates repeated labels and splits >= 16 lines into 2 parallel streams.
             var cloudSucceeded = false
+            var lastCloudError: String?
             let credentials = await self.appState.resolveOrderedAICredentials()
+            guard !Task.isCancelled else { return }
+
             if !credentials.isEmpty {
-                var uniqueInputs: [String] = []
-                var uniqueGroups: [[Int]] = []
-                var dedupeKeyToSlot: [String: Int] = [:]
+                let groupsSnapshot = plan.uniqueGroups
+                let ranges = TersoFastNetworkSession.splitBatchRanges(totalCount: plan.uniqueInputs.count)
 
-                for idx in remainingIndices {
-                    let rawSource = resolved[idx].sourceText
-                    let normalized = LocalTranslationBridge.normalizeAllCapsForTranslation(
-                        rawSource,
-                        language: batchResult.missingSourceLanguage
-                    )
-                    let key = normalized.lowercased()
-                    if let slot = dedupeKeyToSlot[key] {
-                        uniqueGroups[slot].append(idx)
-                    } else {
-                        dedupeKeyToSlot[key] = uniqueInputs.count
-                        uniqueInputs.append(normalized)
-                        uniqueGroups.append([idx])
-                    }
-                }
-
-                if !uniqueInputs.isEmpty {
-                    let groupsSnapshot = uniqueGroups
-                    let ranges = TersoFastNetworkSession.splitBatchRanges(totalCount: uniqueInputs.count)
-                    for credential in credentials {
-                        if Task.isCancelled { return }
-                        let batchMap: [Int: String]
-                        if ranges.count > 1 {
-                            let service = self.appState.customModelService
-                            let targetLang = self.targetLanguage
-                            batchMap = await withTaskGroup(of: [Int: String].self, returning: [Int: String].self) { group in
-                                for range in ranges {
-                                    let chunk = Array(uniqueInputs[range])
-                                    let offsetBase = range.lowerBound
-                                    group.addTask {
-                                        let mapped = (try? await service.translateNumberedBatch(
+                for credential in credentials {
+                    if Task.isCancelled { return }
+                    let (batchMap, chunkError): ([Int: String], String?)
+                    if ranges.count > 1 {
+                        let service = self.appState.customModelService
+                        let targetLang = self.targetLanguage
+                        (batchMap, chunkError) = await withTaskGroup(
+                            of: ([Int: String], String?).self,
+                            returning: ([Int: String], String?).self
+                        ) { group in
+                            for range in ranges {
+                                let chunk = Array(plan.uniqueInputs[range])
+                                let offsetBase = range.lowerBound
+                                group.addTask {
+                                    do {
+                                        let mapped = try await service.translateNumberedBatch(
                                             lines: chunk,
                                             target: targetLang,
                                             credential: credential,
-                                            ttftTimeoutSeconds: 2.0,
+                                            ttftTimeoutSeconds: 2.5,
                                             onProgress: { [weak self] partialMap in
                                                 Task { @MainActor [weak self] in
                                                     guard let self, !Task.isCancelled else { return }
-                                                    self.applyDeduplicatedTranslations(
+                                                    self.applyDeduplicatedAITranslations(
                                                         partialMap,
                                                         offsetBase: offsetBase,
                                                         groups: groupsSnapshot
                                                     )
                                                 }
                                             }
-                                        )) ?? [:]
+                                        )
                                         var shifted: [Int: String] = [:]
                                         for (k, v) in mapped {
                                             shifted[k + offsetBase] = v
                                         }
-                                        return shifted
+                                        return (shifted, nil)
+                                    } catch {
+                                        return ([:], error.localizedDescription)
                                     }
                                 }
-                                var combined: [Int: String] = [:]
-                                for await part in group {
-                                    for (k, v) in part {
-                                        combined[k] = v
-                                    }
-                                }
-                                return combined
                             }
-                        } else {
-                            batchMap = (try? await self.appState.customModelService.translateNumberedBatch(
-                                lines: uniqueInputs,
+                            var combined: [Int: String] = [:]
+                            var firstError: String?
+                            for await (part, err) in group {
+                                for (k, v) in part {
+                                    combined[k] = v
+                                }
+                                if firstError == nil, let err, !err.isEmpty {
+                                    firstError = err
+                                }
+                            }
+                            return (combined, firstError)
+                        }
+                    } else {
+                        do {
+                            let mapped = try await self.appState.customModelService.translateNumberedBatch(
+                                lines: plan.uniqueInputs,
                                 target: self.targetLanguage,
                                 credential: credential,
-                                ttftTimeoutSeconds: 2.0,
+                                ttftTimeoutSeconds: 2.5,
                                 onProgress: { [weak self] partialMap in
                                     Task { @MainActor [weak self] in
                                         guard let self, !Task.isCancelled else { return }
-                                        self.applyDeduplicatedTranslations(partialMap, offsetBase: 0, groups: groupsSnapshot)
+                                        self.applyDeduplicatedAITranslations(
+                                            partialMap,
+                                            offsetBase: 0,
+                                            groups: groupsSnapshot
+                                        )
                                     }
                                 }
-                            )) ?? [:]
-                        }
-
-                        if !batchMap.isEmpty {
-                            var memoryPairs: [(String, String)] = []
-                            for (slot, text) in batchMap where groupsSnapshot.indices.contains(slot) {
-                                for targetIdx in groupsSnapshot[slot] where resolved.indices.contains(targetIdx) {
-                                    resolved[targetIdx].translatedText = text
-                                    memoryPairs.append((resolved[targetIdx].sourceText, text))
-                                }
-                            }
-                            LocalTranslationMemoryCache.shared.storeBatch(
-                                memoryPairs,
-                                source: self.sourceLanguage,
-                                target: self.targetLanguage
                             )
-                            self.ocrBlocks = resolved
-                            self.sheetVC?.updateOCRBlocks(resolved)
-                            self.renderOCROverlays()
-                            cloudSucceeded = true
-                            break
+                            (batchMap, chunkError) = (mapped, nil)
+                        } catch {
+                            (batchMap, chunkError) = ([:], error.localizedDescription)
                         }
                     }
+
+                    if !batchMap.isEmpty {
+                        self.applyDeduplicatedAITranslations(batchMap, offsetBase: 0, groups: groupsSnapshot)
+                        cloudSucceeded = true
+                        break
+                    } else if let chunkError, !chunkError.isEmpty {
+                        lastCloudError = chunkError
+                    }
                 }
             }
 
-            // If Cloud AI succeeded, stop immediately — NEVER fall into slow on-device 3B chunks.
-            if cloudSucceeded {
-                self.setTranslationProgress(nil)
-                if batchResult.missingSourceLanguage != nil {
-                    self.missingPackButton.isHidden = false
-                }
-                return
-            }
-
-            // Tier 3 (Strictly bounded single-pass fallback): ONLY when offline pack is missing AND Cloud AI failed.
-            // Hard-capped to ONE single streaming pass of at most 20 lines so the screen can never stall for 20s.
-            let model = SystemLanguageModel.default
-            let remainingAfterCloud = collectUntranslatedIndices(in: resolved)
-            if case .available = model.availability, !remainingAfterCloud.isEmpty {
-                self.setTranslationProgress("本地智能补译…")
-                let singleBatch = Array(remainingAfterCloud.prefix(20))
-                let translatedMap = await Self.translateChunkWithAppleIntelligence(
-                    blocks: resolved,
-                    indices: singleBatch,
-                    hintLanguage: batchResult.missingSourceLanguage,
-                    target: self.targetLanguage,
-                    onProgress: { [weak self] partial in
-                        Task { @MainActor [weak self] in
-                            guard let self, !Task.isCancelled else { return }
-                            var updated = self.ocrBlocks
-                            var didChange = false
-                            for (blockIdx, text) in partial where updated.indices.contains(blockIdx) {
-                                if updated[blockIdx].translatedText != text {
-                                    updated[blockIdx].translatedText = text
-                                    didChange = true
-                                }
-                            }
-                            if didChange {
-                                self.ocrBlocks = updated
-                                self.sheetVC?.updateOCRBlocks(updated)
-                                self.renderOCROverlays()
+            // Explicit bounded fallback to on-device Apple Intelligence ONLY when user tapped "AI 翻译"
+            // and Cloud AI is unconfigured or unavailable (max 30 unique lines in one streaming pass).
+            if !cloudSucceeded, !Task.isCancelled {
+                let model = SystemLanguageModel.default
+                if case .available = model.availability {
+                    self.setTranslationProgress("本地智能翻译中…")
+                    let cappedCount = min(30, plan.uniqueInputs.count)
+                    let cappedInputs = Array(plan.uniqueInputs.prefix(cappedCount))
+                    let cappedGroups = Array(plan.uniqueGroups.prefix(cappedCount))
+                    let aiMap = await Self.translateDeduplicatedLinesWithAppleIntelligence(
+                        lines: cappedInputs,
+                        target: self.targetLanguage,
+                        onProgress: { [weak self] partialMap in
+                            Task { @MainActor [weak self] in
+                                guard let self, !Task.isCancelled else { return }
+                                self.applyDeduplicatedAITranslations(partialMap, offsetBase: 0, groups: cappedGroups)
                             }
                         }
+                    )
+                    if !aiMap.isEmpty, !Task.isCancelled {
+                        self.applyDeduplicatedAITranslations(aiMap, offsetBase: 0, groups: cappedGroups)
                     }
-                )
-                if !translatedMap.isEmpty, !Task.isCancelled {
-                    for (blockIdx, text) in translatedMap {
-                        resolved[blockIdx].translatedText = text
-                    }
-                    self.ocrBlocks = resolved
-                    self.sheetVC?.updateOCRBlocks(resolved)
-                    self.renderOCROverlays()
                 }
             }
 
-            self.setTranslationProgress(nil)
-            if batchResult.missingSourceLanguage != nil {
-                self.missingPackButton.isHidden = false
+            guard !Task.isCancelled else { return }
+            if !self.overlayStore.hasAITranslations {
+                self.overlayStore.activeSource = .system
+                self.renderOCROverlays(animateNew: false)
+                if credentials.isEmpty {
+                    self.appState.showToast("请先在设置中配置 AI 模型或登录授权")
+                } else if let lastCloudError, !lastCloudError.isEmpty {
+                    self.appState.showToast(lastCloudError)
+                } else {
+                    self.appState.showToast("AI 翻译暂时不可用，请检查模型配置或额度")
+                }
             }
         }
     }
 
-    private func applyDeduplicatedTranslations(_ partialMap: [Int: String], offsetBase: Int, groups: [[Int]]) {
-        var updated = self.ocrBlocks
+    /// Writes on-demand AI translations ONLY into `overlayStore.aiByIndex` — never touches
+    /// `systemByIndex` or `LocalTranslationMemoryCache`, keeping default pure-system mode 100% isolated.
+    private func applyDeduplicatedAITranslations(_ partialMap: [Int: String], offsetBase: Int, groups: [[Int]]) {
         var didChange = false
-        for (offset, text) in partialMap {
+        for (offset, rawText) in partialMap {
             let slot = offset + offsetBase
             guard groups.indices.contains(slot) else { continue }
-            for targetIdx in groups[slot] where updated.indices.contains(targetIdx) {
-                if updated[targetIdx].translatedText != text {
-                    updated[targetIdx].translatedText = text
+            let clean = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { continue }
+            for targetIdx in groups[slot] where ocrBlocks.indices.contains(targetIdx) {
+                let orig = ocrBlocks[targetIdx].sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard clean.caseInsensitiveCompare(orig) != .orderedSame else { continue }
+                if overlayStore.aiByIndex[targetIdx] != clean {
+                    overlayStore.aiByIndex[targetIdx] = clean
                     didChange = true
                 }
             }
         }
         if didChange {
-            self.ocrBlocks = updated
-            self.sheetVC?.updateOCRBlocks(updated)
-            self.renderOCROverlays()
+            renderOCROverlays()
         }
     }
 
-    private nonisolated static func translateChunkWithAppleIntelligence(
-        blocks: [CameraTextBlock],
-        indices: [Int],
-        hintLanguage: Locale.Language?,
+    private nonisolated static func translateDeduplicatedLinesWithAppleIntelligence(
+        lines: [String],
         target: TranslationLanguage,
         onProgress: (@Sendable ([Int: String]) -> Void)? = nil
     ) async -> [Int: String] {
-        let normalizedOriginals = indices.map {
-            LocalTranslationBridge.normalizeAllCapsForTranslation(blocks[$0].sourceText, language: hintLanguage)
-        }
-        let numberedInput = normalizedOriginals.enumerated().map { offset, text in
+        guard !lines.isEmpty else { return [:] }
+        let numberedInput = lines.enumerated().map { offset, text in
             "\(offset + 1): \(text)"
         }.joined(separator: "\n")
 
         let instructions = """
-        Translate every numbered line naturally and concisely into \(target.displayName) (\(target.englishName)).
+        All numbered lines come from the same photo, sign, or menu.
+        Use context across lines to translate every line naturally and concisely into \(target.displayName) (\(target.englishName)).
         Output ONLY numbered lines in the exact format "1: <translation>" (exact same count, no explanations, no markdown).
-        Keep menu/sign translations brief and accurate.
         """
 
         do {
@@ -897,37 +1124,22 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
                     if now - lastEmitTime >= 0.12 {
                         let parsed = CustomModelService.parseNumberedBatchOutput(
                             String(latest[..<lastNL]),
-                            expectedCount: indices.count,
-                            originalLines: normalizedOriginals
+                            expectedCount: lines.count,
+                            originalLines: lines
                         )
-                        var partialMapped: [Int: String] = [:]
-                        for (offset, text) in parsed where indices.indices.contains(offset) {
-                            let blockIdx = indices[offset]
-                            if text.caseInsensitiveCompare(blocks[blockIdx].sourceText) != .orderedSame {
-                                partialMapped[blockIdx] = text
-                            }
-                        }
-                        if partialMapped.count > lastEmitCount {
-                            lastEmitCount = partialMapped.count
+                        if parsed.count > lastEmitCount {
+                            lastEmitCount = parsed.count
                             lastEmitTime = now
-                            onProgress(partialMapped)
+                            onProgress(parsed)
                         }
                     }
                 }
             }
-            let parsedByOffset = CustomModelService.parseNumberedBatchOutput(
+            return CustomModelService.parseNumberedBatchOutput(
                 latest,
-                expectedCount: indices.count,
-                originalLines: normalizedOriginals
+                expectedCount: lines.count,
+                originalLines: lines
             )
-            var mapped: [Int: String] = [:]
-            for (offset, text) in parsedByOffset where indices.indices.contains(offset) {
-                let blockIdx = indices[offset]
-                if text.caseInsensitiveCompare(blocks[blockIdx].sourceText) != .orderedSame {
-                    mapped[blockIdx] = text
-                }
-            }
-            return mapped
         } catch {
             return [:]
         }
@@ -952,8 +1164,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
 
         for (index, block) in ocrBlocks.enumerated() {
             let orig = block.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let trans = block.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let isTranslated = !trans.isEmpty && trans != orig
+            let isTranslated = overlayStore.displayedTranslation(at: index, sourceText: orig) != nil
             guard isTranslated || LocalTranslationBridge.isTranslatableOverlayText(orig) else { continue }
 
             let rawRect = CGRect(
@@ -1034,12 +1245,11 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
 
         recomputeOverlayFrames(force: false)
 
-        // If AI backfill translated a block whose frame wasn't precomputed (e.g. skipped earlier), recompute once.
+        // If a newly translated block's frame wasn't precomputed (e.g. skipped earlier), recompute once.
         let needsExtraFrame = ocrBlocks.indices.contains { index in
             let block = ocrBlocks[index]
-            let orig = block.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let trans = block.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return !trans.isEmpty && trans != orig && cachedOverlayFrames[index] == nil
+            return overlayStore.displayedTranslation(at: index, sourceText: block.sourceText) != nil
+                && cachedOverlayFrames[index] == nil
         }
         if needsExtraFrame {
             recomputeOverlayFrames(force: true)
@@ -1047,9 +1257,9 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
 
         let shouldAnimate = animateNew && !UIAccessibility.isReduceMotionEnabled
         for (index, block) in ocrBlocks.enumerated() {
-            let orig = block.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let trans = block.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trans.isEmpty, trans != orig, let frame = cachedOverlayFrames[index] else {
+            guard let trans = overlayStore.displayedTranslation(at: index, sourceText: block.sourceText),
+                  let frame = cachedOverlayFrames[index]
+            else {
                 if let obsolete = activeOverlayChips.removeValue(forKey: index) {
                     obsolete.removeFromSuperview()
                 }
@@ -1095,20 +1305,22 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     @objc private func ocrBlockTapped(_ sender: UIControl) {
         guard ocrBlocks.indices.contains(sender.tag) else { return }
         let block = ocrBlocks[sender.tag]
-        let alert = UIAlertController(title: block.translatedText, message: block.sourceText, preferredStyle: .actionSheet)
+        let displayed = overlayStore.displayedTranslation(at: sender.tag, sourceText: block.sourceText)
+            ?? block.translatedText
+        let alert = UIAlertController(title: displayed, message: block.sourceText, preferredStyle: .actionSheet)
         alert.addAction(UIAlertAction(title: "复制", style: .default) { [weak self] _ in
-            UIPasteboard.general.string = block.translatedText
+            UIPasteboard.general.string = displayed
             self?.appState.showToast("已复制")
         })
         alert.addAction(UIAlertAction(title: "朗读", style: .default) { [weak self] _ in
             guard let self else { return }
-            self.appState.speechSynthesizer.toggleSpeak(block.translatedText, language: self.targetLanguage, identifier: "camera.ocr.\(block.id)")
+            self.appState.speechSynthesizer.toggleSpeak(displayed, language: self.targetLanguage, identifier: "camera.ocr.\(block.id)")
         })
         alert.addAction(UIAlertAction(title: "收藏", style: .default) { [weak self] _ in
             guard let self else { return }
             self.appState.saveCameraFavorite(
                 sourceText: block.sourceText,
-                translatedText: block.translatedText,
+                translatedText: displayed,
                 source: self.sourceLanguage,
                 target: self.targetLanguage
             )
@@ -1193,31 +1405,6 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             applyCameraFocus()
         } else {
             UIView.animate(springDuration: 0.42, bounce: 0.14, animations: applyCameraFocus)
-        }
-    }
-
-    /// Backfills accurate AI-translated dish names into matching photo OCR overlays so dismissing
-    /// the menu sheet or clearing focus displays culinary translations instead of literal machine fragments.
-    func syncDishesToOCROverlays(_ dishes: [MenuDishItem]) {
-        guard !dishes.isEmpty, !ocrBlocks.isEmpty else { return }
-        var updated = ocrBlocks
-        var didChange = false
-        for dish in dishes {
-            let translated = dish.translatedName.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !translated.isEmpty,
-                  translated.caseInsensitiveCompare(dish.originalName) != .orderedSame
-            else { continue }
-            if let match = MenuDishLocator.locateOCRMatch(for: dish, in: updated, minScore: 0.55),
-               updated.indices.contains(match.blockIndex),
-               updated[match.blockIndex].translatedText != translated {
-                updated[match.blockIndex].translatedText = translated
-                didChange = true
-            }
-        }
-        if didChange {
-            ocrBlocks = updated
-            sheetVC?.updateOCRBlocks(updated)
-            renderOCROverlays()
         }
     }
 
@@ -1315,7 +1502,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         }
     }
 
-    // MARK: - On-Demand Native Menu Sheet
+    // MARK: - On-Demand Native Menu Sheet (Strictly Decoupled from In-Place Overlay Layers)
 
     @objc private func analyzeMenuTapped() {
         guard !isSheetPresented else { return }
@@ -1341,9 +1528,6 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             preencodedLowDetailJPEG: preencodedLowDetailJPEG,
             onFocusDish: { [weak self] dish, index, allDishes in
                 self?.focusOnDish(dish, at: index, in: allDishes)
-            },
-            onMenuDishesResolved: { [weak self] dishes in
-                self?.syncDishesToOCROverlays(dishes)
             },
             onOpenSettings: { [weak self] in
                 guard let self else { return }
@@ -1405,6 +1589,10 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         sheetVC = nil
         sheetNav = nil
         clearDishHighlight()
+        updateCompareButtonAppearance()
+        updateAITranslateButtonAppearance()
+        renderOCROverlays(animateNew: false)
+        missingPackButton.isHidden = (missingDownloadLanguage == nil || !progressPill.isHidden)
 
         bottomActionBar.isHidden = false
         bottomActionBar.alpha = 0
@@ -1426,6 +1614,9 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     // MARK: - Top Bar Actions
 
     @objc private func closeTapped() {
+        activeTranslationTask?.cancel()
+        activeAITranslateTask?.cancel()
+        fullPageOCRTask?.cancel()
         localTranslationBridge.cancel()
         appState.speechSynthesizer.stop()
         dismiss(animated: true)
@@ -1434,6 +1625,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     @objc private func compareToggleTapped() {
         isShowingOriginalToggle.toggle()
         updateCompareButtonAppearance()
+        updateAITranslateButtonAppearance()
         updateOverlayVisibility(animated: true)
     }
 
@@ -1525,7 +1717,6 @@ final class MenuAnalysisSheetViewController: UIViewController {
     private let model = MenuSheetModel()
     private var preencodedLowDetailJPEG: Data?
     private let onFocusDish: (MenuDishItem?, Int?, [MenuDishItem]) -> Void
-    private let onMenuDishesResolved: ([MenuDishItem]) -> Void
     private let onOpenSettings: () -> Void
     private let onCloseSheet: () -> Void
     private var analysisTask: Task<Void, Never>?
@@ -1539,7 +1730,6 @@ final class MenuAnalysisSheetViewController: UIViewController {
         initialOCRBlocks: [CameraTextBlock],
         preencodedLowDetailJPEG: Data? = nil,
         onFocusDish: @escaping (MenuDishItem?, Int?, [MenuDishItem]) -> Void,
-        onMenuDishesResolved: @escaping ([MenuDishItem]) -> Void,
         onOpenSettings: @escaping () -> Void,
         onCloseSheet: @escaping () -> Void
     ) {
@@ -1549,7 +1739,6 @@ final class MenuAnalysisSheetViewController: UIViewController {
         self.model.ocrBlocks = initialOCRBlocks
         self.preencodedLowDetailJPEG = preencodedLowDetailJPEG
         self.onFocusDish = onFocusDish
-        self.onMenuDishesResolved = onMenuDishesResolved
         self.onOpenSettings = onOpenSettings
         self.onCloseSheet = onCloseSheet
         super.init(nibName: nil, bundle: nil)
@@ -1628,13 +1817,13 @@ final class MenuAnalysisSheetViewController: UIViewController {
     private func updateNavigationBar() {
         switch model.phase {
         case .analyzing:
-            navigationItem.title = "解析中"
+            navigationItem.title = "菜单识别"
             navigationItem.leftBarButtonItem = nil
             navigationItem.rightBarButtonItems = [
                 UIBarButtonItem(title: "关闭", style: .plain, target: self, action: #selector(closeBarTapped)),
             ]
         case .failure:
-            navigationItem.title = "解析失败"
+            navigationItem.title = "菜单识别失败"
             navigationItem.leftBarButtonItem = nil
             navigationItem.rightBarButtonItems = [
                 UIBarButtonItem(title: "关闭", style: .plain, target: self, action: #selector(closeBarTapped)),
@@ -1783,7 +1972,6 @@ final class MenuAnalysisSheetViewController: UIViewController {
                 self.model.phase = .result(result)
                 self.updateNavigationBar()
                 if result.isMenu, !result.dishes.isEmpty {
-                    self.onMenuDishesResolved(result.dishes)
                     if !self.hasAutoFocusedFirstDish || self.model.selectedDishID == nil {
                         self.hasAutoFocusedFirstDish = true
                         let first = result.dishes[0]
@@ -1799,7 +1987,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
             } catch {
                 guard !Task.isCancelled else { return }
                 self.model.isStreamingMore = false
-                self.model.phase = .failure(.requestFailed("菜单解析失败"))
+                self.model.phase = .failure(.requestFailed("菜单识别失败"))
                 self.updateNavigationBar()
             }
         }
@@ -2153,7 +2341,7 @@ private struct MenuAnalysisSheetView: View {
         VStack(spacing: 12) {
             ProgressView()
                 .controlSize(.regular)
-            Text("正在解析…")
+            Text("正在识别菜单…")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }
@@ -2162,7 +2350,7 @@ private struct MenuAnalysisSheetView: View {
 
     private func failureView(_ failure: MenuAnalysisFailure) -> some View {
         ContentUnavailableView {
-            Label(failure.errorDescription ?? "解析失败", systemImage: "exclamationmark.triangle")
+            Label(failure.errorDescription ?? "菜单识别失败", systemImage: "exclamationmark.triangle")
         } actions: {
             switch failure {
             case .missingAICredential:

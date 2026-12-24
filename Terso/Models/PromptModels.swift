@@ -11,7 +11,7 @@ enum PromptTarget: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .appleIntelligence: "Apple 智能翻译"
         case .cloudAI: "云端 AI 翻译"
-        case .menuVision: "AI 菜单解析"
+        case .menuVision: "菜单识别"
         }
     }
 
@@ -19,7 +19,7 @@ enum PromptTarget: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .appleIntelligence: "Apple 智能"
         case .cloudAI: "云端 AI"
-        case .menuVision: "菜单解析"
+        case .menuVision: "菜单识别"
         }
     }
 

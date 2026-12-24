@@ -714,7 +714,7 @@ final class CameraTranslateViewController: UIViewController {
                 self.appState.showToast("离线语言包已就绪")
             case .unsupported:
                 self.liveDownloadPackButton.isHidden = true
-                self.appState.showToast("苹果系统暂不支持该语种离线包，拍照即可极速云端翻译")
+                self.appState.showToast("苹果系统暂不支持该语种离线包，拍照后可点「AI 翻译」")
             case .failedOrDismissed:
                 self.appState.showToast("可在系统设置 → 翻译 → 已下载的语言中下载")
                 self.appState.openSystemSettings()
@@ -734,7 +734,8 @@ final class CameraTranslateViewController: UIViewController {
     private func presentFrozenPhoto(
         _ image: UIImage,
         prefetchedOCRTask: Task<[CameraTextBlock], Never>? = nil,
-        hintedSourceLanguage: Locale.Language? = nil
+        hintedSourceLanguage: Locale.Language? = nil,
+        initialLiveBlocks: [CameraTextBlock] = []
     ) {
         let normalized: UIImage
         if image.imageOrientation == .up && max(image.size.width, image.size.height) <= 1440 {
@@ -749,7 +750,8 @@ final class CameraTranslateViewController: UIViewController {
             targetLanguage: appState.cameraTargetLanguage,
             initialTranslationCache: translationCache,
             prefetchedOCRTask: prefetchedOCRTask,
-            hintedSourceLanguage: hintedSourceLanguage
+            hintedSourceLanguage: hintedSourceLanguage,
+            initialLiveBlocks: initialLiveBlocks
         )
         frozenVC.modalPresentationStyle = .fullScreen
         frozenVC.modalTransitionStyle = .crossDissolve
@@ -965,6 +967,9 @@ extension CameraTranslateViewController: AVCaptureVideoDataOutputSampleBufferDel
                 }
             } else {
                 self.liveDownloadPackButton.isHidden = true
+                if cacheHitCount > 0 {
+                    return
+                }
             }
 
             self.liveBlocks = resolvedBlocks
@@ -1072,10 +1077,12 @@ extension CameraTranslateViewController: AVCapturePhotoCaptureDelegate, PHPicker
                 }
             }
             Task { @MainActor [weak self] in
-                self?.presentFrozenPhoto(
+                guard let self else { return }
+                self.presentFrozenPhoto(
                     displayImage,
                     prefetchedOCRTask: prefetchedOCRTask,
-                    hintedSourceLanguage: hintedLang
+                    hintedSourceLanguage: hintedLang,
+                    initialLiveBlocks: self.liveBlocks
                 )
             }
         }

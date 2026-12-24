@@ -12,7 +12,7 @@ enum MenuAnalysisFailure: LocalizedError, Equatable, Sendable {
         switch self {
         case .missingAICredential: "菜单识图需登录 ChatGPT / OpenRouter 或配置云端识图模型"
         case .visionUnsupported: "当前模型不支持识图"
-        case .requestFailed(let detail): detail.isEmpty ? "菜单解析失败" : detail
+        case .requestFailed(let detail): detail.isEmpty ? "菜单识别失败" : detail
         }
     }
 }
@@ -817,7 +817,7 @@ nonisolated struct MenuAnalysisService: Sendable {
         if let lastFailure {
             throw lastFailure
         }
-        throw credentials.isEmpty ? MenuAnalysisFailure.missingAICredential : MenuAnalysisFailure.requestFailed("菜单解析失败")
+        throw credentials.isEmpty ? MenuAnalysisFailure.missingAICredential : MenuAnalysisFailure.requestFailed("菜单识别失败")
     }
 
     /// Safe on-device Apple Intelligence fallback using ONLY `SystemLanguageModel.default`
@@ -1137,7 +1137,7 @@ nonisolated struct MenuAnalysisService: Sendable {
         }
         effortsToTry.append(nil)
 
-        var lastError: MenuAnalysisFailure = .requestFailed("菜单解析失败")
+        var lastError: MenuAnalysisFailure = .requestFailed("菜单识别失败")
         for effort in effortsToTry {
             do {
                 return try await performCloudVisionAttempt(
