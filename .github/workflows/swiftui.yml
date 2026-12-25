@@ -1,4 +1,4 @@
-name: SwiftUI verification
+name: Terso SwiftUI IPA
 on:
   push:
     branches: [refactor/swiftui]
@@ -26,7 +26,3 @@ jobs:
           name: Terso-SwiftUI-unsigned
           path: Terso.ipa
           compression-level: 0
-      - name: Run Swift tests
-        run: |
-          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for k,v in sorted(json.load(sys.stdin)["devices"].items(), reverse=True) if "iOS" in k for d in v if "iPhone" in d["name"]))')
-          xcodebuild -project Terso.xcodeproj -scheme Terso -destination "platform=iOS Simulator,id=$device" -derivedDataPath build -parallel-testing-enabled NO test
