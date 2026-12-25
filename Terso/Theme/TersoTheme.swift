@@ -7,7 +7,7 @@ enum TersoTheme {
     static let uiAccent = UIColor { traits in
         traits.userInterfaceStyle == .dark
             ? UIColor(red: 58/255, green: 196/255, blue: 216/255, alpha: 1) // #3AC4D8
-            : UIColor(red: 44/255, green: 110/255, blue: 133/255, alpha: 1) // #2C6E85
+            : UIColor(red: 0, green: traits.accessibilityContrast == .high ? 0.39 : 0.65, blue: traits.accessibilityContrast == .high ? 0.43 : 0.70, alpha: 1)
     }
 
     /// Backwards-compatible alias used across existing views.

@@ -6,7 +6,6 @@ enum TersoTab: Int, Hashable {
     case translate = 0
     case camera = 1
     case conversation = 2
-    case history = 3
 }
 
 enum TranslationEngine: String, CaseIterable, Identifiable, Codable, Sendable {

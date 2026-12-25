@@ -4,6 +4,7 @@ struct TranslateScreen: View {
     @Bindable var appState: AppState
     @State private var source = LocalizedTextView()
     @State private var target = LocalizedTextView()
+    @State private var history = false
     @State private var picker: LanguageSide?
     @State private var preview: TranslationPreview?
 
@@ -25,14 +26,41 @@ struct TranslateScreen: View {
         )
         .navigationTitle("翻译")
         .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button("收藏与历史", systemImage: "list.bullet") { history = true }
+                    .tint(.primary)
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 if appState.isSourceFocused {
                     Button("完成", systemImage: "keyboard.chevron.compact.down") {
                         source.resignFirstResponder()
                         target.resignFirstResponder()
                     }
-                } else { SettingsButton(state: appState) }
+                } else {
+                    Menu("更多", systemImage: "ellipsis") {
+                        if appState.sourceText.isEmpty && appState.translatedText.isEmpty {
+                            PasteButton(payloadType: String.self) { values in
+                                if let text = values.first { appState.pasteSource(text) }
+                            }
+                        }
+                        if !appState.activeOutputText.isEmpty && !appState.isTranslating {
+                            Section {
+                                ShareLink(item: appState.activeOutputText)
+                                if appState.includeUsageNote, let note = appState.usageNote, !note.isEmpty {
+                                    Toggle("显示本句说明", isOn: $appState.isUsageNoteExpanded)
+                                }
+                                Button("清空", systemImage: "trash", role: .destructive) { appState.clearSource() }
+                            } header: { Text(appState.lastUsedEngineLabel ?? "译文") }
+                        }
+                        Toggle("自动切换键盘", isOn: $appState.autoSwitchKeyboard)
+                        Toggle("表达说明", isOn: $appState.includeUsageNote)
+                        SettingsButton(state: appState)
+                    }.tint(.primary)
+                }
             }
+        }
+        .sheet(isPresented: $history) {
+            NavigationStack { HistoryScreen(state: appState) }
         }
         .sheet(item: $picker) { side in
             LanguageList(side: side, state: appState)

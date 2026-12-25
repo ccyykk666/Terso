@@ -34,7 +34,7 @@ final class StateObserver {
 }
 
 /// Shared translation tasks using Apple's `.translationTask` modifier (SwiftUI-only API)
-/// into the UIKit root hierarchy for both single-text fallback and batch camera OCR.
+/// at the app root for both single-text fallback and batch camera OCR.
 private struct SystemTranslationBridgeView: View {
     @Bindable var appState: AppState
 
@@ -137,11 +137,8 @@ struct TersoRoot: View {
             Tab("对话", systemImage: "bubble.left.and.bubble.right", value: TersoTab.conversation) {
                 NavigationStack { ConversationScreen(state: state) }
             }
-            Tab("历史", systemImage: "clock", value: TersoTab.history) {
-                NavigationStack { HistoryScreen(state: state) }
-            }
         }
-        .tint(state.selectedTab == .camera ? .white : TersoTheme.accent)
+        .tint(TersoTheme.accent)
         .background { SystemTranslationBridgeView(appState: state).allowsHitTesting(false) }
         .onChange(of: state.selectedTab) {
             state.speechRecognizer.stopRecording()

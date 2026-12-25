@@ -19,14 +19,18 @@ struct ConversationScreen: View {
                 if focus != .bottom {
                     half(.top).rotationEffect(.degrees(state.isTopFlipped && focus == nil ? 180 : 0))
                 }
-                Divider()
+                if focus == nil { swapControl }
                 if focus != .top { half(.bottom) }
             } else {
                 transcript
-                VStack(spacing: 8) {
-                    composer(.top)
-                    composer(.bottom)
-                }.padding().background(.bar)
+                VStack(spacing: 6) {
+                    if focus != .bottom {
+                        composer(.top).padding(.trailing, 48)
+                    }
+                    if focus != .top {
+                        composer(.bottom).padding(.leading, 48)
+                    }
+                }.padding(.horizontal, 16).padding(.vertical, 10)
             }
         }
         .background(Color(uiColor: .systemGroupedBackground))
@@ -58,30 +62,38 @@ struct ConversationScreen: View {
         }
     }
 
+    private var swapControl: some View {
+        Divider().overlay {
+            Button("翻转上半屏", systemImage: state.isTopFlipped ? "arrow.up.arrow.down" : "arrow.down.arrow.up") {
+                state.isTopFlipped.toggle()
+            }
+            .buttonStyle(.glass).buttonBorderShape(.circle).labelStyle(.iconOnly)
+        }
+    }
+
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 14) {
                     ForEach(state.conversationTurns) { turn in
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(turn.sourceText).foregroundStyle(.secondary)
-                            if turn.isStreaming && turn.translatedText.isEmpty { ProgressView() }
-                            else { Text(turn.translatedText).font(.title3.weight(.medium)) }
-                            if !turn.translatedText.isEmpty { play(turn, original: false) }
+                        HStack(spacing: 6) {
+                            if turn.side == .bottom { playback(turn) }
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(turn.sourceText).font(.title3.weight(.semibold))
+                                if turn.isStreaming && turn.translatedText.isEmpty { ProgressView() }
+                                else {
+                                    Text(turn.translatedText).font(.title3.weight(.semibold))
+                                        .foregroundStyle(TersoTheme.accent)
+                                }
+                            }
+                            .textSelection(.enabled).padding(16)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: bubble(turn.side))
+                            if turn.side == .top { playback(turn) }
                         }
-                        .textSelection(.enabled).padding()
-                        .background(turn.side == .top ? Color(uiColor: .secondarySystemGroupedBackground) : TersoTheme.accent.opacity(0.12),
-                                    in: RoundedRectangle(cornerRadius: 20))
                         .frame(maxWidth: .infinity, alignment: turn.side == .top ? .leading : .trailing)
                         .id(turn.id)
                     }
                 }.padding()
-            }
-            .overlay {
-                if state.conversationTurns.isEmpty {
-                    ContentUnavailableView("开始对话", systemImage: "bubble.left.and.bubble.right",
-                        description: Text("选择双方的语言，然后输入文字或点按麦克风。"))
-                }
             }
             .scrollDismissesKeyboard(.interactively)
             .defaultScrollAnchor(.bottom, for: .initialOffset)
@@ -91,6 +103,17 @@ struct ConversationScreen: View {
                 }
             }
         }
+    }
+
+    private func playback(_ turn: ConversationTurn) -> some View {
+        SpeechButton(state: state, text: turn.translatedText,
+                     language: .language(forCode: turn.targetLanguageCode), id: turn.id.uuidString)
+            .disabled(turn.translatedText.isEmpty)
+    }
+
+    private func bubble(_ side: Side) -> UnevenRoundedRectangle {
+        UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: side == .top ? 5 : 22,
+                               bottomTrailingRadius: side == .bottom ? 5 : 22, topTrailingRadius: 22)
     }
 
     private func half(_ side: Side) -> some View {
@@ -123,29 +146,36 @@ struct ConversationScreen: View {
         let recording = state.speechRecognizer.activeTag == tag && state.speechRecognizer.isRecording
         let send = !draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !recording
         return HStack {
-            Menu {
-                ForEach(TranslationLanguage.concreteLanguages) { choice in
-                    Button {
-                        if side == .top {
-                            if choice == state.bottomLanguage { state.bottomLanguage = language }
-                            state.topLanguage = choice
-                        } else {
-                            if choice == state.topLanguage { state.topLanguage = language }
-                            state.bottomLanguage = choice
+            VStack(alignment: .leading, spacing: 4) {
+                Menu {
+                    ForEach(TranslationLanguage.concreteLanguages) { choice in
+                        Button {
+                            if side == .top {
+                                if choice == state.bottomLanguage { state.bottomLanguage = language }
+                                state.topLanguage = choice
+                            } else {
+                                if choice == state.topLanguage { state.topLanguage = language }
+                                state.bottomLanguage = choice
+                            }
+                        } label: {
+                            if choice == language { Label(choice.displayName, systemImage: "checkmark") }
+                            else { Text(choice.displayName) }
                         }
-                    } label: {
-                        if choice == language { Label(choice.displayName, systemImage: "checkmark") }
-                        else { Text(choice.displayName) }
                     }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(language.displayName).font(.subheadline.weight(.semibold))
+                        Image(systemName: "chevron.up.chevron.down").font(.caption2).foregroundStyle(.secondary)
+                    }.foregroundStyle(.primary).frame(minHeight: 28)
                 }
-            } label: { Text(language.shortName).font(.headline).frame(minHeight: 44) }
-            .disabled(state.speechRecognizer.isRecording)
-            ConversationEditor(text: draft, focus: $focus, side: side, language: language,
-                               automatic: state.autoSwitchKeyboard) {
-                state.submitConversationText(draft.wrappedValue, from: side)
-                draft.wrappedValue = ""
+                .disabled(state.speechRecognizer.isRecording)
+                ConversationEditor(text: draft, focus: $focus, side: side, language: language,
+                                   automatic: state.autoSwitchKeyboard) {
+                    state.submitConversationText(draft.wrappedValue, from: side)
+                    draft.wrappedValue = ""
+                }
+                .allowsHitTesting(!recording)
             }
-            .allowsHitTesting(!recording)
             Button {
                 if send {
                     state.submitConversationText(draft.wrappedValue, from: side)
@@ -163,12 +193,12 @@ struct ConversationScreen: View {
                 Image(systemName: send ? "arrow.up" : (recording ? "stop.fill" : "mic.fill"))
                     .frame(width: 32, height: 32)
             }
-            .buttonStyle(.glassProminent).buttonBorderShape(.circle)
+            .buttonStyle(.glassProminent).buttonBorderShape(.circle).controlSize(.regular)
             .tint(recording ? .red : TersoTheme.accent)
             .disabled(state.speechRecognizer.isRecording && !recording)
             .accessibilityLabel(send ? "发送" : (recording ? "停止录音" : "语音输入"))
         }
-        .padding(.leading, 14).padding(.trailing, 6).padding(.vertical, 6)
-        .background(.background, in: RoundedRectangle(cornerRadius: 26))
+        .padding(.leading, 16).padding(.trailing, 12).padding(.vertical, 8)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: bubble(side))
     }
 }

@@ -14,7 +14,7 @@ struct LanguageEditor: UIViewRepresentable {
         textView.minHeight = 64
         textView.maxHeight = 220
         textView.textColor = source ? .label : TersoTheme.uiAccent
-        textView.placeholderColor = .placeholderText
+        textView.placeholderColor = source ? .placeholderText : TersoTheme.uiAccent.withAlphaComponent(0.30)
         textView.accessibilityIdentifier = source ? "terso.sourceTextInput" : "terso.targetTextInput"
         return textView
     }
@@ -26,8 +26,10 @@ struct LanguageEditor: UIViewRepresentable {
         if view.placeholderText != placeholder { view.placeholderText = placeholder }
         view.autoSwitchKeyboardEnabled = state.autoSwitchKeyboard
         view.locale = source ? state.effectiveKeyboardLocale : state.effectiveTargetKeyboardLocale
-        let style: UIFont.TextStyle = text.count > 80 ? .body : .title2
-        let font = UIFont.preferredFont(forTextStyle: style, compatibleWith: view.traitCollection)
+        let long = text.count > 56
+        let style: UIFont.TextStyle = long ? .title3 : .title2
+        let base = UIFont.systemFont(ofSize: long ? 20 : 26, weight: .semibold)
+        let font = UIFontMetrics(forTextStyle: style).scaledFont(for: base, compatibleWith: view.traitCollection)
         if view.font != font { view.font = font }
         if view.markedTextRange == nil, view.text != text {
             view.text = text

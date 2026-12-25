@@ -49,13 +49,16 @@ struct CameraScreen: View {
                     }.padding(.top)
                 }
                 .overlay(alignment: .bottom) { languages.padding(.bottom, 10) }
+                .overlay(alignment: .topTrailing) {
+                    Button(controls.zoom) { controls.scanner?.zoomToggleTapped() }
+                        .buttonStyle(.glass).controlSize(.small).labelStyle(.titleOnly).disabled(!controls.available)
+                        .accessibilityLabel("缩放 \(controls.zoom)")
+                        .padding(12)
+                }
             let actions = compact ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout())
             actions {
                 Button("相册", systemImage: "photo.on.rectangle") { controls.scanner?.albumTapped() }
                 Spacer()
-                Button(controls.zoom) { controls.scanner?.zoomToggleTapped() }
-                    .labelStyle(.titleOnly).disabled(!controls.available)
-                    .accessibilityLabel("缩放 \(controls.zoom)")
                 Button {
                     controls.scanner?.shutterTapped()
                 } label: {
@@ -76,7 +79,7 @@ struct CameraScreen: View {
             .padding(compact ? .vertical : .horizontal, 16)
         }
         .padding(.bottom, 8)
-        .background(.black).environment(\.colorScheme, .dark)
+        .background(.black).environment(\.colorScheme, .dark).tint(.white)
     }
 
     private var languages: some View {
@@ -94,6 +97,6 @@ struct CameraScreen: View {
                 }
             }
         }
-        .font(.headline).padding(.horizontal, 20).padding(.vertical, 4).glassEffect()
+        .font(.subheadline.weight(.semibold)).padding(.horizontal, 16).glassEffect()
     }
 }

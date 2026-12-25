@@ -2,8 +2,9 @@ import SwiftUI
 
 struct HistoryScreen: View {
     let state: AppState
+    @Environment(\.dismiss) private var dismiss
     @State private var records: [TranslationRecord] = []
-    @State private var favorites = false
+    @State private var favorites = true
     @State private var query = ""
     @State private var confirm = false
 
@@ -38,6 +39,8 @@ struct HistoryScreen: View {
             }
             ForEach(results) { record in
                 row(record)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(RoundedRectangle(cornerRadius: 22).fill(Color(uiColor: .secondarySystemGroupedBackground)).padding(.vertical, 4))
                     .swipeActions {
                         Button("删除", systemImage: "trash", role: .destructive) { state.deleteRecord(record) }
                     }
@@ -47,12 +50,12 @@ struct HistoryScreen: View {
                     }
             }
         }
-        .navigationTitle("历史")
+        .navigationTitle(favorites ? "个人收藏" : "历史记录")
         .searchable(text: $query, prompt: "搜索原文、译文或语言")
         .toolbar {
             Button("清除未收藏记录", systemImage: "trash") { confirm = true }
                 .disabled(!records.contains { !$0.isFavorite })
-            SettingsButton(state: state)
+            Button("关闭", systemImage: "xmark") { dismiss() }
         }
         .confirmationDialog("收藏将保留，其他记录将永久删除。", isPresented: $confirm, titleVisibility: .visible) {
             Button("清除未收藏记录", role: .destructive) { state.clearUnfavoritedHistory() }
@@ -62,30 +65,28 @@ struct HistoryScreen: View {
 
     private func row(_ record: TranslationRecord) -> some View {
         let id = "history.\(record.id)"
-        let playing = state.speechSynthesizer.speakingIdentifier == id
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(record.normalizedPairLabel)
-                Spacer()
-                Text(record.createdAt, style: .relative)
-            }.font(.caption).foregroundStyle(.secondary)
-            Button { state.loadRecordIntoCanvas(record) } label: {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(record.sourceText).foregroundStyle(.secondary)
-                    Text(record.translatedText).font(.headline)
-                }
-                .multilineTextAlignment(.leading).lineLimit(3)
-                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityHint("在翻译页打开")
-            HStack {
-                Button(playing ? "停止" : "朗读", systemImage: playing ? "stop.fill" : "speaker.wave.2") {
-                    state.speechSynthesizer.toggleSpeak(record.translatedText, language: record.targetLanguage, identifier: id)
-                }
-                Spacer()
+        return VStack(alignment: .leading, spacing: 12) {
+            SavedPhrase(state: state, language: record.sourceLanguage, text: record.sourceText,
+                        id: id + ".original", translated: false)
+            Divider()
+            SavedPhrase(state: state, language: record.targetLanguage, text: record.translatedText,
+                        id: id + ".translated", translated: true)
+            HStack(spacing: 4) {
                 Button(record.isFavorite ? "取消收藏" : "收藏", systemImage: record.isFavorite ? "star.fill" : "star") {
                     state.toggleFavorite(record: record)
-                }.tint(record.isFavorite ? TersoTheme.favoriteGold : TersoTheme.accent)
-            }.buttonStyle(.borderless).font(.subheadline).frame(minHeight: 44)
-        }.padding(.top, 6)
+                }
+                Button("复制", systemImage: "doc.on.doc") {
+                    UIPasteboard.general.string = record.translatedText
+                    AccessibilityNotification.Announcement("已复制").post()
+                }
+                Spacer()
+                Button("在翻译页打开", systemImage: "arrow.up.forward") {
+                    state.loadRecordIntoCanvas(record)
+                    dismiss()
+                }
+            }
+            .labelStyle(.iconOnly).buttonStyle(TranslationActionStyle())
+            .font(.title3).foregroundStyle(TersoTheme.accent).padding(.horizontal, -8)
+        }.padding(.top, 8)
     }
 }
