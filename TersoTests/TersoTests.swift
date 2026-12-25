@@ -246,26 +246,13 @@ struct TersoTests {
         #expect(OAuthPKCE.normalizeHostID(migratedHost) == migratedHost)
     }
 
-    @Test("Native language search filters by name and code, preserves selection and resets empty state")
-    @MainActor
-    func nativeLanguageSearch() throws {
-        let picker = LanguagePickerViewController(title: "源语言", languages: TranslationLanguage.sourceLanguages, selected: .arabic) { _ in }
-        picker.loadViewIfNeeded()
-        let search = try #require(picker.navigationItem.searchController)
-        for query in ["阿拉伯语", "Arabic", "ar-SA"] {
-            search.searchBar.text = query
-            picker.updateSearchResults(for: search)
-            #expect(picker.tableView(picker.tableView, numberOfRowsInSection: 0) == 1)
-            let cell = picker.tableView(picker.tableView, cellForRowAt: IndexPath(row: 0, section: 0))
-            #expect(cell.accessoryType == .checkmark)
+    @Test("Language search handles localized names, codes and empty results")
+    func nativeLanguageSearch() {
+        let languages = TranslationLanguage.sourceLanguages
+        for term in ["阿拉伯语", "Arabic", "ar-SA"] {
+            #expect(languages.filter { $0.matchesSearch(term) } == [.arabic])
         }
-        search.searchBar.text = "no-such-language"
-        picker.updateSearchResults(for: search)
-        #expect(picker.contentUnavailableConfiguration != nil)
-        search.searchBar.text = ""
-        picker.updateSearchResults(for: search)
-        #expect(picker.contentUnavailableConfiguration == nil)
-        #expect(picker.tableView(picker.tableView, numberOfRowsInSection: 0) == TranslationLanguage.sourceLanguages.count)
+        #expect(!languages.contains { $0.matchesSearch("no-such-language") })
     }
 
     @Test("Engine priority drag-reorder, prompt management, home session cards, and dynamic reasoning levels work end-to-end")

@@ -189,7 +189,6 @@ final class CameraTranslateViewController: UIViewController {
 
     // MARK: - Camera Controls State
     private var isFlashOn = false
-    private var zoomLevel: Double = 1.0
     private var liveMissingLanguage: Locale.Language?
     private var isDownloadingLanguagePack = false
     private var permissionUnavailableView: UIContentUnavailableView?
@@ -197,20 +196,7 @@ final class CameraTranslateViewController: UIViewController {
     // MARK: - Views
     private let viewfinderContainer = UIView()
     private let scannerHostContainer = UIView()
-    private let languagePill: UIVisualEffectView = {
-        let glass = UIGlassEffect(style: .regular)
-        glass.isInteractive = true
-        return UIVisualEffectView(effect: glass)
-    }()
-    private let sourceLangButton = UIButton(type: .system)
-    private let swapLangButton = UIButton(type: .system)
-    private let targetLangButton = UIButton(type: .system)
-    private let zoomButton = UIButton(type: .system)
-    private let liveDownloadPackButton = UIButton(type: .system)
-    private let bottomControls = UIView()
-    private let albumButton = UIButton(type: .system)
-    private let shutterButton = ShutterButton()
-    private let flashButton = UIButton(type: .system)
+    weak var controls: CameraControls?
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
@@ -241,7 +227,6 @@ final class CameraTranslateViewController: UIViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         isViewVisible = true
-        navigationController?.setNavigationBarHidden(true, animated: animated)
         checkPermissionAndStartScanner()
     }
 
@@ -273,30 +258,6 @@ final class CameraTranslateViewController: UIViewController {
         scannerHostContainer.translatesAutoresizingMaskIntoConstraints = false
         viewfinderContainer.addSubview(scannerHostContainer)
 
-        var dlCfg = UIButton.Configuration.glass()
-        dlCfg.cornerStyle = .capsule
-        dlCfg.image = UIImage(systemName: "arrow.down.circle")
-        dlCfg.imagePadding = 6
-        dlCfg.title = "下载离线语言包可实时翻译"
-        dlCfg.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 14, bottom: 7, trailing: 14)
-        dlCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-            var out = incoming
-            out.font = .systemFont(ofSize: 13, weight: .semibold)
-            return out
-        }
-        liveDownloadPackButton.configuration = dlCfg
-        liveDownloadPackButton.isHidden = true
-        liveDownloadPackButton.addTarget(self, action: #selector(liveDownloadPackTapped), for: .touchUpInside)
-        liveDownloadPackButton.translatesAutoresizingMaskIntoConstraints = false
-        viewfinderContainer.addSubview(liveDownloadPackButton)
-
-        setupLanguageCapsule()
-        setupZoomButton()
-
-        bottomControls.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(bottomControls)
-        setupBottomControls()
-
         let stageGuide = UILayoutGuide()
         view.addLayoutGuide(stageGuide)
 
@@ -307,13 +268,8 @@ final class CameraTranslateViewController: UIViewController {
         aspect43.priority = UILayoutPriority(999)
 
         NSLayoutConstraint.activate([
-            bottomControls.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 28),
-            bottomControls.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -28),
-            bottomControls.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14),
-            bottomControls.heightAnchor.constraint(equalToConstant: 78),
-
             stageGuide.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            stageGuide.bottomAnchor.constraint(equalTo: bottomControls.topAnchor, constant: -8),
+            stageGuide.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
             stageGuide.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             stageGuide.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
@@ -329,114 +285,6 @@ final class CameraTranslateViewController: UIViewController {
             scannerHostContainer.leadingAnchor.constraint(equalTo: viewfinderContainer.leadingAnchor),
             scannerHostContainer.trailingAnchor.constraint(equalTo: viewfinderContainer.trailingAnchor),
 
-            liveDownloadPackButton.centerXAnchor.constraint(equalTo: viewfinderContainer.centerXAnchor),
-            liveDownloadPackButton.topAnchor.constraint(equalTo: viewfinderContainer.topAnchor, constant: 14),
-        ])
-    }
-
-    private func setupLanguageCapsule() {
-        languagePill.layer.cornerRadius = 20
-        languagePill.clipsToBounds = true
-        languagePill.translatesAutoresizingMaskIntoConstraints = false
-        viewfinderContainer.addSubview(languagePill)
-
-        sourceLangButton.showsMenuAsPrimaryAction = true
-        sourceLangButton.accessibilityIdentifier = "terso.cameraSourceLanguage"
-
-        swapLangButton.setImage(
-            UIImage(systemName: "arrow.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)),
-            for: .normal
-        )
-        swapLangButton.tintColor = .white.withAlphaComponent(0.85)
-        swapLangButton.accessibilityLabel = "互换语言"
-        swapLangButton.addTarget(self, action: #selector(swapLanguagesTapped), for: .touchUpInside)
-
-        targetLangButton.showsMenuAsPrimaryAction = true
-        targetLangButton.accessibilityIdentifier = "terso.cameraTargetLanguage"
-
-        let pillStack = UIStackView(arrangedSubviews: [sourceLangButton, swapLangButton, targetLangButton])
-        pillStack.axis = .horizontal
-        pillStack.alignment = .center
-        pillStack.spacing = 10
-        pillStack.translatesAutoresizingMaskIntoConstraints = false
-        languagePill.contentView.addSubview(pillStack)
-
-        NSLayoutConstraint.activate([
-            languagePill.centerXAnchor.constraint(equalTo: viewfinderContainer.centerXAnchor),
-            languagePill.bottomAnchor.constraint(equalTo: viewfinderContainer.bottomAnchor, constant: -14),
-            languagePill.heightAnchor.constraint(equalToConstant: 40),
-            languagePill.leadingAnchor.constraint(greaterThanOrEqualTo: viewfinderContainer.leadingAnchor, constant: 14),
-
-            pillStack.leadingAnchor.constraint(equalTo: languagePill.contentView.leadingAnchor, constant: 14),
-            pillStack.trailingAnchor.constraint(equalTo: languagePill.contentView.trailingAnchor, constant: -14),
-            pillStack.topAnchor.constraint(equalTo: languagePill.contentView.topAnchor),
-            pillStack.bottomAnchor.constraint(equalTo: languagePill.contentView.bottomAnchor),
-        ])
-    }
-
-    private func setupZoomButton() {
-        var zoomConfig = UIButton.Configuration.glass()
-        zoomConfig.cornerStyle = .capsule
-        zoomConfig.title = "1×"
-        zoomConfig.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
-        zoomConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-            var out = incoming
-            out.font = .systemFont(ofSize: 12, weight: .semibold)
-            return out
-        }
-        zoomButton.configuration = zoomConfig
-        zoomButton.accessibilityLabel = "切换焦距"
-        zoomButton.translatesAutoresizingMaskIntoConstraints = false
-        zoomButton.addTarget(self, action: #selector(zoomToggleTapped), for: .touchUpInside)
-        viewfinderContainer.addSubview(zoomButton)
-
-        NSLayoutConstraint.activate([
-            zoomButton.trailingAnchor.constraint(equalTo: viewfinderContainer.trailingAnchor, constant: -12),
-            zoomButton.centerYAnchor.constraint(equalTo: languagePill.centerYAnchor),
-            zoomButton.heightAnchor.constraint(equalToConstant: 36),
-            zoomButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 38),
-            languagePill.trailingAnchor.constraint(lessThanOrEqualTo: zoomButton.leadingAnchor, constant: -8),
-        ])
-    }
-
-    private func setupBottomControls() {
-        var albumConfig = UIButton.Configuration.glass()
-        albumConfig.cornerStyle = .capsule
-        albumConfig.image = UIImage(systemName: "photo.on.rectangle")
-        albumButton.configuration = albumConfig
-        albumButton.accessibilityLabel = "相册"
-        albumButton.accessibilityIdentifier = "terso.cameraAlbumButton"
-        albumButton.translatesAutoresizingMaskIntoConstraints = false
-        albumButton.addTarget(self, action: #selector(albumTapped), for: .touchUpInside)
-        bottomControls.addSubview(albumButton)
-
-        shutterButton.translatesAutoresizingMaskIntoConstraints = false
-        shutterButton.accessibilityLabel = "拍照并定格翻译"
-        shutterButton.accessibilityIdentifier = "terso.cameraShutterButton"
-        shutterButton.addTarget(self, action: #selector(shutterTapped), for: .touchUpInside)
-        bottomControls.addSubview(shutterButton)
-
-        updateFlashButtonAppearance()
-        flashButton.accessibilityLabel = "手电筒"
-        flashButton.translatesAutoresizingMaskIntoConstraints = false
-        flashButton.addTarget(self, action: #selector(flashTapped), for: .touchUpInside)
-        bottomControls.addSubview(flashButton)
-
-        NSLayoutConstraint.activate([
-            flashButton.leadingAnchor.constraint(equalTo: bottomControls.leadingAnchor, constant: 4),
-            flashButton.centerYAnchor.constraint(equalTo: bottomControls.centerYAnchor),
-            flashButton.widthAnchor.constraint(equalToConstant: 48),
-            flashButton.heightAnchor.constraint(equalToConstant: 48),
-
-            shutterButton.centerXAnchor.constraint(equalTo: bottomControls.centerXAnchor),
-            shutterButton.centerYAnchor.constraint(equalTo: bottomControls.centerYAnchor),
-            shutterButton.widthAnchor.constraint(equalToConstant: 72),
-            shutterButton.heightAnchor.constraint(equalToConstant: 72),
-
-            albumButton.trailingAnchor.constraint(equalTo: bottomControls.trailingAnchor, constant: -4),
-            albumButton.centerYAnchor.constraint(equalTo: bottomControls.centerYAnchor),
-            albumButton.widthAnchor.constraint(equalToConstant: 48),
-            albumButton.heightAnchor.constraint(equalToConstant: 48),
         ])
     }
 
@@ -446,25 +294,6 @@ final class CameraTranslateViewController: UIViewController {
         }
     }
 
-    private func configureLanguageMenuButton(_ button: UIButton, title: String) {
-        var cfg = UIButton.Configuration.plain()
-        cfg.title = title
-        cfg.baseForegroundColor = .white
-        cfg.image = UIImage(
-            systemName: "chevron.up.chevron.down",
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
-        )
-        cfg.imagePlacement = .trailing
-        cfg.imagePadding = 4
-        cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 2, bottom: 4, trailing: 2)
-        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-            var out = incoming
-            out.font = .systemFont(ofSize: 15, weight: .semibold)
-            return out
-        }
-        button.configuration = cfg
-    }
-
     private func syncLanguageButtons() {
         let src = appState.cameraSourceLanguage
         let dst = appState.cameraTargetLanguage
@@ -472,20 +301,6 @@ final class CameraTranslateViewController: UIViewController {
         let targetChanged = (lastObservedTargetLanguage != nil && lastObservedTargetLanguage != dst)
         lastObservedSourceLanguage = src
         lastObservedTargetLanguage = dst
-
-        configureLanguageMenuButton(sourceLangButton, title: src.shortName)
-        configureLanguageMenuButton(targetLangButton, title: dst.shortName)
-
-        sourceLangButton.menu = UIMenu(children: TranslationLanguage.sourceLanguages.map { lang in
-            UIAction(title: lang.displayName, state: lang == src ? .on : .off) { [weak self] _ in
-                self?.appState.cameraSourceLanguage = lang
-            }
-        })
-        targetLangButton.menu = UIMenu(children: TranslationLanguage.concreteLanguages.map { lang in
-            UIAction(title: lang.displayName, state: lang == dst ? .on : .off) { [weak self] _ in
-                self?.appState.cameraTargetLanguage = lang
-            }
-        })
 
         if sourceChanged {
             handleSourceLanguageChanged()
@@ -497,7 +312,7 @@ final class CameraTranslateViewController: UIViewController {
     private func handleSourceLanguageChanged() {
         liveDetectedLanguageTracker.clear()
         liveMissingLanguage = nil
-        liveDownloadPackButton.isHidden = true
+        controls?.downloadTitle = nil
         cancelLiveTranslationTasks()
         translationCache.removeAll()
         clearAROverlays(clearTracked: true)
@@ -511,7 +326,7 @@ final class CameraTranslateViewController: UIViewController {
 
     private func handleTargetLanguageChanged() {
         liveMissingLanguage = nil
-        liveDownloadPackButton.isHidden = true
+        controls?.downloadTitle = nil
         cancelLiveTranslationTasks()
         translationCache.removeAll()
         clearAROverlays(clearTracked: false)
@@ -609,7 +424,6 @@ final class CameraTranslateViewController: UIViewController {
 
         dataScanner = scanner
         activeScannerSourceLanguage = source
-        zoomLevel = 1.0
         updateZoomButtonTitle(for: 1.0)
         view.layoutIfNeeded()
         updateScannerRegionOfInterest()
@@ -685,38 +499,20 @@ final class CameraTranslateViewController: UIViewController {
         ])
         permissionUnavailableView = unavailable
 
-        shutterButton.isEnabled = false
-        shutterButton.alpha = 0.45
-        flashButton.isEnabled = false
-        zoomButton.isEnabled = false
+        controls?.available = false
     }
 
     private func hideUnavailableState() {
         permissionUnavailableView?.removeFromSuperview()
         permissionUnavailableView = nil
-        shutterButton.isEnabled = true
-        shutterButton.alpha = 1.0
-        flashButton.isEnabled = true
-        zoomButton.isEnabled = true
-    }
-
-    // MARK: - Controls Actions
-
-    @objc private func swapLanguagesTapped() {
-        appState.swapCameraLanguages()
+        controls?.available = true
     }
 
     private func updateFlashButtonAppearance() {
-        var cfg = isFlashOn ? UIButton.Configuration.prominentGlass() : UIButton.Configuration.glass()
-        cfg.cornerStyle = .capsule
-        cfg.image = UIImage(systemName: isFlashOn ? "flashlight.on.fill" : "flashlight.off.fill")
-        if isFlashOn {
-            cfg.baseBackgroundColor = TersoTheme.uiFavoriteGold
-        }
-        flashButton.configuration = cfg
+        controls?.torch = isFlashOn
     }
 
-    @objc private func flashTapped() {
+    func flashTapped() {
         let nextState = !isFlashOn
         isFlashOn = nextState
         updateFlashButtonAppearance()
@@ -768,7 +564,7 @@ final class CameraTranslateViewController: UIViewController {
         }
     }
 
-    @objc private func zoomToggleTapped() {
+    func zoomToggleTapped() {
         guard let scanner = dataScanner else { return }
         let target: Double = scanner.zoomFactor < 1.5 ? 2.0 : 1.0
         let clamped = min(max(target, scanner.minZoomFactor), scanner.maxZoomFactor)
@@ -777,18 +573,17 @@ final class CameraTranslateViewController: UIViewController {
     }
 
     private func updateZoomButtonTitle(for factor: Double) {
-        zoomLevel = factor
         let label = factor < 1.05
             ? "1×"
             : String(format: "%.1f×", factor).replacingOccurrences(of: ".0×", with: "×")
-        zoomButton.configuration?.title = label
+        controls?.zoom = label
     }
 
-    @objc private func shutterTapped() {
+    func shutterTapped() {
         guard !isCapturingPhoto, let scanner = dataScanner else { return }
         TersoHaptics.medium()
         isCapturingPhoto = true
-        shutterButton.isEnabled = false
+        controls?.capturing = true
 
         let containerBounds = scanner.view.bounds
         let liveSnapshotBlocks = makeInitialLiveBlocksSnapshot(in: containerBounds)
@@ -799,7 +594,7 @@ final class CameraTranslateViewController: UIViewController {
             guard let self else { return }
             defer {
                 self.isCapturingPhoto = false
-                self.shutterButton.isEnabled = (self.permissionUnavailableView == nil)
+                self.controls?.capturing = false
             }
             do {
                 let capturedImage = try await scanner.capturePhoto()
@@ -832,15 +627,14 @@ final class CameraTranslateViewController: UIViewController {
         }
     }
 
-    @objc private func liveDownloadPackTapped() {
+    func liveDownloadPackTapped() {
         guard !isDownloadingLanguagePack else { return }
         guard let lang = liveMissingLanguage else {
             appState.openSystemSettings()
             return
         }
         isDownloadingLanguagePack = true
-        liveDownloadPackButton.isEnabled = false
-        liveDownloadPackButton.configuration?.showsActivityIndicator = true
+        controls?.downloading = true
         localTranslationBridge.triggerLanguagePackDownload(
             source: lang,
             target: appState.cameraTargetLanguage,
@@ -848,12 +642,11 @@ final class CameraTranslateViewController: UIViewController {
         ) { [weak self] outcome in
             guard let self else { return }
             self.isDownloadingLanguagePack = false
-            self.liveDownloadPackButton.isEnabled = true
-            self.liveDownloadPackButton.configuration?.showsActivityIndicator = false
+            self.controls?.downloading = false
             switch outcome {
             case .installed:
                 self.liveMissingLanguage = nil
-                self.liveDownloadPackButton.isHidden = true
+                self.controls?.downloadTitle = nil
                 self.translationCache.removeAll()
                 self.clearAROverlays(clearTracked: false)
                 self.appState.showToast("离线语言包已就绪")
@@ -862,7 +655,7 @@ final class CameraTranslateViewController: UIViewController {
                     self.scheduleIncrementalTranslation(for: ids)
                 }
             case .unsupported:
-                self.liveDownloadPackButton.isHidden = true
+                self.controls?.downloadTitle = nil
                 self.appState.showToast("苹果系统暂不支持该语种离线包，拍照后可点「AI 翻译」")
             case .failedOrDismissed:
                 self.appState.showToast("可在系统设置 → 翻译 → 已下载的语言中下载")
@@ -871,7 +664,7 @@ final class CameraTranslateViewController: UIViewController {
         }
     }
 
-    @objc private func albumTapped() {
+    func albumTapped() {
         var config = PHPickerConfiguration()
         config.selectionLimit = 1
         config.filter = .images
@@ -1076,10 +869,9 @@ final class CameraTranslateViewController: UIViewController {
             self.liveMissingLanguage = batch.missingSourceLanguage
             if let missingLang = batch.missingSourceLanguage, batch.missingLanguagePack {
                 let langName = LocalTranslationBridge.localizedLanguageName(for: missingLang)
-                self.liveDownloadPackButton.configuration?.title = "下载\(langName)离线包"
-                self.liveDownloadPackButton.isHidden = false
+                self.controls?.downloadTitle = "下载\(langName)离线包"
             } else if batch.translatedCount > 0 {
-                self.liveDownloadPackButton.isHidden = true
+                self.controls?.downloadTitle = nil
             }
 
             if batch.texts.count == uncachedUnique.count {
@@ -1343,60 +1135,6 @@ extension CameraTranslateViewController: PHPickerViewControllerDelegate {
                 completion(raw.tersoNormalizedUpright(maxDimension: 1440))
             } else {
                 completion(nil)
-            }
-        }
-    }
-}
-
-// MARK: - Apple-style Liquid Glass Shutter Button
-
-private final class ShutterButton: UIControl {
-    private let glassHalo: UIVisualEffectView = {
-        let glass = UIGlassEffect(style: .regular)
-        glass.isInteractive = true
-        return UIVisualEffectView(effect: glass)
-    }()
-    private let innerRing = UIView()
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-
-        glassHalo.isUserInteractionEnabled = false
-        glassHalo.layer.cornerRadius = 36
-        glassHalo.clipsToBounds = true
-        glassHalo.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(glassHalo)
-
-        innerRing.isUserInteractionEnabled = false
-        innerRing.backgroundColor = .clear
-        innerRing.layer.borderColor = UIColor.white.cgColor
-        innerRing.layer.borderWidth = 3.5
-        innerRing.layer.cornerRadius = 22
-        innerRing.translatesAutoresizingMaskIntoConstraints = false
-        glassHalo.contentView.addSubview(innerRing)
-
-        NSLayoutConstraint.activate([
-            glassHalo.topAnchor.constraint(equalTo: topAnchor),
-            glassHalo.bottomAnchor.constraint(equalTo: bottomAnchor),
-            glassHalo.leadingAnchor.constraint(equalTo: leadingAnchor),
-            glassHalo.trailingAnchor.constraint(equalTo: trailingAnchor),
-
-            innerRing.centerXAnchor.constraint(equalTo: glassHalo.contentView.centerXAnchor),
-            innerRing.centerYAnchor.constraint(equalTo: glassHalo.contentView.centerYAnchor),
-            innerRing.widthAnchor.constraint(equalToConstant: 44),
-            innerRing.heightAnchor.constraint(equalToConstant: 44),
-        ])
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override var isHighlighted: Bool {
-        didSet {
-            UIView.animate(springDuration: 0.18, bounce: 0.2) {
-                self.innerRing.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.88, y: 0.88) : .identity
             }
         }
     }
