@@ -1,0 +1,22 @@
+name: Publish Terso IPA 51828651809
+on:
+  push:
+    branches: [release/ipa-51828651809]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51828651809
+          name: Terso-SwiftUI-unsigned
+      - name: Publish SwiftUI preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create ipa-51828651809 Terso.ipa --target d80d8551c779cdc8349dbf64d55aa841cad027d8 --title 'Terso · SwiftUI 预览版' --notes '重新设计翻译、相机、对话、历史与设置界面，保留自动切换键盘。仅供试用，尚未完成真机验证。适用于 iOS 26.0 及以上版本，需自行签名。' --prerelease
