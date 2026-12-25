@@ -1,4 +1,5 @@
 import Observation
+import SwiftData
 import SwiftUI
 import Translation
 import UIKit
@@ -94,7 +95,6 @@ private struct SystemTranslationBridgeView: View {
         }
     }
 }
-import SwiftData
 
 @main
 struct TersoApp: App {
@@ -126,6 +126,7 @@ struct TersoRoot: View {
     @Bindable var state: AppState
 
     var body: some View {
+        @Bindable var recognizer = state.speechRecognizer
         TabView(selection: $state.selectedTab) {
             Tab("翻译", systemImage: "translate", value: TersoTab.translate) {
                 NavigationStack { TranslateScreen(appState: state) }
@@ -149,7 +150,7 @@ struct TersoRoot: View {
         .sheet(isPresented: $state.isSettingsPresented) {
             SettingsScreen(state: state).tint(TersoTheme.accent)
         }
-        .alert("需要麦克风与语音识别权限", isPresented: $state.speechRecognizer.permissionDenied) {
+        .alert("需要麦克风与语音识别权限", isPresented: $recognizer.permissionDenied) {
             Button("打开设置") { state.openSystemSettings() }
             Button("取消", role: .cancel) {}
         } message: {

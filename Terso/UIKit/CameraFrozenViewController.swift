@@ -180,26 +180,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     private var focusedDish: MenuDishItem?
     private var focusedBox: NormalizedBox?
 
-    private let topBar = UIView()
-    private let closeButton = UIButton(type: .system)
-    private let shareButton = UIButton(type: .system)
-    private let bottomActionBar = UIStackView()
-    private let compareButton = UIButton(type: .system)
-    private let aiTranslateButton = UIButton(type: .system)
-    private let menuRecognizeButton = UIButton(type: .system)
-    private let missingPackButton = UIButton(type: .system)
-    private let progressPill: UIVisualEffectView = {
-        let glass = UIGlassEffect(style: .regular)
-        let v = UIVisualEffectView(effect: glass)
-        v.layer.cornerRadius = 16
-        v.layer.cornerCurve = .continuous
-        v.clipsToBounds = true
-        v.isHidden = true
-        v.isUserInteractionEnabled = false
-        return v
-    }()
-    private let progressSpinner = UIActivityIndicatorView(style: .medium)
-    private let progressLabel = UILabel()
+    private let controls = PhotoControls()
     private var activeTranslationTask: Task<Void, Never>?
     private var activeAITranslateTask: Task<Void, Never>?
     private var fullPageOCRTask: Task<[CameraTextBlock], Never>?
@@ -217,7 +198,6 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     private var preencodeTask: Task<Void, Never>?
     private var cloudPrewarmTask: Task<Void, Never>?
     private var sheetVC: MenuAnalysisSheetViewController?
-    private var sheetNav: UINavigationController?
     private var isSheetPresented = false
     private var isShowingOriginalToggle = false
     private var isLongPressingOriginal = false
@@ -262,8 +242,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         view.backgroundColor = .black
         localTranslationBridge.attach(to: self)
         setupCanvas()
-        setupTopBar()
-        setupBottomActionBar()
+        installControls()
         seedLiveBlocksForZeroFlashIfAvailable()
         runLocalOCRAndTranslation()
         appState.refreshExchangeRatesIfNeeded()
@@ -447,143 +426,43 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         }
     }
 
-    private func setupTopBar() {
-        topBar.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(topBar)
-
-        closeButton.configuration = makeNativeGlassCircleConfig(symbol: "xmark")
-        closeButton.accessibilityLabel = "重拍"
-        closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
-        closeButton.translatesAutoresizingMaskIntoConstraints = false
-        topBar.addSubview(closeButton)
-
-        shareButton.configuration = makeNativeGlassCircleConfig(symbol: "square.and.arrow.up")
-        shareButton.accessibilityLabel = "分享"
-        shareButton.addTarget(self, action: #selector(shareTapped), for: .touchUpInside)
-        shareButton.translatesAutoresizingMaskIntoConstraints = false
-        topBar.addSubview(shareButton)
-
-        NSLayoutConstraint.activate([
-            topBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-            topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            topBar.heightAnchor.constraint(equalToConstant: 44),
-
-            closeButton.leadingAnchor.constraint(equalTo: topBar.leadingAnchor),
-            closeButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            closeButton.widthAnchor.constraint(equalToConstant: 44),
-            closeButton.heightAnchor.constraint(equalToConstant: 44),
-
-            shareButton.trailingAnchor.constraint(equalTo: topBar.trailingAnchor),
-            shareButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            shareButton.widthAnchor.constraint(equalToConstant: 44),
-            shareButton.heightAnchor.constraint(equalToConstant: 44),
-        ])
+    private func installControls() {
+        let header = HStack {
+            Button("重拍", systemImage: "xmark") { [weak self] in self?.closeTapped() }
+            Spacer()
+            Button("分享原图", systemImage: "square.and.arrow.up") { [weak self] in self?.shareTapped() }
+        }
+        .labelStyle(.iconOnly).buttonStyle(.glass).controlSize(.large)
+        .padding(.horizontal, 16)
+        let actions = PhotoActions(controls: controls, state: appState,
+            compare: { [weak self] in self?.compareToggleTapped() },
+            translate: { [weak self] in self?.aiTranslateTapped() },
+            menu: { [weak self] in self?.analyzeMenuTapped() },
+            download: { [weak self] in self?.openLanguagePackSettings() })
+        mount(header, top: true)
+        mount(actions, top: false)
     }
 
-    private func setupBottomActionBar() {
-        updateCompareButtonAppearance()
-        compareButton.accessibilityLabel = "切换原图与译文"
-        compareButton.addTarget(self, action: #selector(compareToggleTapped), for: .touchUpInside)
-        compareButton.translatesAutoresizingMaskIntoConstraints = false
-
-        updateAITranslateButtonAppearance()
-        aiTranslateButton.accessibilityIdentifier = "terso.cameraAITranslateButton"
-        aiTranslateButton.accessibilityLabel = "原图 AI 翻译"
-        aiTranslateButton.addTarget(self, action: #selector(aiTranslateTapped), for: .touchUpInside)
-        aiTranslateButton.translatesAutoresizingMaskIntoConstraints = false
-
-        var menuConfig = UIButton.Configuration.glass()
-        menuConfig.cornerStyle = .capsule
-        menuConfig.image = UIImage(systemName: "menucard")
-        menuConfig.imagePadding = 5
-        menuConfig.title = "菜单识别"
-        menuConfig.titleLineBreakMode = .byClipping
-        menuConfig.contentInsets = NSDirectionalEdgeInsets(top: 11, leading: 14, bottom: 11, trailing: 14)
-        menuConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-            var out = incoming
-            out.font = .systemFont(ofSize: 14, weight: .semibold)
-            return out
-        }
-        menuRecognizeButton.configuration = menuConfig
-        menuRecognizeButton.accessibilityIdentifier = "terso.cameraAnalyzeMenuButton"
-        menuRecognizeButton.accessibilityLabel = "菜单识别"
-        menuRecognizeButton.addTarget(self, action: #selector(analyzeMenuTapped), for: .touchUpInside)
-        menuRecognizeButton.translatesAutoresizingMaskIntoConstraints = false
-
-        bottomActionBar.axis = .horizontal
-        bottomActionBar.alignment = .fill
-        bottomActionBar.spacing = 10
-        bottomActionBar.addArrangedSubview(compareButton)
-        bottomActionBar.addArrangedSubview(aiTranslateButton)
-        bottomActionBar.addArrangedSubview(menuRecognizeButton)
-        bottomActionBar.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(bottomActionBar)
-
-        var missingCfg = UIButton.Configuration.glass()
-        missingCfg.cornerStyle = .capsule
-        missingCfg.image = UIImage(systemName: "arrow.down.circle")
-        missingCfg.imagePadding = 6
-        missingCfg.title = "下载离线语言包"
-        missingCfg.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 14, bottom: 7, trailing: 14)
-        missingCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-            var out = incoming
-            out.font = .systemFont(ofSize: 13, weight: .semibold)
-            return out
-        }
-        missingPackButton.configuration = missingCfg
-        missingPackButton.isHidden = true
-        missingPackButton.addTarget(self, action: #selector(openLanguagePackSettings), for: .touchUpInside)
-        missingPackButton.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(missingPackButton)
-
-        progressSpinner.color = .white
-        progressSpinner.transform = CGAffineTransform(scaleX: 0.8, y: 0.8)
-        progressLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        progressLabel.textColor = .white
-        progressLabel.text = "识别中…"
-
-        let progressStack = UIStackView(arrangedSubviews: [progressSpinner, progressLabel])
-        progressStack.axis = .horizontal
-        progressStack.alignment = .center
-        progressStack.spacing = 6
-        progressStack.translatesAutoresizingMaskIntoConstraints = false
-        progressPill.contentView.addSubview(progressStack)
-        progressPill.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(progressPill)
-
+    private func mount<Content: View>(_ content: Content, top: Bool) {
+        let host = UIHostingController(rootView: content.tint(.white))
+        host.sizingOptions = .intrinsicContentSize
+        addChild(host)
+        host.view.translatesAutoresizingMaskIntoConstraints = false
+        host.view.backgroundColor = .clear
+        view.addSubview(host.view)
+        let safe = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            bottomActionBar.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            bottomActionBar.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 12),
-            bottomActionBar.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -12),
-            bottomActionBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20),
-            bottomActionBar.heightAnchor.constraint(equalToConstant: 46),
-
-            missingPackButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            missingPackButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-
-            progressPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            progressPill.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
-            progressPill.heightAnchor.constraint(equalToConstant: 32),
-
-            progressStack.leadingAnchor.constraint(equalTo: progressPill.contentView.leadingAnchor, constant: 12),
-            progressStack.trailingAnchor.constraint(equalTo: progressPill.contentView.trailingAnchor, constant: -14),
-            progressStack.topAnchor.constraint(equalTo: progressPill.contentView.topAnchor),
-            progressStack.bottomAnchor.constraint(equalTo: progressPill.contentView.bottomAnchor),
+            host.view.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+            host.view.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
+            top ? host.view.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8)
+                : host.view.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -12)
         ])
+        host.didMove(toParent: self)
     }
 
     private func setTranslationProgress(_ text: String?) {
-        if let text {
-            progressLabel.text = text
-            progressSpinner.startAnimating()
-            progressPill.isHidden = false
-            missingPackButton.isHidden = true
-        } else {
-            progressSpinner.stopAnimating()
-            progressPill.isHidden = true
-            missingPackButton.isHidden = (missingDownloadLanguage == nil || isSheetPresented)
-        }
+        controls.progress = text
+        controls.needsPack = missingDownloadLanguage != nil
     }
 
     @objc private func openLanguagePackSettings() {
@@ -596,8 +475,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         let trigger: () -> Void = { [weak self] in
             guard let self else { return }
             self.isDownloadingPack = true
-            self.missingPackButton.isEnabled = false
-            self.missingPackButton.configuration?.showsActivityIndicator = true
+            self.controls.downloading = true
             self.localTranslationBridge.triggerLanguagePackDownload(
                 source: lang,
                 target: self.targetLanguage,
@@ -605,17 +483,16 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             ) { [weak self] outcome in
                 guard let self else { return }
                 self.isDownloadingPack = false
-                self.missingPackButton.isEnabled = true
-                self.missingPackButton.configuration?.showsActivityIndicator = false
+                self.controls.downloading = false
                 switch outcome {
                 case .installed:
                     self.missingDownloadLanguage = nil
-                    self.missingPackButton.isHidden = true
+                    self.controls.needsPack = false
                     self.appState.showToast("离线语言包已就绪，正在刷新译文")
                     self.runLocalOCRAndTranslation()
                 case .unsupported:
                     self.missingDownloadLanguage = nil
-                    self.missingPackButton.isHidden = true
+                    self.controls.needsPack = false
                     self.appState.showToast("系统离线包暂不支持该语种，可点击底部「AI 翻译」")
                 case .failedOrDismissed:
                     self.appState.showToast("可在系统设置 → 翻译 → 已下载的语言中下载")
@@ -632,56 +509,13 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         }
     }
 
-    private func makeNativeGlassCircleConfig(symbol: String) -> UIButton.Configuration {
-        var config = UIButton.Configuration.glass()
-        config.cornerStyle = .capsule
-        config.image = UIImage(systemName: symbol)
-        return config
-    }
-
     private func updateCompareButtonAppearance() {
-        let active = isShowingOriginalToggle
-        var config = active ? UIButton.Configuration.prominentGlass() : UIButton.Configuration.glass()
-        config.cornerStyle = .capsule
-        config.image = UIImage(systemName: active ? "eye.fill" : "eye")
-        config.imagePadding = 5
-        config.title = active ? "译文" : "原图"
-        config.titleLineBreakMode = .byClipping
-        if active {
-            config.baseBackgroundColor = TersoTheme.uiAccent
-        }
-        config.contentInsets = NSDirectionalEdgeInsets(top: 11, leading: 14, bottom: 11, trailing: 14)
-        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-            var out = incoming
-            out.font = .systemFont(ofSize: 14, weight: .semibold)
-            return out
-        }
-        compareButton.configuration = config
+        controls.original = isShowingOriginalToggle
     }
 
     private func updateAITranslateButtonAppearance() {
-        let showingAI = !isAITranslating
-            && !isShowingOriginalToggle
-            && overlayStore.hasAITranslations
-            && overlayStore.activeSource == .ai
-
-        var config = showingAI ? UIButton.Configuration.prominentGlass() : UIButton.Configuration.glass()
-        config.cornerStyle = .capsule
-        config.image = UIImage(systemName: "sparkles")
-        config.imagePadding = 5
-        config.title = showingAI ? "AI 译文" : "AI 翻译"
-        config.titleLineBreakMode = .byClipping
-        config.showsActivityIndicator = isAITranslating
-        if showingAI {
-            config.baseBackgroundColor = TersoTheme.uiAccent
-        }
-        config.contentInsets = NSDirectionalEdgeInsets(top: 11, leading: 14, bottom: 11, trailing: 14)
-        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
-            var out = incoming
-            out.font = .systemFont(ofSize: 14, weight: .semibold)
-            return out
-        }
-        aiTranslateButton.configuration = config
+        controls.translating = isAITranslating
+        controls.showingAI = !isShowingOriginalToggle && overlayStore.hasAITranslations && overlayStore.activeSource == .ai
     }
 
     private func updateOverlayVisibility(animated: Bool) {
@@ -892,7 +726,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             self.missingDownloadLanguage = batchResult.missingSourceLanguage
             if let missingLang = batchResult.missingSourceLanguage {
                 let langName = LocalTranslationBridge.localizedLanguageName(for: missingLang)
-                self.missingPackButton.configuration?.title = "下载\(langName)离线包"
+                self.controls.packTitle = "下载\(langName)离线包"
             }
         }
     }
@@ -1563,15 +1397,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
         guard !isSheetPresented else { return }
         TersoHaptics.light()
         isSheetPresented = true
-        missingPackButton.isHidden = true
-
-        UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0.0 : 0.20) {
-            self.bottomActionBar.alpha = 0
-            self.bottomActionBar.transform = CGAffineTransform(translationX: 0, y: 18)
-        } completion: { _ in
-            self.bottomActionBar.isHidden = true
-        }
-
+        controls.hidden = true
         // Smoothly lift the photo upward to make room for the rising native sheet.
         applyPhotoRestingInsets(animated: true, forceOffset: true)
 
@@ -1595,23 +1421,7 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             }
         )
 
-        // Wrap in a completely transparent native UINavigationController (NO SwiftUI NavigationStack)
-        // so iOS 26/27's native Liquid Glass sheet surface shines through unimpeded on `.medium()`.
-        let nav = UINavigationController(rootViewController: sheet)
-        nav.view.backgroundColor = .clear
-        nav.view.isOpaque = false
-        let navAppearance = UINavigationBarAppearance()
-        navAppearance.configureWithTransparentBackground()
-        navAppearance.backgroundColor = .clear
-        navAppearance.shadowColor = .clear
-        nav.navigationBar.standardAppearance = navAppearance
-        nav.navigationBar.scrollEdgeAppearance = navAppearance
-        nav.navigationBar.compactAppearance = navAppearance
-        nav.navigationBar.isTranslucent = true
-        nav.overrideUserInterfaceStyle = view.window?.traitCollection.userInterfaceStyle ?? .unspecified
-        nav.isModalInPresentation = false
-
-        if let presenter = nav.sheetPresentationController {
+        if let presenter = sheet.sheetPresentationController {
             presenter.detents = [.medium(), .large()]
             presenter.selectedDetentIdentifier = .medium
             presenter.largestUndimmedDetentIdentifier = .medium
@@ -1620,13 +1430,12 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
             presenter.delegate = self
         }
         sheetVC = sheet
-        sheetNav = nav
-        present(nav, animated: true)
+        present(sheet, animated: true)
     }
 
     private func dismissMenuSheet() {
         guard isSheetPresented else { return }
-        if let presented = sheetNav ?? sheetVC {
+        if let presented = sheetVC {
             presented.dismiss(animated: true) { [weak self] in
                 self?.handleMenuSheetClosed()
             }
@@ -1642,26 +1451,12 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     private func handleMenuSheetClosed() {
         isSheetPresented = false
         sheetVC = nil
-        sheetNav = nil
         clearDishHighlight()
         updateCompareButtonAppearance()
         updateAITranslateButtonAppearance()
         renderOCROverlays(animateNew: false)
-        missingPackButton.isHidden = (missingDownloadLanguage == nil || !progressPill.isHidden)
-
-        bottomActionBar.isHidden = false
-        bottomActionBar.alpha = 0
-        bottomActionBar.transform = CGAffineTransform(translationX: 0, y: 18)
-        if UIAccessibility.isReduceMotionEnabled {
-            bottomActionBar.alpha = 1
-            bottomActionBar.transform = .identity
-        } else {
-            UIView.animate(springDuration: 0.36, bounce: 0.16) {
-                self.bottomActionBar.alpha = 1
-                self.bottomActionBar.transform = .identity
-            }
-        }
-
+        controls.hidden = false
+        controls.needsPack = missingDownloadLanguage != nil
         // Smoothly return the photo to vertical center.
         applyPhotoRestingInsets(animated: true, forceOffset: true)
     }
@@ -1687,8 +1482,8 @@ final class CameraFrozenViewController: UIViewController, UIScrollViewDelegate, 
     @objc private func shareTapped() {
         let activity = UIActivityViewController(activityItems: [image], applicationActivities: nil)
         if let pop = activity.popoverPresentationController {
-            pop.sourceView = shareButton
-            pop.sourceRect = shareButton.bounds
+            pop.sourceView = view
+            pop.sourceRect = CGRect(x: view.bounds.maxX - 48, y: view.safeAreaInsets.top + 30, width: 1, height: 1)
         }
         (presentedViewController ?? self).present(activity, animated: true)
     }
@@ -1804,17 +1599,11 @@ final class MenuAnalysisSheetViewController: UIViewController {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private var activeTargetCurrencyCode: String {
-        model.overrideCurrencyCode ?? appState.effectiveTargetCurrencyCode(for: targetLanguage)
-    }
-
     override func viewDidLoad() {
         super.viewDidLoad()
         // Keep every layer strictly transparent so iOS 26/27's native Liquid Glass sheet shows through cleanly.
         view.backgroundColor = .clear
         view.isOpaque = false
-        navigationItem.largeTitleDisplayMode = .never
-        updateNavigationBar()
 
         let root = MenuAnalysisSheetView(
             appState: appState,
@@ -1822,6 +1611,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
             targetLanguage: targetLanguage,
             onRetryAnalysis: { [weak self] in self?.startAIAnalysis() },
             onOpenSettings: onOpenSettings,
+            close: { [weak self] in self?.closeBarTapped() },
             onSelectDish: { [weak self] dish, index, allDishes in
                 guard let self else { return }
                 self.model.selectedDishID = dish.id
@@ -1835,7 +1625,7 @@ final class MenuAnalysisSheetViewController: UIViewController {
             }
         )
 
-        let host = UIHostingController(rootView: root)
+        let host = UIHostingController(rootView: NavigationStack { root })
         host.view.backgroundColor = .clear
         host.view.isOpaque = false
         host.view.translatesAutoresizingMaskIntoConstraints = false
@@ -1869,93 +1659,6 @@ final class MenuAnalysisSheetViewController: UIViewController {
         model.selectedDishID = nil
     }
 
-    private func updateNavigationBar() {
-        switch model.phase {
-        case .analyzing:
-            navigationItem.title = "菜单识别"
-            navigationItem.leftBarButtonItem = nil
-            navigationItem.rightBarButtonItems = [
-                UIBarButtonItem(title: "关闭", style: .plain, target: self, action: #selector(closeBarTapped)),
-            ]
-        case .failure:
-            navigationItem.title = "菜单识别失败"
-            navigationItem.leftBarButtonItem = nil
-            navigationItem.rightBarButtonItems = [
-                UIBarButtonItem(title: "关闭", style: .plain, target: self, action: #selector(closeBarTapped)),
-            ]
-        case .result(let result):
-            if model.isStreamingMore {
-                let spinner = UIActivityIndicatorView(style: .medium)
-                spinner.startAnimating()
-                navigationItem.leftBarButtonItem = UIBarButtonItem(customView: spinner)
-            } else {
-                navigationItem.leftBarButtonItem = nil
-            }
-            if result.isMenu {
-                navigationItem.title = "菜单"
-                let currency = CurrencyInfo.info(for: activeTargetCurrencyCode)
-                let button = UIBarButtonItem(title: currency.compactTitle, menu: makeCurrencyMenu())
-                button.accessibilityLabel = "切换币种"
-                navigationItem.rightBarButtonItems = [button]
-            } else {
-                navigationItem.title = "翻译"
-                let combined = result.fallbackParagraphs.joined(separator: "\n")
-                if combined.isEmpty {
-                    navigationItem.rightBarButtonItems = [
-                        UIBarButtonItem(title: "关闭", style: .plain, target: self, action: #selector(closeBarTapped)),
-                    ]
-                } else {
-                    let copyItem = UIBarButtonItem(
-                        image: UIImage(systemName: "doc.on.doc"),
-                        primaryAction: UIAction(title: "复制") { [weak self] _ in
-                            UIPasteboard.general.string = combined
-                            self?.appState.showToast("已复制")
-                        }
-                    )
-                    let speakItem = UIBarButtonItem(
-                        image: UIImage(systemName: "speaker.wave.2"),
-                        primaryAction: UIAction(title: "朗读") { [weak self] _ in
-                            guard let self else { return }
-                            self.appState.speechSynthesizer.toggleSpeak(
-                                combined,
-                                language: self.targetLanguage,
-                                identifier: "camera.fallback"
-                            )
-                        }
-                    )
-                    navigationItem.rightBarButtonItems = [speakItem, copyItem]
-                }
-            }
-        }
-    }
-
-    private func makeCurrencyMenu() -> UIMenu {
-        let autoAction = UIAction(
-            title: "自动",
-            state: model.overrideCurrencyCode == nil ? .on : .off
-        ) { [weak self] _ in
-            guard let self else { return }
-            self.model.overrideCurrencyCode = nil
-            self.updateNavigationBar()
-        }
-
-        let currencyActions = CurrencyInfo.supported.map { info in
-            UIAction(
-                title: info.menuTitle,
-                state: (activeTargetCurrencyCode == info.code && model.overrideCurrencyCode != nil) ? .on : .off
-            ) { [weak self] _ in
-                guard let self else { return }
-                self.model.overrideCurrencyCode = info.code
-                self.updateNavigationBar()
-            }
-        }
-
-        return UIMenu(children: [
-            UIMenu(options: .displayInline, children: [autoAction]),
-            UIMenu(options: .displayInline, children: currencyActions),
-        ])
-    }
-
     @objc private func closeBarTapped() {
         analysisTask?.cancel()
         onCloseSheet()
@@ -1968,7 +1671,6 @@ final class MenuAnalysisSheetViewController: UIViewController {
         model.selectedCategory = nil
         model.selectedDishID = nil
         hasAutoFocusedFirstDish = false
-        updateNavigationBar()
 
         analysisTask = Task { [weak self] in
             guard let self else { return }
@@ -2025,7 +1727,6 @@ final class MenuAnalysisSheetViewController: UIViewController {
                 self.model.thumbnailCache = thumbs
                 self.model.isStreamingMore = false
                 self.model.phase = .result(result)
-                self.updateNavigationBar()
                 if result.isMenu, !result.dishes.isEmpty {
                     if !self.hasAutoFocusedFirstDish || self.model.selectedDishID == nil {
                         self.hasAutoFocusedFirstDish = true
@@ -2038,29 +1739,18 @@ final class MenuAnalysisSheetViewController: UIViewController {
                 guard !Task.isCancelled else { return }
                 self.model.isStreamingMore = false
                 self.model.phase = .failure(failure)
-                self.updateNavigationBar()
             } catch {
                 guard !Task.isCancelled else { return }
                 self.model.isStreamingMore = false
                 self.model.phase = .failure(.requestFailed("菜单识别失败"))
-                self.updateNavigationBar()
             }
         }
     }
 
     private func applyStreamingPartialResult(_ partial: MenuAnalysisResult) {
         let stabilized = stabilizeDishIDs(incoming: partial)
-        let wasAnalyzing: Bool
-        if case .analyzing = model.phase {
-            wasAnalyzing = true
-        } else {
-            wasAnalyzing = false
-        }
         model.isStreamingMore = true
         model.phase = .result(stabilized)
-        if wasAnalyzing {
-            updateNavigationBar()
-        }
         if stabilized.isMenu, !stabilized.dishes.isEmpty, !hasAutoFocusedFirstDish {
             hasAutoFocusedFirstDish = true
             let first = stabilized.dishes[0]
@@ -2367,6 +2057,7 @@ private struct MenuAnalysisSheetView: View {
     let targetLanguage: TranslationLanguage
     let onRetryAnalysis: () -> Void
     let onOpenSettings: () -> Void
+    let close: () -> Void
     let onSelectDish: (MenuDishItem, Int, [MenuDishItem]) -> Void
 
     private var activeTargetCurrencyCode: String {
@@ -2390,6 +2081,43 @@ private struct MenuAnalysisSheetView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.clear)
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("关闭", systemImage: "xmark", action: close)
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if model.isStreamingMore { ProgressView() }
+                if case .result(let result) = model.phase {
+                    if result.isMenu {
+                        Menu(CurrencyInfo.info(for: activeTargetCurrencyCode).compactTitle) {
+                            Picker("币种", selection: $model.overrideCurrencyCode) {
+                                Text("自动").tag(nil as String?)
+                                ForEach(CurrencyInfo.supported, id: \.code) { Text($0.menuTitle).tag(Optional($0.code)) }
+                            }
+                        }.accessibilityLabel("切换币种")
+                    } else if !result.fallbackParagraphs.isEmpty {
+                        let text = result.fallbackParagraphs.joined(separator: "\n")
+                        Button("朗读", systemImage: "speaker.wave.2") {
+                            appState.speechSynthesizer.toggleSpeak(text, language: targetLanguage, identifier: "camera.fallback")
+                        }
+                        Button("复制", systemImage: "doc.on.doc") {
+                            UIPasteboard.general.string = text
+                            appState.showToast("已复制")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var title: String {
+        switch model.phase {
+        case .analyzing: "菜单识别"
+        case .failure: "菜单识别失败"
+        case .result(let result): result.isMenu ? "菜单" : "翻译"
+        }
     }
 
     private var analyzingView: some View {
