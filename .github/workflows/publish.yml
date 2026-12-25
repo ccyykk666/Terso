@@ -1,0 +1,22 @@
+name: Publish Terso IPA 51830274892
+on:
+  push:
+    branches: [release/ipa-51830274892]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51830274892
+          name: Terso-SwiftUI-unsigned
+      - name: Publish SwiftUI preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create ipa-51830274892 Terso.ipa --target e4e477441f4e9300b751a4970173789c8b24f3d1 --title 'Terso · 双语卡片预览版' --notes '翻译、相机与对话三个标签，左上角查看个人收藏与历史记录。支持双向输入和自动切换键盘。仅供试用，尚未完成真机验证。适用于 iOS 26.0 及以上版本，需自行签名。' --prerelease
