@@ -16,7 +16,6 @@ final class AppState {
     var selectedTab: TersoTab = .translate
     var isSettingsPresented = false
     var shouldOpenAddModelInSettings = false
-    var isFullScreenPresented = false
 
     // MARK: - Preferences (UserDefaults, non-secret)
     var engineOrder: [TranslationEngine] {

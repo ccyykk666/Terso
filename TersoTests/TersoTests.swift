@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import SwiftUI
 import UIKit
 @testable import Terso
 
@@ -93,6 +94,40 @@ struct TersoTests {
         let decoded = try JSONDecoder().decode(ModelProfile.self, from: data)
         #expect(decoded == profile)
         #expect(decoded.effectiveVisionModelName == "gpt-4o")
+    }
+
+    @Test("SwiftUI translation and conversation editors retain the language keyboard preference")
+    @MainActor
+    func languageEditors() throws {
+        let suite = "terso.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let state = AppState(defaults: defaults, keychain: KeychainStore(service: suite))
+        state.sourceLanguage = .arabic
+        state.targetLanguage = .japanese
+        state.topLanguage = .arabic
+        state.bottomLanguage = .japanese
+        state.autoSwitchKeyboard = true
+
+        func editors(_ view: UIView) -> [LocalizedTextView] {
+            if let editor = view as? LocalizedTextView { return [editor] }
+            return view.subviews.flatMap { editors($0) }
+        }
+
+        func check<Screen: View>(_ screen: Screen) {
+            let host = UIHostingController(rootView: screen)
+            host.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            let fields = editors(host.view)
+            #expect(fields.count == 2)
+            #expect(Set(fields.compactMap { $0.locale?.identifier }) == Set(["ar-SA", "ja-JP"]))
+            #expect(fields.allSatisfy { $0.autoSwitchKeyboardEnabled })
+            #expect(fields.first(where: { $0.locale?.identifier == "ar-SA" })?.textAlignment == .right)
+        }
+
+        check(TranslateScreen(appState: state))
+        check(ConversationScreen(state: state))
     }
 
     @Test("Language search accepts native names, keyboard names and locale codes")

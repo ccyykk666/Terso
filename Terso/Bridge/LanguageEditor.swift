@@ -70,3 +70,62 @@ struct LanguageEditor: UIViewRepresentable {
         }
     }
 }
+
+/// Both conversation layouts use the same locale-aware input as the translation workspace.
+struct ConversationEditor: UIViewRepresentable {
+    typealias Side = ConversationTurn.SpeakerSide
+    @Binding var text: String
+    @Binding var focus: Side?
+    let side: Side
+    let language: TranslationLanguage
+    let automatic: Bool
+    let submit: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> LocalizedTextView {
+        let view = LocalizedTextView()
+        view.font = .preferredFont(forTextStyle: .body)
+        view.minHeight = 32
+        view.maxHeight = 116
+        view.delegate = context.coordinator
+        view.returnKeyType = .send
+        view.enablesReturnKeyAutomatically = true
+        return view
+    }
+
+    func updateUIView(_ view: LocalizedTextView, context: Context) {
+        context.coordinator.editor = self
+        if view.placeholderText != language.inputPlaceholder { view.placeholderText = language.inputPlaceholder }
+        view.accessibilityLabel = language.displayName
+        view.autoSwitchKeyboardEnabled = automatic
+        view.locale = automatic ? language.locale : nil
+        if view.markedTextRange == nil, view.text != text { view.text = text }
+        if focus != side && view.isFirstResponder { view.resignFirstResponder() }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: LocalizedTextView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width > 0 else { return nil }
+        let height = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        return CGSize(width: width, height: min(uiView.maxHeight, max(uiView.minHeight, height)))
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var editor: ConversationEditor
+        init(_ editor: ConversationEditor) { self.editor = editor }
+        func textViewDidBeginEditing(_ textView: UITextView) { editor.focus = editor.side }
+        func textViewDidEndEditing(_ textView: UITextView) {
+            if editor.focus == editor.side { editor.focus = nil }
+        }
+        func textViewDidChange(_ textView: UITextView) {
+            (textView as? LocalizedTextView)?.updatePlaceholderVisibility()
+            (textView as? LocalizedTextView)?.updateScrollAndHeight()
+            if textView.markedTextRange == nil { editor.text = textView.text }
+        }
+        func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+            guard text == "\n", textView.markedTextRange == nil else { return true }
+            editor.submit()
+            return false
+        }
+    }
+}

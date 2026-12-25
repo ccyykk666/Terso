@@ -6,7 +6,7 @@ struct ConversationScreen: View {
     @State private var clear = false
     @State private var top = ""
     @State private var bottom = ""
-    @FocusState private var focus: ConversationTurn.SpeakerSide?
+    @State private var focus: ConversationTurn.SpeakerSide?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     typealias Side = ConversationTurn.SpeakerSide
 
@@ -140,9 +140,12 @@ struct ConversationScreen: View {
                 }
             } label: { Text(language.shortName).font(.headline).frame(minHeight: 44) }
             .disabled(state.speechRecognizer.isRecording)
-            TextField(language.inputPlaceholder, text: draft, axis: .vertical)
-                .lineLimit(1...4).focused($focus, equals: side).disabled(recording)
-                .accessibilityLabel(language.displayName)
+            ConversationEditor(text: draft, focus: $focus, side: side, language: language,
+                               automatic: state.autoSwitchKeyboard) {
+                state.submitConversationText(draft.wrappedValue, from: side)
+                draft.wrappedValue = ""
+            }
+            .allowsHitTesting(!recording)
             Button {
                 if send {
                     state.submitConversationText(draft.wrappedValue, from: side)

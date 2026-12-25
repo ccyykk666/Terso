@@ -10,7 +10,11 @@ struct TranslateScreen: View {
     var body: some View {
         TranslateHomeCanvas(
             appState: appState, sourceTextView: source, targetTextView: target,
-            selectSource: appState.selectSourceLanguage, selectTarget: appState.selectTargetLanguage,
+            selectSource: { language in
+                appState.selectSourceLanguage(language)
+                if appState.autoSwitchKeyboard { source.becomeFirstResponder() }
+            },
+            selectTarget: appState.selectTargetLanguage,
             showLanguages: { picker = $0 ? .source : .target },
             onSwap: appState.swapLanguages,
             onCommitNewTurn: {
@@ -33,13 +37,6 @@ struct TranslateScreen: View {
         .sheet(item: $picker) { side in
             LanguageList(side: side, state: appState)
                 .presentationDetents([.medium, .large])
-        }
-        .onChange(of: appState.isFullScreenPresented) {
-            guard appState.isFullScreenPresented else { return }
-            appState.isFullScreenPresented = false
-            let input = appState.activeInputSide == .source ? appState.effectiveSourceLanguage : appState.targetLanguage
-            preview = TranslationPreview(from: input, to: appState.activeOutputLanguage,
-                                         text: appState.activeOutputText, note: appState.pronunciation)
         }
         .fullScreenCover(item: $preview) { item in
             TranslationDisplay(item: item, state: appState)

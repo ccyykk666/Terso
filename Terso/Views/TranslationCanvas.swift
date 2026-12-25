@@ -13,6 +13,9 @@ struct TranslateHomeCanvas: View {
     let onPresentFullScreen: (TranslationLanguage, TranslationLanguage, String, String?) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.verticalSizeClass) private var height
+    @Environment(\.horizontalSizeClass) private var width
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var swapRotation: Double = 0
     @State private var justCopied = false
     @State private var position = ScrollPosition(edge: .top)
@@ -35,7 +38,7 @@ struct TranslateHomeCanvas: View {
             VStack(spacing: 12) {
                 bilingualCard
 
-                if let message = appState.toastMessage {
+                if let message = appState.toastMessage ?? appState.keyboardToastText {
                     Text(message)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -73,6 +76,7 @@ struct TranslateHomeCanvas: View {
                     .padding(.top, 2)
                 }
             }
+            .frame(maxWidth: 1000)
             .padding(.horizontal, TersoTheme.horizontalPadding)
             .padding(.top, 4)
             .padding(.bottom, 20)
@@ -88,19 +92,46 @@ struct TranslateHomeCanvas: View {
         .scrollDismissesKeyboard(.interactively)
     }
 
-    private var bilingualCard: some View {
-        VStack(spacing: 0) {
-            sourceSection
-            dividerWithSwapButton
-            targetSection
-        }
-        .background(
-            RoundedRectangle(cornerRadius: TersoTheme.mainCardRadius, style: .continuous)
-                .fill(Color(uiColor: .secondarySystemGroupedBackground))
-        )
+    private var wide: Bool {
+        (width == .regular || height == .compact) && !typeSize.isAccessibilitySize
     }
 
-    // MARK: - Top Half (Source)
+    private var bilingualCard: some View {
+        let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+        return VStack(alignment: .leading, spacing: 0) {
+            layout {
+                sourceSection.frame(maxWidth: .infinity)
+                dividerWithSwapButton
+                targetSection.frame(maxWidth: .infinity)
+            }
+            resultActions
+                .padding(.horizontal, 16)
+        }
+        .background(Color(uiColor: .secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: TersoTheme.mainCardRadius, style: .continuous))
+    }
+
+    @ViewBuilder private var resultActions: some View {
+        let hasOutput = !appState.activeOutputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasOutput && !appState.isTranslating && appState.currentFailure == nil {
+            VStack(alignment: .leading, spacing: 8) {
+                Divider()
+                translationToolbar
+                if appState.includeUsageNote,
+                   appState.isUsageNoteExpanded,
+                   let note = appState.usageNote, !note.isEmpty {
+                    Text(note)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .padding(.top, 2)
+                        .transition(.opacity)
+                }
+            }
+            .padding(.bottom, 12)
+            .transition(.opacity)
+        }
+    }
 
     private var sourceSection: some View {
         let recording = appState.speechRecognizer.isRecording && appState.speechRecognizer.activeTag == "home.source"
@@ -158,6 +189,7 @@ struct TranslateHomeCanvas: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(recording ? "停止语音" : "源语言语音输入")
+                .disabled(appState.speechRecognizer.isRecording && !recording)
                 .accessibilityIdentifier("terso.sourceMicButton")
             }
         }
@@ -173,8 +205,8 @@ struct TranslateHomeCanvas: View {
         ZStack {
             Rectangle()
                 .fill(Color(uiColor: .separator))
-                .frame(height: 0.5)
-                .padding(.horizontal, 16)
+                .frame(width: wide ? 0.5 : nil, height: wide ? nil : 0.5)
+                .padding(wide ? .vertical : .horizontal, 16)
 
             Button {
                 TersoHaptics.light()
@@ -183,7 +215,7 @@ struct TranslateHomeCanvas: View {
                 }
                 onSwap()
             } label: {
-                Image(systemName: "arrow.up.arrow.down")
+                Image(systemName: wide ? "arrow.left.arrow.right" : "arrow.up.arrow.down")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(TersoTheme.accent)
                     .rotationEffect(.degrees(swapRotation))
@@ -194,14 +226,13 @@ struct TranslateHomeCanvas: View {
             .accessibilityLabel("互换源语言与目标语言")
             .accessibilityIdentifier("terso.swapLanguageButton")
         }
-        .frame(height: 36)
+        .frame(width: wide ? 44 : nil, height: wide ? 120 : 44)
     }
 
     // MARK: - Bottom Half (Target)
 
     private var targetSection: some View {
         let recording = appState.speechRecognizer.isRecording && appState.speechRecognizer.activeTag == "home.target"
-        let hasOutput = !appState.activeOutputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -274,29 +305,13 @@ struct TranslateHomeCanvas: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(recording ? "停止语音" : "目标语言语音输入")
+                .disabled(appState.speechRecognizer.isRecording && !recording)
                 .accessibilityIdentifier("terso.targetMicButton")
             }
 
-            if hasOutput && !appState.isTranslating && appState.currentFailure == nil {
-                Divider()
-                    .padding(.top, 2)
-                translationToolbar
-                    .transition(.opacity)
-
-                if appState.includeUsageNote,
-                   appState.isUsageNoteExpanded,
-                   let note = appState.usageNote, !note.isEmpty {
-                    Text(note)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .padding(.top, 2)
-                        .transition(.opacity)
-                }
-            }
         }
         .padding(.horizontal, 16)
-        .padding(.top, 10)
+        .padding(.top, wide ? 14 : 10)
         .padding(.bottom, 12)
         .frame(minHeight: 102, alignment: .topLeading)
     }
@@ -365,7 +380,8 @@ struct TranslateHomeCanvas: View {
 
                 Spacer(minLength: 0)
                 Button {
-                    appState.isFullScreenPresented = true
+                    let input = appState.activeInputSide == .source ? appState.effectiveSourceLanguage : appState.targetLanguage
+                    onPresentFullScreen(input, appState.activeOutputLanguage, appState.activeOutputText, appState.pronunciation)
                 } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
                         .font(.body)
